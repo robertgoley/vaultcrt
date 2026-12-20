@@ -1,0 +1,38 @@
+[package]
+name = "termbot-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "termbot"
+path = "src/main.rs"
+
+[features]
+default = ["mcp-test"]
+mcp-test = ["termbot-mcp/mcp-test", "dep:egui_inspection"]
+
+[dependencies]
+termbot-core.workspace = true
+termbot-term.workspace = true
+termbot-net.workspace = true
+termbot-mcp.workspace = true
+
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_dock.workspace = true
+egui_inspection = { workspace = true, optional = true }
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "accesskit", "default_fonts"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wgpu_no_default_features", "accesskit", "default_fonts"] }

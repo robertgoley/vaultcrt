@@ -1,0 +1,1402 @@
+//! Terminal renderer widget for `egui` 0.38.
+//!
+//! Adapted from TernaryShell (`src/ui/terminal.rs`, commit `ca1c818`, MIT) with cell-run merging,
+//! pixel-snapped box drawing, selection, IME, scrollback, client-side highlighting, and
+//! frame-rate repaint throttling during high-throughput output floods.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Direction for splitting a terminal pane from its context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitDir {
+    Horizontal,
+    Vertical,
+}
+
+/// Context-menu action emitted by the terminal widget.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    FontBigger,
+    FontSmaller,
+    SaveQuickCommand(String),
+    OpenFilesAt(String),
+}
+
+/// Frame-rate repaint throttler: coalesces continuous terminal output bursts to ~60 Hz (16 ms)
+/// while remaining 0% idle when the session is quiet.
+#[derive(Clone)]
+pub struct RepaintThrottler {
+    ctx: eframe::egui::Context,
+    last_repaint_ms: Arc<AtomicU64>,
+    min_interval_ms: u64,
+}
+
+impl RepaintThrottler {
+    pub fn new(ctx: eframe::egui::Context, min_interval_ms: u64) -> Self {
+        Self {
+            ctx,
+            last_repaint_ms: Arc::new(AtomicU64::new(0)),
+            min_interval_ms,
+        }
+    }
+
+    pub fn request_repaint(&self) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = self.last_repaint_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= self.min_interval_ms {
+            self.last_repaint_ms.store(now_ms, Ordering::Relaxed);
+            self.ctx.request_repaint();
+        } else {
+            let remaining = self.min_interval_ms - now_ms.saturating_sub(prev);
+            self.ctx
+                .request_repaint_after(std::time::Duration::from_millis(remaining));
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_instant_import(_: Instant) {}
+
+// Terminal widget core implementation (adapted from TernaryShell src/ui/terminal.rs).
+
+use std::time::Duration;
+
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{self, TermMode};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+use eframe::egui::emath::GuiRounding as _;
+use eframe::egui::{
+    self, Color32, CornerRadius, Event, EventFilter, FontFamily, FontId, Id, ImeEvent, Key,
+    MouseWheelUnit, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+};
+
+use termbot_term::core::{self as tcore, GridSize, TermShared};
+use termbot_term::highlight;
+use termbot_term::input::{self, KeyModes, Mods, MouseAction, MouseButton};
+use termbot_term::scheme::{Scheme, xterm_256};
+
+pub const TERM_FILTER: EventFilter = EventFilter {
+    tab: true,
+    horizontal_arrows: true,
+    vertical_arrows: true,
+    escape: true,
+};
+pub const PAD: f32 = 10.0;
+const DIM_FACTOR: f32 = 0.66;
+
+pub struct TermStyle<'a> {
+    pub font_size: f32,
+    pub cell: Vec2,
+    pub scheme: &'a Scheme,
+    pub real_bold: bool,
+    pub real_italic: bool,
+    pub option_as_meta: bool,
+    pub copy_on_select: bool,
+    pub cursor_blink: bool,
+}
+
+/// Per-pane widget state that survives between frames.
+#[derive(Default)]
+pub struct TermView {
+    pub id: Option<Id>,
+    preedit: String,
+    scroll_accum: f32,
+    reported_button: Option<MouseButton>,
+    last_report_cell: Option<(usize, usize)>,
+    pub grid: Option<GridSize>,
+    /// Cell size in physical pixels last reported to the remote.
+    cell_px: Option<(u32, u32)>,
+    blink_epoch: f64,
+    was_focused: bool,
+    /// The context menu is open (it must keep being shown even in mouse-reporting mode).
+    menu_open: bool,
+}
+
+impl TermView {
+    /// Records that this pane no longer has focus (its tab was left): the remote program gets
+    /// a focus-out report if it asked for them. Returns the bytes to send.
+    #[allow(dead_code)]
+    pub fn blur(&mut self, shared: &TermShared, alive: bool) -> Vec<u8> {
+        self.preedit.clear();
+        if !std::mem::take(&mut self.was_focused) {
+            return Vec::new();
+        }
+        let mut term = shared.term.lock();
+        term.is_focused = false;
+        if alive && term.mode().contains(TermMode::FOCUS_IN_OUT) {
+            b"\x1b[O".to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl TermView {
+    pub fn new(id: Id) -> Self {
+        Self {
+            id: Some(id),
+            ..Default::default()
+        }
+    }
+}
+
+/// The widget id of a pane's terminal (stable, so focus can be moved to it).
+#[allow(dead_code)]
+pub fn pane_widget_id(pane: u64) -> Id {
+    Id::NULL.with(("terminal", pane))
+}
+
+#[derive(Default)]
+pub struct TermResponse {
+    /// Bytes for the remote (keys, paste, mouse reports, focus events).
+    pub input: Vec<u8>,
+    /// New grid size and pixel size when the pane was resized.
+    pub resized: Option<(GridSize, u32, u32)>,
+    pub focused: bool,
+    /// The user clicked into the pane (make it the active pane).
+    pub activated: bool,
+    /// Enter pressed in a pane whose session ended.
+    pub reconnect: bool,
+    /// Split Right / Split Down chosen in the pane's menu.
+    pub split: Option<SplitDir>,
+    /// Where the cursor's cell is, when it is on screen (an ended session's hint goes there).
+    pub cursor_cell: Option<Rect>,
+    /// A command chosen in the pane's menu (text size, save as quick command).
+    pub action: Option<Action>,
+}
+
+pub fn cell_size(ctx: &egui::Context, font_size: f32) -> Vec2 {
+    let font = FontId::new(font_size, FontFamily::Monospace);
+    ctx.fonts_mut(|f| vec2(f.glyph_width(&font, 'M'), f.row_height(&font)))
+}
+
+fn rgb(c: alacritty_terminal::vte::ansi::Rgb) -> Color32 {
+    Color32::from_rgb(c.r, c.g, c.b)
+}
+
+fn mul(c: Color32, f: f32) -> Color32 {
+    Color32::from_rgb(
+        (c.r() as f32 * f) as u8,
+        (c.g() as f32 * f) as u8,
+        (c.b() as f32 * f) as u8,
+    )
+}
+
+/// Palette lookup honouring OSC 4/10/11/12 overrides.
+fn palette(idx: usize, colors: &Colors, scheme: &Scheme) -> Color32 {
+    if let Some(c) = colors[idx] {
+        return rgb(c);
+    }
+    match idx {
+        0..=15 => scheme.ansi[idx],
+        16..=255 => xterm_256(idx as u8),
+        256 | 267 => scheme.foreground,
+        257 => scheme.background,
+        258 => scheme.cursor,
+        259..=266 => mul(palette(idx - 259, colors, scheme), DIM_FACTOR),
+        268 => mul(palette(256, colors, scheme), DIM_FACTOR),
+        _ => scheme.foreground,
+    }
+}
+
+fn resolve_fg(color: Color, flags: Flags, colors: &Colors, scheme: &Scheme) -> Color32 {
+    let dim = flags.contains(Flags::DIM);
+    match color {
+        Color::Spec(c) => {
+            if dim {
+                mul(rgb(c), DIM_FACTOR)
+            } else {
+                rgb(c)
+            }
+        }
+        Color::Named(n) => palette(if dim { n.to_dim() } else { n } as usize, colors, scheme),
+        Color::Indexed(i) => {
+            let i = i as usize;
+            let idx = if dim && !flags.contains(Flags::BOLD) {
+                match i {
+                    0..=7 => NamedColor::DimBlack as usize + i,
+                    8..=15 => i - 8,
+                    _ => i,
+                }
+            } else {
+                i
+            };
+            palette(idx, colors, scheme)
+        }
+    }
+}
+
+/// `None` means the default background (not painted per cell).
+fn resolve_bg(color: Color, colors: &Colors, scheme: &Scheme) -> Option<Color32> {
+    match color {
+        Color::Named(NamedColor::Background) => None,
+        Color::Spec(c) => Some(rgb(c)),
+        Color::Named(n) => Some(palette(n as usize, colors, scheme)),
+        Color::Indexed(i) => Some(palette(i as usize, colors, scheme)),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RunStyle {
+    fg: Color32,
+    bold: bool,
+    italic: bool,
+    underline: u8, // 0 none, 1 single, 2 double, 3 curly/dotted/dashed
+    underline_color: Option<Color32>,
+    strike: bool,
+}
+
+struct TextRun {
+    col: usize,
+    text: String,
+    style: RunStyle,
+}
+
+/// Box-drawing weights per direction: 0 none, 1 light, 2 heavy, 3 double. (up, right, down, left)
+fn box_lines(c: char) -> Option<[u8; 4]> {
+    Some(match c {
+        '─' => [0, 1, 0, 1],
+        '━' => [0, 2, 0, 2],
+        '│' => [1, 0, 1, 0],
+        '┃' => [2, 0, 2, 0],
+        '┌' => [0, 1, 1, 0],
+        '┐' => [0, 0, 1, 1],
+        '└' => [1, 1, 0, 0],
+        '┘' => [1, 0, 0, 1],
+        '├' => [1, 1, 1, 0],
+        '┤' => [1, 0, 1, 1],
+        '┬' => [0, 1, 1, 1],
+        '┴' => [1, 1, 0, 1],
+        '┼' => [1, 1, 1, 1],
+        '┏' => [0, 2, 2, 0],
+        '┓' => [0, 0, 2, 2],
+        '┗' => [2, 2, 0, 0],
+        '┛' => [2, 0, 0, 2],
+        '┣' => [2, 2, 2, 0],
+        '┫' => [2, 0, 2, 2],
+        '┳' => [0, 2, 2, 2],
+        '┻' => [2, 2, 0, 2],
+        '╋' => [2, 2, 2, 2],
+        '═' => [0, 3, 0, 3],
+        '║' => [3, 0, 3, 0],
+        '╔' => [0, 3, 3, 0],
+        '╗' => [0, 0, 3, 3],
+        '╚' => [3, 3, 0, 0],
+        '╝' => [3, 0, 0, 3],
+        '╠' => [3, 3, 3, 0],
+        '╣' => [3, 0, 3, 3],
+        '╦' => [0, 3, 3, 3],
+        '╩' => [3, 3, 0, 3],
+        '╬' => [3, 3, 3, 3],
+        '╒' => [0, 3, 1, 0],
+        '╓' => [0, 1, 3, 0],
+        '╕' => [0, 0, 1, 3],
+        '╖' => [0, 0, 3, 1],
+        '╘' => [1, 3, 0, 0],
+        '╙' => [3, 1, 0, 0],
+        '╛' => [1, 0, 0, 3],
+        '╜' => [3, 0, 0, 1],
+        '╞' => [1, 3, 1, 0],
+        '╟' => [3, 1, 3, 0],
+        '╡' => [1, 0, 1, 3],
+        '╢' => [3, 0, 3, 1],
+        '╤' => [0, 3, 1, 3],
+        '╥' => [0, 1, 3, 1],
+        '╧' => [1, 3, 0, 3],
+        '╨' => [3, 1, 0, 1],
+        '╪' => [1, 3, 1, 3],
+        '╫' => [3, 1, 3, 1],
+        '╴' => [0, 0, 0, 1],
+        '╵' => [1, 0, 0, 0],
+        '╶' => [0, 1, 0, 0],
+        '╷' => [0, 0, 1, 0],
+        _ => return None,
+    })
+}
+
+/// Draws box-drawing and block characters as shapes so lines join seamlessly across cells.
+/// Returns false for characters it does not handle.
+fn draw_special(painter: &egui::Painter, c: char, r: Rect, color: Color32, ppp: f32) -> bool {
+    let px = 1.0 / ppp;
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    if let Some((dx, dy)) = match c {
+        '╭' => Some((1.0, 1.0)),
+        '╮' => Some((-1.0, 1.0)),
+        '╰' => Some((1.0, -1.0)),
+        '╯' => Some((-1.0, -1.0)),
+        _ => None,
+    } {
+        // Rounded corner: straight to the arc, a quarter circle, straight to the other edge.
+        let (cx, cy) = (snap(r.center().x), snap(r.center().y));
+        let rad = (r.width().min(r.height()) / 2.0).floor();
+        let center = pos2(cx + dx * rad, cy + dy * rad);
+        let mut points = vec![pos2(cx, if dy > 0.0 { r.bottom() } else { r.top() })];
+        for i in 0..=8 {
+            let a = std::f32::consts::FRAC_PI_2 * i as f32 / 8.0;
+            points.push(center + vec2(-dx * rad * a.cos(), -dy * rad * a.sin()));
+        }
+        points.push(pos2(if dx > 0.0 { r.right() } else { r.left() }, cy));
+        painter.add(egui::Shape::line(points, Stroke::new(px.max(1.0), color)));
+        return true;
+    }
+    if let Some(lines) = box_lines(c) {
+        let cx = snap(r.center().x);
+        let cy = snap(r.center().y);
+        let light = px.max(1.0);
+        // Distance of a double line's strokes from the center line.
+        let gap = light * 1.5;
+        let width = |wt: u8| if wt == 2 { light * 2.0 } else { light };
+        // How far a perpendicular arm's nearest stroke sits from the center, and half its width.
+        let near = |wt: u8| if wt == 3 { gap } else { 0.0 };
+        let half = |wt: u8| width(wt) / 2.0;
+        for (dir, &wt) in lines.iter().enumerate() {
+            if wt == 0 {
+                continue;
+            }
+            let opposite = lines[(dir + 2) % 4];
+            // The two perpendicular arms: for a vertical arm right (+) then left (-), for a
+            // horizontal arm down (+) then up (-).
+            let (p_plus, p_minus) = if dir % 2 == 0 {
+                (lines[1], lines[3])
+            } else {
+                (lines[2], lines[0])
+            };
+            let w = width(wt);
+            // Each stroke: offset across the arm, and `t`, where it ends measured from the
+            // center toward the arm's edge (negative = past the center).
+            let mut strokes: Vec<(f32, f32)> = Vec::new();
+            if wt == 3 {
+                for (side, p, q) in [(1.0, p_plus, p_minus), (-1.0, p_minus, p_plus)] {
+                    let t = if p > 0 {
+                        near(p) - half(p) // stop at the perpendicular line on this side
+                    } else if opposite > 0 {
+                        -light / 2.0 // straight through
+                    } else if q > 0 {
+                        -(near(q) + half(q)) // outer stroke of a corner: to the far side
+                    } else {
+                        -light / 2.0
+                    };
+                    strokes.push((side * gap, t));
+                }
+            } else {
+                let t = if opposite > 0 {
+                    -w / 2.0
+                } else if p_plus > 0 && p_minus > 0 {
+                    near(p_plus).max(near(p_minus)) - half(p_plus).max(half(p_minus))
+                } else if p_plus > 0 || p_minus > 0 {
+                    let q = p_plus.max(p_minus);
+                    -(near(q) + half(q))
+                } else {
+                    -w / 2.0
+                };
+                strokes.push((0.0, t));
+            }
+            for (off, t) in strokes {
+                let rect = match dir {
+                    0 => Rect::from_min_max(
+                        pos2(cx + off - w / 2.0, r.top()),
+                        pos2(cx + off + w / 2.0, cy - t),
+                    ),
+                    1 => Rect::from_min_max(
+                        pos2(cx + t, cy + off - w / 2.0),
+                        pos2(r.right(), cy + off + w / 2.0),
+                    ),
+                    2 => Rect::from_min_max(
+                        pos2(cx + off - w / 2.0, cy + t),
+                        pos2(cx + off + w / 2.0, r.bottom()),
+                    ),
+                    _ => Rect::from_min_max(
+                        pos2(r.left(), cy + off - w / 2.0),
+                        pos2(cx - t, cy + off + w / 2.0),
+                    ),
+                };
+                painter.rect_filled(rect, CornerRadius::ZERO, color);
+            }
+        }
+        return true;
+    }
+    let frac = |f: f32, vertical: bool| -> Rect {
+        if vertical {
+            Rect::from_min_max(pos2(r.left(), snap(r.bottom() - r.height() * f)), r.max)
+        } else {
+            Rect::from_min_max(r.min, pos2(snap(r.left() + r.width() * f), r.bottom()))
+        }
+    };
+    let fill = |rect: Rect, col: Color32| {
+        painter.rect_filled(rect, CornerRadius::ZERO, col);
+    };
+    match c {
+        '█' => fill(r, color),
+        '▀' => fill(
+            Rect::from_min_max(r.min, pos2(r.right(), snap(r.center().y))),
+            color,
+        ),
+        '▄' => fill(frac(0.5, true), color),
+        '▌' => fill(frac(0.5, false), color),
+        '▐' => fill(
+            Rect::from_min_max(pos2(snap(r.center().x), r.top()), r.max),
+            color,
+        ),
+        '░' => fill(r, color.gamma_multiply(0.25)),
+        '▒' => fill(r, color.gamma_multiply(0.5)),
+        '▓' => fill(r, color.gamma_multiply(0.75)),
+        '▁'..='▇' => fill(frac((c as u32 - '▁' as u32 + 1) as f32 / 8.0, true), color),
+        '▉'..='▏' => fill(
+            frac((8 - (c as u32 - '▉' as u32 + 1)) as f32 / 8.0, false),
+            color,
+        ),
+        _ => return false,
+    }
+    true
+}
+
+fn family(_bold: bool, _italic: bool) -> FontFamily {
+    FontFamily::Monospace
+}
+
+/// Viewport cell under a screen position, clamped to the grid.
+fn cell_at(pos: Pos2, origin: Pos2, cell: Vec2, size: GridSize) -> (usize, usize, Side) {
+    let cw = cell.x.max(1.0);
+    let ch = cell.y.max(1.0);
+    let x = (pos.x - origin.x).max(0.0);
+    let y = (pos.y - origin.y).max(0.0);
+    let col = ((x / cw) as usize).min(size.cols - 1);
+    let row = ((y / ch) as usize).min(size.rows - 1);
+    let side = if x - col as f32 * cw > cw / 2.0 {
+        Side::Right
+    } else {
+        Side::Left
+    };
+    (col, row, side)
+}
+
+fn grid_point(offset: usize, col: usize, row: usize) -> Point {
+    term::viewport_to_point(offset, Point::new(row, Column(col)))
+}
+
+fn mods_of(m: egui::Modifiers) -> Mods {
+    Mods {
+        shift: m.shift,
+        alt: m.alt,
+        ctrl: m.ctrl,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    ui: &mut Ui,
+    rect: Rect,
+    view: &mut TermView,
+    shared: &TermShared,
+    style: &TermStyle,
+    active: bool,
+    input_enabled: bool,
+    alive: bool,
+) -> TermResponse {
+    let mut out = TermResponse::default();
+    let id = *view.id.get_or_insert_with(|| {
+        ui.make_persistent_id((
+            "terminal",
+            rect.min.x as i64,
+            rect.min.y as i64,
+        ))
+    });
+    let ppp = ui.ctx().pixels_per_point();
+    let cell = vec2(style.cell.x.max(1.0), style.cell.y.max(1.0));
+    let origin = (rect.min + vec2(PAD, PAD)).round_to_pixels(ppp);
+    let size = GridSize {
+        cols: (((rect.width() - 2.0 * PAD).max(0.0) / cell.x).floor() as usize)
+            .max(tcore::MIN_COLS),
+        rows: (((rect.height() - 2.0 * PAD).max(0.0) / cell.y).floor() as usize)
+            .max(tcore::MIN_ROWS),
+    };
+    // Pixel sizes go out in physical pixels everywhere (pty request, window-change, CSI 14 t),
+    // and are re-sent when only the font changes.
+    let cell_px = ((cell.x * ppp).round() as u32, (cell.y * ppp).round() as u32);
+    if view.grid != Some(size) || view.cell_px != Some(cell_px) {
+        view.grid = Some(size);
+        view.cell_px = Some(cell_px);
+        tcore::resize(shared, size, cell_px.0 as f32, cell_px.1 as f32);
+        out.resized = Some((
+            size,
+            size.cols as u32 * cell_px.0,
+            size.rows as u32 * cell_px.1,
+        ));
+    }
+
+    // ----- focus -------------------------------------------------------------------------
+    // Keys are only taken in a frame that began with this terminal focused: when it takes
+    // focus during the frame (e.g. after Enter in the sidebar search released it), that
+    // frame's keys were meant for the other widget.
+    let had_focus = ui.memory(|m| m.had_focus_last_frame(id));
+    if ui.memory(|m| m.has_focus(id)) {
+        // Arrows and Tab belong to the remote program, never to egui's focus navigation (which
+        // is decided before the focus filter below applies on the first focused frame).
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    let response = ui.interact(rect, id, Sense::click_and_drag());
+    if response.clicked_by(PointerButton::Primary)
+        || response.drag_started_by(PointerButton::Primary)
+        || response.clicked_by(PointerButton::Secondary)
+        || response.clicked_by(PointerButton::Middle)
+    {
+        out.activated = true;
+        if input_enabled {
+            ui.memory_mut(|m| m.request_focus(id));
+            // Taking focus ends any composition (macOS sends nothing for it).
+            view.preedit.clear();
+        }
+    }
+    if active && input_enabled && ui.memory(|m| m.focused().is_none()) {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    let focused = input_enabled && ui.memory(|m| m.has_focus(id));
+    let window_focused = ui.input(|i| i.focused);
+    out.focused = focused;
+    if focused {
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, TERM_FILTER));
+    } else {
+        // A composition left behind when focus moved away would hide the cursor.
+        view.preedit.clear();
+    }
+
+    let mut term = shared.term.lock();
+    let mode = *term.mode();
+    term.is_focused = focused && window_focused;
+
+    // Focus reporting (DEC 1004).
+    let has_focus_now = focused && window_focused;
+    if has_focus_now != view.was_focused {
+        if mode.contains(TermMode::FOCUS_IN_OUT) && alive {
+            out.input
+                .extend_from_slice(if has_focus_now { b"\x1b[I" } else { b"\x1b[O" });
+        }
+        view.was_focused = has_focus_now;
+    }
+
+    // ----- keyboard ----------------------------------------------------------------------
+    if focused && had_focus {
+        let events = ui.input(|i| i.filtered_events(&TERM_FILTER));
+        // Option as Meta: text typed with Option held goes out as ESC + the character the
+        // layout produces without Option (winit delivers it that way), for any layout.
+        let meta = style.option_as_meta && ui.input(|i| i.modifiers.alt && !i.modifiers.ctrl);
+        let modes = KeyModes {
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+        };
+        let mut typed = Vec::new();
+        for event in events {
+            match event {
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    // ⌘ combinations are the app's (macOS). On Windows and Linux Ctrl goes to the
+                    // remote program; the app's own shortcuts were taken out before.
+                    if modifiers.mac_cmd {
+                        continue;
+                    }
+                    let mods = mods_of(modifiers);
+                    if modifiers.shift && !mode.contains(TermMode::ALT_SCREEN) {
+                        let scroll = match key {
+                            Key::PageUp => Some(Scroll::PageUp),
+                            Key::PageDown => Some(Scroll::PageDown),
+                            Key::Home => Some(Scroll::Top),
+                            Key::End => Some(Scroll::Bottom),
+                            _ => None,
+                        };
+                        if let Some(s) = scroll {
+                            term.scroll_display(s);
+                            continue;
+                        }
+                    }
+                    if !alive {
+                        if key == Key::Enter {
+                            out.reconnect = true;
+                        }
+                        continue;
+                    }
+                    if let Some(bytes) = input::encode_key(key, mods, modes) {
+                        typed.extend(bytes);
+                    }
+                }
+                Event::Text(text) => {
+                    if !alive {
+                        continue;
+                    }
+                    if meta {
+                        typed.push(0x1b);
+                    }
+                    typed.extend_from_slice(text.as_bytes());
+                }
+                // On Windows and Linux egui turns Ctrl+C, Ctrl+X and Ctrl+V into these events, but
+                // in a terminal plain Ctrl+C belongs to the remote program: only Ctrl+Shift+C
+                // and Ctrl+Shift+V (and the menu) copy and paste, as in other terminals there.
+                // Windows Terminal's habits also work there: Ctrl+C copies while text is
+                // selected, and Ctrl+V pastes.
+                Event::Paste(text) if alive => {
+                    let requested =
+                        PASTE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    if cfg!(target_os = "macos") || cfg!(windows) || shift || requested {
+                        typed.extend(input::encode_paste(
+                            &text,
+                            mode.contains(TermMode::BRACKETED_PASTE),
+                        ));
+                    } else {
+                        typed.push(0x16); // Ctrl+V
+                    }
+                }
+                Event::Copy | Event::Cut => {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    let selected = term.selection_to_string().filter(|s| !s.is_empty());
+                    let copies =
+                        cfg!(target_os = "macos") || shift || (cfg!(windows) && selected.is_some());
+                    if copies {
+                        if let Some(text) = selected {
+                            ui.ctx().copy_text(text);
+                            if !cfg!(target_os = "macos") {
+                                term.selection = None;
+                            }
+                        }
+                    } else if alive {
+                        typed.push(if event == Event::Copy { 0x03 } else { 0x18 }); // Ctrl+C / Ctrl+X
+                    }
+                }
+                Event::Ime(ImeEvent::Preedit { text, .. }) => view.preedit = text,
+                Event::Ime(ImeEvent::Commit(text)) => {
+                    view.preedit.clear();
+                    if alive {
+                        typed.extend_from_slice(text.as_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !typed.is_empty() {
+            term.scroll_display(Scroll::Bottom);
+            term.selection = None;
+            view.blink_epoch = ui.input(|i| i.time);
+            out.input.extend(typed);
+        }
+    }
+
+    // ----- mouse -------------------------------------------------------------------------
+    let offset = term.grid().display_offset();
+    let hover = response.hover_pos();
+    let mouse_mode = mode.intersects(TermMode::MOUSE_MODE) && alive;
+    let shift_held = ui.input(|i| i.modifiers.shift);
+    let sgr = mode.contains(TermMode::SGR_MOUSE);
+    if mouse_mode && !shift_held && input_enabled {
+        let events = ui.input(|i| i.events.clone());
+        for event in events {
+            match event {
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } => {
+                    let b = match button {
+                        PointerButton::Primary => MouseButton::Left,
+                        PointerButton::Middle => MouseButton::Middle,
+                        PointerButton::Secondary => MouseButton::Right,
+                        _ => continue,
+                    };
+                    // Only presses that land on the terminal itself, not on a menu, popup or
+                    // dialog drawn over it.
+                    if pressed && (!rect.contains(pos) || !on_terminal_layer(ui, pos)) {
+                        continue;
+                    }
+                    if !pressed && view.reported_button != Some(b) {
+                        continue;
+                    }
+                    let (col, row, _) = cell_at(pos, origin, cell, size);
+                    let action = if pressed {
+                        MouseAction::Press
+                    } else {
+                        MouseAction::Release
+                    };
+                    view.reported_button = pressed.then_some(b);
+                    view.last_report_cell = Some((col, row));
+                    if let Some(bytes) =
+                        input::encode_mouse(b, action, mods_of(modifiers), col, row, sgr)
+                    {
+                        out.input.extend(bytes);
+                    }
+                }
+                Event::PointerMoved(pos) => {
+                    let report = match view.reported_button {
+                        Some(_) => mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION),
+                        None => {
+                            mode.contains(TermMode::MOUSE_MOTION)
+                                && rect.contains(pos)
+                                && on_terminal_layer(ui, pos)
+                        }
+                    };
+                    if !report {
+                        continue;
+                    }
+                    let (col, row, _) = cell_at(pos, origin, cell, size);
+                    if view.last_report_cell == Some((col, row)) {
+                        continue;
+                    }
+                    view.last_report_cell = Some((col, row));
+                    let b = view.reported_button.unwrap_or(MouseButton::None);
+                    let mods = mods_of(ui.input(|i| i.modifiers));
+                    if let Some(bytes) =
+                        input::encode_mouse(b, MouseAction::Motion, mods, col, row, sgr)
+                    {
+                        out.input.extend(bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        view.reported_button = None;
+        view.last_report_cell = None;
+        if input_enabled {
+            let press_origin = ui.input(|i| i.pointer.press_origin());
+            if response.drag_started_by(PointerButton::Primary)
+                && let Some(p) = press_origin
+            {
+                let (col, row, side) = cell_at(p, origin, cell, size);
+                let ty = if ui.input(|i| i.modifiers.alt) {
+                    SelectionType::Block
+                } else {
+                    SelectionType::Simple
+                };
+                term.selection = Some(Selection::new(ty, grid_point(offset, col, row), side));
+            }
+            if response.dragged_by(PointerButton::Primary)
+                && let Some(p) = response.interact_pointer_pos()
+            {
+                // Auto-scroll while dragging past the edges.
+                if p.y < rect.top() {
+                    term.scroll_display(Scroll::Delta(1));
+                    ui.ctx().request_repaint_after(Duration::from_millis(30));
+                } else if p.y > rect.bottom() {
+                    term.scroll_display(Scroll::Delta(-1));
+                    ui.ctx().request_repaint_after(Duration::from_millis(30));
+                }
+                let offset = term.grid().display_offset();
+                let (col, row, side) = cell_at(p, origin, cell, size);
+                if let Some(sel) = term.selection.as_mut() {
+                    sel.update(grid_point(offset, col, row), side);
+                }
+            }
+            if response.drag_stopped()
+                && style.copy_on_select
+                && let Some(text) = term.selection_to_string()
+            {
+                ui.ctx().copy_text(text);
+            }
+            if let Some(p) = hover {
+                let (col, row, side) = cell_at(p, origin, cell, size);
+                if response.triple_clicked() {
+                    term.selection = Some(Selection::new(
+                        SelectionType::Lines,
+                        grid_point(offset, col, row),
+                        side,
+                    ));
+                } else if response.double_clicked() {
+                    term.selection = Some(Selection::new(
+                        SelectionType::Semantic,
+                        grid_point(offset, col, row),
+                        side,
+                    ));
+                } else if response.clicked_by(PointerButton::Primary) {
+                    term.selection = None;
+                }
+                if (response.double_clicked() || response.triple_clicked())
+                    && style.copy_on_select
+                    && let Some(text) = term.selection_to_string()
+                {
+                    ui.ctx().copy_text(text);
+                }
+            }
+        }
+    }
+
+    // Wheel: report, send arrows (alternate screen), or scroll the history.
+    if let (Some(hover_pos), true) = (hover, input_enabled) {
+        let wheel: f32 = ui.input(|i| {
+            i.events
+                .iter()
+                .map(|e| match e {
+                    Event::MouseWheel { unit, delta, .. } => match unit {
+                        MouseWheelUnit::Point => delta.y / cell.y,
+                        MouseWheelUnit::Line => delta.y,
+                        MouseWheelUnit::Page => delta.y * size.rows as f32,
+                    },
+                    _ => 0.0,
+                })
+                .sum()
+        });
+        view.scroll_accum += wheel;
+        let lines = view.scroll_accum.trunc() as i32;
+        if lines != 0 {
+            view.scroll_accum -= lines as f32;
+            if mouse_mode && !shift_held {
+                let (col, row, _) = cell_at(hover_pos, origin, cell, size);
+                let b = if lines > 0 {
+                    MouseButton::WheelUp
+                } else {
+                    MouseButton::WheelDown
+                };
+                for _ in 0..lines.unsigned_abs().min(10) {
+                    if let Some(bytes) =
+                        input::encode_mouse(b, MouseAction::Press, Mods::default(), col, row, sgr)
+                    {
+                        out.input.extend(bytes);
+                    }
+                }
+            } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) && alive {
+                let seq: &[u8] = if lines > 0 { b"\x1bOA" } else { b"\x1bOB" };
+                for _ in 0..lines.unsigned_abs().min(10) {
+                    out.input.extend_from_slice(seq);
+                }
+            } else {
+                term.scroll_display(Scroll::Delta(lines));
+            }
+        }
+    }
+    if hover.is_some() {
+        ui.ctx().set_cursor_icon(if mouse_mode && !shift_held {
+            egui::CursorIcon::Default
+        } else {
+            egui::CursorIcon::Text
+        });
+    }
+
+    // ----- render ------------------------------------------------------------------------
+    let painter = ui.painter_at(rect);
+    let scheme = style.scheme;
+    // Client-side smart highlighting for plain unstyled terminal lines (skipped in full-screen
+    // TUI apps such as vim, htop, or tmux).
+    let row_highlights: Vec<Option<Vec<Option<Color32>>>> = if !mode.contains(TermMode::ALT_SCREEN)
+    {
+        let grid = term.grid();
+        let disp_off = grid.display_offset();
+        let mut row_bytes = vec![b' '; size.cols];
+        let mut row_plain = vec![false; size.cols];
+        (0..size.rows)
+            .map(|row| {
+                let line = alacritty_terminal::index::Line(row as i32 - disp_off as i32);
+                let grid_row = &grid[line];
+                for col in 0..size.cols {
+                    let c = &grid_row[Column(col)];
+                    let is_plain = c.fg == Color::Named(NamedColor::Foreground)
+                        && c.bg == Color::Named(NamedColor::Background)
+                        && !c.flags.intersects(
+                            Flags::INVERSE
+                                | Flags::DIM
+                                | Flags::HIDDEN
+                                | Flags::WIDE_CHAR
+                                | Flags::WIDE_CHAR_SPACER,
+                        );
+                    row_plain[col] = is_plain;
+                    row_bytes[col] = if c.c.is_ascii() && !c.c.is_ascii_control() {
+                        c.c as u8
+                    } else if !c.c.is_control() && !c.c.is_whitespace() {
+                        0x80
+                    } else {
+                        b' '
+                    };
+                }
+                highlight::highlight_row(&row_bytes, &row_plain, scheme)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let content = term.renderable_content();
+    let colors = content.colors;
+    let default_bg = palette(257, colors, scheme);
+    painter.rect_filled(rect, CornerRadius::ZERO, default_bg);
+
+    let offset = content.display_offset;
+    let selection = content.selection;
+    let cursor = content.cursor;
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let cell_rect = |col: usize, row: usize, width: usize| {
+        let x0 = snap(origin.x + col as f32 * cell.x);
+        let x1 = snap(origin.x + (col + width) as f32 * cell.x);
+        let y0 = snap(origin.y + row as f32 * cell.y);
+        let y1 = snap(origin.y + (row + 1) as f32 * cell.y);
+        Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
+    };
+
+    let mut runs: Vec<(usize, TextRun)> = Vec::new();
+    let mut singles: Vec<(usize, usize, String, RunStyle, usize)> = Vec::new(); // row, col, text, style, width
+    let mut bg_run: Option<(usize, usize, usize, Color32)> = None; // row, start col, end col, color
+    let flush_bg = |run: &mut Option<(usize, usize, usize, Color32)>| {
+        if let Some((row, start, end, color)) = run.take() {
+            let r = cell_rect(start, row, end - start);
+            painter.rect_filled(r, CornerRadius::ZERO, color);
+        }
+    };
+    let mut current: Option<(usize, TextRun)> = None;
+    let mut cursor_cell: Option<(usize, usize, String, Color32, Color32, bool)> = None;
+
+    for indexed in content.display_iter {
+        let Some(vp) = term::point_to_viewport(offset, indexed.point) else {
+            continue;
+        };
+        let (row, col) = (vp.line, vp.column.0);
+        if row >= size.rows || col >= size.cols {
+            continue;
+        }
+        let flags = indexed.cell.flags;
+        if flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let mut fg = resolve_fg(indexed.cell.fg, flags, colors, scheme);
+        if let Some(hl) = row_highlights
+            .get(row)
+            .and_then(|r| r.as_ref())
+            .and_then(|cols| cols.get(col))
+            .copied()
+            .flatten()
+        {
+            fg = hl;
+        }
+        let mut bg = resolve_bg(indexed.cell.bg, colors, scheme);
+        if flags.contains(Flags::INVERSE) {
+            let new_fg = bg.unwrap_or(default_bg);
+            bg = Some(fg);
+            fg = new_fg;
+        }
+        let selected = selection.is_some_and(|s| s.contains(indexed.point));
+        if selected {
+            bg = Some(scheme.selection);
+        }
+        let width = if flags.contains(Flags::WIDE_CHAR) {
+            2
+        } else {
+            1
+        };
+
+        // Background runs.
+        match (&mut bg_run, bg) {
+            (Some((r, _, end, color)), Some(c)) if *r == row && *end == col && *color == c => {
+                *end = col + width
+            }
+            (_, Some(c)) => {
+                flush_bg(&mut bg_run);
+                bg_run = Some((row, col, col + width, c));
+            }
+            (_, None) => flush_bg(&mut bg_run),
+        }
+
+        let mut ch = indexed.cell.c;
+        if ch == '\t' || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+            ch = ' ';
+        }
+        let hidden = flags.contains(Flags::HIDDEN);
+        let underline = if flags.contains(Flags::DOUBLE_UNDERLINE) {
+            2
+        } else if flags
+            .intersects(Flags::UNDERCURL | Flags::DOTTED_UNDERLINE | Flags::DASHED_UNDERLINE)
+        {
+            3
+        } else if flags.contains(Flags::UNDERLINE) {
+            1
+        } else {
+            0
+        };
+        let run_style = RunStyle {
+            fg,
+            bold: flags.contains(Flags::BOLD),
+            italic: flags.contains(Flags::ITALIC),
+            underline,
+            underline_color: indexed
+                .cell
+                .underline_color()
+                .map(|c| resolve_fg(c, flags, colors, scheme)),
+            strike: flags.contains(Flags::STRIKEOUT),
+        };
+
+        let is_cursor = cursor.shape != CursorShape::Hidden
+            && cursor.point == indexed.point
+            && (cursor.point.line.0 + offset as i32) < size.rows as i32;
+        if is_cursor {
+            let mut text = ch.to_string();
+            if let Some(extra) = indexed.cell.zerowidth() {
+                text.extend(extra.iter());
+            }
+            cursor_cell = Some((row, col, text, fg, bg.unwrap_or(default_bg), width == 2));
+        }
+
+        let zerowidth = indexed.cell.zerowidth().is_some_and(|z| !z.is_empty());
+        let simple = ch.is_ascii() && width == 1 && !zerowidth;
+        let blank = ch == ' ' && underline == 0 && !run_style.strike;
+        if hidden || blank {
+            if let Some(run) = current.take() {
+                runs.push(run);
+            }
+            continue;
+        }
+        if simple {
+            match &mut current {
+                Some((r, run))
+                    if *r == row && run.col + run.text.len() == col && run.style == run_style =>
+                {
+                    run.text.push(ch)
+                }
+                _ => {
+                    if let Some(run) = current.take() {
+                        runs.push(run);
+                    }
+                    current = Some((
+                        row,
+                        TextRun {
+                            col,
+                            text: ch.to_string(),
+                            style: run_style,
+                        },
+                    ));
+                }
+            }
+        } else {
+            if let Some(run) = current.take() {
+                runs.push(run);
+            }
+            let mut text = ch.to_string();
+            if let Some(extra) = indexed.cell.zerowidth() {
+                text.extend(extra.iter());
+            }
+            singles.push((row, col, text, run_style, width));
+        }
+    }
+    flush_bg(&mut bg_run);
+    if let Some(run) = current.take() {
+        runs.push(run);
+    }
+
+    let paint_text =
+        |row: usize, col: usize, text: &str, st: &RunStyle, width: usize, color: Color32| {
+            let r = cell_rect(col, row, width.max(text.chars().count().min(1)));
+            if text.chars().count() == 1
+                && draw_special(
+                    &painter,
+                    text.chars().next().unwrap(),
+                    cell_rect(col, row, width),
+                    color,
+                    ppp,
+                )
+            {
+                return;
+            }
+            let real_face = (!st.bold || style.real_bold) && (!st.italic || style.real_italic);
+            let fam = if real_face {
+                family(st.bold, st.italic)
+            } else {
+                family(st.bold && style.real_bold, st.italic && style.real_italic)
+            };
+            let font = FontId::new(style.font_size, fam);
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                text,
+                0.0,
+                egui::TextFormat {
+                    font_id: font,
+                    color,
+                    italics: st.italic && !style.real_italic,
+                    line_height: Some(cell.y),
+                    valign: egui::Align::Center,
+                    ..Default::default()
+                },
+            );
+            job.wrap = egui::text::TextWrapping::no_max_width();
+            let galley = painter.layout_job(job);
+            let pos = pos2(r.left(), r.top());
+            if st.bold && !style.real_bold {
+                painter.galley(
+                    pos + vec2(0.5 / ppp.max(1.0) * 2.0 * 0.5, 0.0),
+                    galley.clone(),
+                    color,
+                );
+            }
+            painter.galley(pos, galley, color);
+        };
+    let decorate = |row: usize, col: usize, width: usize, st: &RunStyle| {
+        let r = cell_rect(col, row, width);
+        let thickness = (1.0 / ppp).max(1.0 / ppp * 1.0).max(0.5);
+        let ucolor = st.underline_color.unwrap_or(st.fg);
+        if st.underline > 0 {
+            let y = snap(r.bottom() - thickness * 1.5);
+            painter.hline(r.x_range(), y, Stroke::new(thickness.max(1.0), ucolor));
+            if st.underline == 2 {
+                painter.hline(
+                    r.x_range(),
+                    y - 2.0,
+                    Stroke::new(thickness.max(1.0), ucolor),
+                );
+            }
+        }
+        if st.strike {
+            painter.hline(
+                r.x_range(),
+                snap(r.center().y),
+                Stroke::new(thickness.max(1.0), st.fg),
+            );
+        }
+    };
+
+    for (row, run) in &runs {
+        paint_text(
+            *row,
+            run.col,
+            &run.text,
+            &run.style,
+            run.text.len(),
+            run.style.fg,
+        );
+        decorate(*row, run.col, run.text.len(), &run.style);
+    }
+    for (row, col, text, st, width) in &singles {
+        paint_text(*row, *col, text, st, *width, st.fg);
+        decorate(*row, *col, *width, st);
+    }
+
+    // Cursor.
+    let blink_on = if style.cursor_blink && has_focus_now && alive {
+        let t = ui.input(|i| i.time) - view.blink_epoch;
+        let phase = (t / 0.53).floor() as i64;
+        let next = (phase + 1) as f64 * 0.53 - t;
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(next.max(0.01)));
+        phase % 2 == 0
+    } else {
+        true
+    };
+    let cursor_color = colors[NamedColor::Cursor as usize]
+        .map(rgb)
+        .unwrap_or(scheme.cursor);
+    let mut cursor_rect = None;
+    if let Some((row, col, text, fg, bg, wide)) = cursor_cell {
+        let r = cell_rect(col, row, if wide { 2 } else { 1 });
+        cursor_rect = Some(r);
+        out.cursor_cell = Some(r);
+        if !alive {
+            // An ended session has no cursor: the pane draws its hint there instead.
+        } else if !view.preedit.is_empty() {
+            // Drawn below.
+        } else if !has_focus_now {
+            painter.rect_stroke(
+                r,
+                CornerRadius::ZERO,
+                Stroke::new(1.0, cursor_color),
+                StrokeKind::Inside,
+            );
+        } else if blink_on {
+            match cursor.shape {
+                CursorShape::Beam => {
+                    painter.rect_filled(
+                        Rect::from_min_size(r.min, vec2(2.0f32.max(1.0 / ppp), r.height())),
+                        CornerRadius::ZERO,
+                        cursor_color,
+                    );
+                }
+                CursorShape::Underline => {
+                    painter.rect_filled(
+                        Rect::from_min_max(pos2(r.left(), r.bottom() - 2.0), r.max),
+                        CornerRadius::ZERO,
+                        cursor_color,
+                    );
+                }
+                CursorShape::HollowBlock => {
+                    painter.rect_stroke(
+                        r,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0, cursor_color),
+                        StrokeKind::Inside,
+                    );
+                }
+                _ => {
+                    painter.rect_filled(r, CornerRadius::ZERO, cursor_color);
+                    let text_color = if bg == cursor_color { fg } else { bg };
+                    if text.trim() != "" {
+                        let st = RunStyle {
+                            fg: text_color,
+                            bold: false,
+                            italic: false,
+                            underline: 0,
+                            underline_color: None,
+                            strike: false,
+                        };
+                        paint_text(row, col, &text, &st, if wide { 2 } else { 1 }, text_color);
+                    }
+                }
+            }
+        }
+        let _ = fg;
+    }
+    drop(term);
+
+    // IME pre-edit text and candidate window position.
+    if focused {
+        let anchor = cursor_rect.unwrap_or_else(|| Rect::from_min_size(origin, cell));
+        if !view.preedit.is_empty() {
+            let font = FontId::new(style.font_size, family(false, false));
+            let galley = painter.layout_no_wrap(view.preedit.clone(), font, scheme.foreground);
+            let r = Rect::from_min_size(anchor.min, vec2(galley.size().x.max(cell.x), cell.y));
+            painter.rect_filled(r, CornerRadius::ZERO, default_bg);
+            painter.galley(anchor.min, galley, scheme.foreground);
+            painter.hline(
+                r.x_range(),
+                r.bottom() - 1.0,
+                Stroke::new(1.0, scheme.foreground),
+            );
+        }
+        let to_global = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default();
+        ui.output_mut(|o| {
+            o.ime = Some(egui::output::IMEOutput {
+                purpose: egui::IMEPurpose::Terminal,
+                rect: to_global * anchor,
+                cursor_rect: to_global * anchor,
+                should_interrupt_composition: false,
+            })
+        });
+    }
+
+    // Context menu.
+    // In mouse-reporting mode the right button belongs to the remote program: Shift+right-click
+    // opens the menu, which then stays open after Shift is released.
+    if mouse_mode && !shift_held && !view.menu_open {
+        return out;
+    }
+    let menu = response.context_menu(|ui| {
+        ui.set_min_width(180.0);
+        let has_sel = shared
+            .term
+            .lock()
+            .selection
+            .as_ref()
+            .is_some_and(|s| !s.is_empty());
+        if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked() {
+            if let Some(text) = shared.term.lock().selection_to_string() {
+                ui.ctx().copy_text(text);
+            }
+            ui.close();
+        }
+        if ui.add_enabled(alive, egui::Button::new("Paste")).clicked() {
+            request_paste();
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ui.close();
+        }
+        if ui.button("Select All").clicked() {
+            select_all(shared);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Split Right").clicked() {
+            out.split = Some(SplitDir::Horizontal);
+            ui.close();
+        }
+        if ui.button("Split Down").clicked() {
+            out.split = Some(SplitDir::Vertical);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Bigger Text").clicked() {
+            out.action = Some(Action::FontBigger);
+            ui.close();
+        }
+        if ui.button("Smaller Text").clicked() {
+            out.action = Some(Action::FontSmaller);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Clear Scrollback").clicked() {
+            clear_scrollback(shared);
+            ui.close();
+        }
+    });
+    view.menu_open = menu.is_some();
+    out
+}
+
+fn on_terminal_layer(ui: &Ui, pos: Pos2) -> bool {
+    ui.ctx()
+        .layer_id_at(pos)
+        .is_none_or(|layer| layer == ui.layer_id())
+}
+
+/// Set by the menu's Paste (Windows and Linux): the next paste event is a paste, not a typed
+/// Ctrl+V.
+static PASTE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_paste() {
+    PASTE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn select_all(shared: &TermShared) {
+    let mut term = shared.term.lock();
+    let start = Point::new(term.topmost_line(), Column(0));
+    let end = Point::new(term.bottommost_line(), term.last_column());
+    let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+    sel.update(end, Side::Right);
+    term.selection = Some(sel);
+}
+
+/// Clears the scrollback. While a full-screen program has the alternate screen, the history
+/// belongs to the normal screen: it is cleared as soon as the program leaves.
+pub fn clear_scrollback(shared: &TermShared) {
+    let mut term = shared.term.lock();
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        shared.notes.lock().clear_history_pending = true;
+    } else {
+        term.grid_mut().clear_history();
+    }
+    term.selection = None;
+}
+
+pub fn copy_selection(ctx: &egui::Context, shared: &TermShared) -> bool {
+    match shared.term.lock().selection_to_string() {
+        Some(text) => {
+            ctx.copy_text(text);
+            true
+        }
+        None => false,
+    }
+}
+
+/// A selection that names a remote path: one line starting with `/` or `~`, without control
+/// characters.
+#[allow(dead_code)]
+fn looks_like_path(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() < 1024
+        && (text.starts_with('/') || text == "~" || text.starts_with("~/"))
+        && !text.chars().any(|c| c.is_control())
+}
+
+#[cfg(test)]
+mod path_tests {
+    #[test]
+    fn selections_that_are_paths() {
+        assert!(super::looks_like_path("/var/log/nginx"));
+        assert!(super::looks_like_path("~/app/config.yml"));
+        assert!(!super::looks_like_path("ls -lh"));
+        assert!(!super::looks_like_path("/a\nb"));
+        assert!(!super::looks_like_path(""));
+    }
+}

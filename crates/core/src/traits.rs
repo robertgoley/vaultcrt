@@ -1,0 +1,567 @@
+//! Core extension-point traits and deferred-feature stubs.
+//!
+//! Features intentionally deferred from the initial targeted build (Serial, Kerberos/GSSAPI,
+//! PKCS#11, OpenBao REST backend, Zmodem/Kermit, scripting hooks) are represented by clean
+//! traits and explicit stub implementations so they can be plugged in without refactoring.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::crypto::{self, EncryptedBlob};
+
+/// Standard errors returned by extension traits and stubs.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("unsupported or deferred feature: {0}")]
+    UnsupportedFeature(String),
+    #[error("credential not found: {0}")]
+    NotFound(String),
+    #[error("invalid credential reference: {0}")]
+    InvalidReference(String),
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type CoreResult<T> = Result<T, CoreError>;
+
+/// Supported terminal emulation profiles (targeted VT100/VT220/Linux/xterm family).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Emulation {
+    Vt100,
+    Vt220,
+    Linux,
+    Xterm,
+    #[default]
+    Xterm256Color,
+}
+
+impl Emulation {
+    pub const ALL: [Emulation; 5] = [
+        Emulation::Vt100,
+        Emulation::Vt220,
+        Emulation::Linux,
+        Emulation::Xterm,
+        Emulation::Xterm256Color,
+    ];
+
+    /// Value reported to remote hosts via `$TERM`.
+    pub const fn term_env(self) -> &'static str {
+        match self {
+            Emulation::Vt100 => "vt100",
+            Emulation::Vt220 => "vt220",
+            Emulation::Linux => "linux",
+            Emulation::Xterm => "xterm",
+            Emulation::Xterm256Color => "xterm-256color",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Emulation::Vt100 => "VT100",
+            Emulation::Vt220 => "VT220",
+            Emulation::Linux => "Linux",
+            Emulation::Xterm => "Xterm",
+            Emulation::Xterm256Color => "Xterm-256color",
+        }
+    }
+}
+
+impl std::fmt::Display for Emulation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.term_env())
+    }
+}
+
+/// Session transport protocol.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProtocolKind {
+    #[default]
+    Ssh2,
+    Telnet,
+    Raw,
+    LocalShell,
+    Mock,
+    /// Deferred stub: direct serial port transport.
+    Serial,
+}
+
+impl ProtocolKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            ProtocolKind::Ssh2 => "SSH2",
+            ProtocolKind::Telnet => "Telnet",
+            ProtocolKind::Raw => "Raw TCP",
+            ProtocolKind::LocalShell => "Local Shell",
+            ProtocolKind::Mock => "Mock",
+            ProtocolKind::Serial => "Serial (stub)",
+        }
+    }
+
+    pub const fn default_port(self) -> u16 {
+        match self {
+            ProtocolKind::Ssh2 => 22,
+            ProtocolKind::Telnet => 23,
+            ProtocolKind::Raw => 23,
+            ProtocolKind::LocalShell | ProtocolKind::Mock | ProtocolKind::Serial => 0,
+        }
+    }
+}
+
+/// Byte-oriented session transport abstraction (SSH2 shell, Telnet, Raw TCP, Local PTY, Mock).
+pub trait Transport: Send + Sync {
+    fn protocol(&self) -> ProtocolKind;
+    fn send_bytes(&self, data: &[u8]) -> CoreResult<()>;
+    fn resize(&self, cols: u16, rows: u16) -> CoreResult<()>;
+    fn close(&self) -> CoreResult<()>;
+    fn is_connected(&self) -> bool;
+}
+
+/// Stub for direct Serial port transport (deferred from initial scope).
+#[derive(Debug, Default)]
+pub struct SerialTransportStub {
+    pub port_name: String,
+    pub baud_rate: u32,
+}
+
+impl SerialTransportStub {
+    pub fn new(port_name: impl Into<String>, baud_rate: u32) -> Self {
+        Self {
+            port_name: port_name.into(),
+            baud_rate,
+        }
+    }
+}
+
+impl Transport for SerialTransportStub {
+    fn protocol(&self) -> ProtocolKind {
+        ProtocolKind::Serial
+    }
+
+    fn send_bytes(&self, _data: &[u8]) -> CoreResult<()> {
+        Err(CoreError::UnsupportedFeature(format!(
+            "Serial transport ({} @ {} baud) is stubbed and not implemented yet",
+            self.port_name, self.baud_rate
+        )))
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) -> CoreResult<()> {
+        Ok(())
+    }
+
+    fn close(&self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        false
+    }
+}
+
+/// Authentication method for SSH2 and other authenticated transports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AuthMethod {
+    #[default]
+    Auto,
+    Password,
+    PublicKey,
+    Agent,
+    KeyboardInteractive,
+    /// Deferred stub: Kerberos / GSSAPI authentication.
+    KerberosGssapi,
+    /// Deferred stub: PKCS#11 smart card / hardware token authentication.
+    Pkcs11,
+}
+
+/// Pluggable authentication provider trait.
+pub trait AuthProvider: Send + Sync {
+    fn method(&self) -> AuthMethod;
+    fn display_name(&self) -> &'static str;
+    fn is_available(&self) -> bool;
+    fn authenticate(&self, host: &str, username: &str) -> CoreResult<Vec<u8>>;
+}
+
+/// Stub for Kerberos / GSSAPI authentication (deferred).
+#[derive(Debug, Default)]
+pub struct KerberosGssapiStub;
+
+impl AuthProvider for KerberosGssapiStub {
+    fn method(&self) -> AuthMethod {
+        AuthMethod::KerberosGssapi
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Kerberos / GSSAPI (stub)"
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn authenticate(&self, _host: &str, _username: &str) -> CoreResult<Vec<u8>> {
+        Err(CoreError::UnsupportedFeature(
+            "Kerberos / GSSAPI authentication is stubbed and not implemented yet".into(),
+        ))
+    }
+}
+
+/// Stub for PKCS#11 smart-card authentication (deferred).
+#[derive(Debug, Default)]
+pub struct Pkcs11Stub;
+
+impl AuthProvider for Pkcs11Stub {
+    fn method(&self) -> AuthMethod {
+        AuthMethod::Pkcs11
+    }
+
+    fn display_name(&self) -> &'static str {
+        "PKCS#11 Smart Card (stub)"
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn authenticate(&self, _host: &str, _username: &str) -> CoreResult<Vec<u8>> {
+        Err(CoreError::UnsupportedFeature(
+            "PKCS#11 authentication is stubbed and not implemented yet".into(),
+        ))
+    }
+}
+
+/// Secret & credential storage abstraction.
+///
+/// Sessions store opaque references such as `local://<uuid>/password` or
+/// `openbao://secret/data/ssh/prod#password`, resolved through this trait.
+pub trait CredentialStore: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn get(&self, key: &str) -> CoreResult<Option<String>>;
+    fn set(&self, key: &str, value: &str) -> CoreResult<()>;
+    fn delete(&self, key: &str) -> CoreResult<()>;
+    fn list_keys(&self) -> CoreResult<Vec<String>>;
+}
+
+/// Parsed `openbao://<mount>/<path>[#<field>]` credential reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenBaoRef {
+    pub path: String,
+    pub field: Option<String>,
+}
+
+impl OpenBaoRef {
+    pub fn parse(uri: &str) -> CoreResult<Self> {
+        let rest = uri
+            .strip_prefix("openbao://")
+            .ok_or_else(|| CoreError::InvalidReference(format!("expected openbao:// URI, got {uri}")))?;
+        let (path, field) = match rest.split_once('#') {
+            Some((p, f)) if !f.is_empty() => (p.to_string(), Some(f.to_string())),
+            Some((p, _)) => (p.to_string(), None),
+            None => (rest.to_string(), None),
+        };
+        if path.trim().is_empty() {
+            return Err(CoreError::InvalidReference(
+                "openbao:// path must not be empty".into(),
+            ));
+        }
+        Ok(Self { path, field })
+    }
+}
+
+/// Stub for OpenBao KV v2 / SSH CA credential backend.
+#[derive(Clone, Debug)]
+pub struct OpenBaoCredentialStoreStub {
+    pub addr: String,
+    pub namespace: Option<String>,
+}
+
+impl OpenBaoCredentialStoreStub {
+    pub fn new(addr: impl Into<String>, namespace: Option<String>) -> Self {
+        Self {
+            addr: addr.into(),
+            namespace,
+        }
+    }
+}
+
+impl CredentialStore for OpenBaoCredentialStoreStub {
+    fn backend_name(&self) -> &'static str {
+        "OpenBao (stub)"
+    }
+
+    fn get(&self, key: &str) -> CoreResult<Option<String>> {
+        let _parsed = OpenBaoRef::parse(key)?;
+        Err(CoreError::UnsupportedFeature(format!(
+            "OpenBao backend ({}) is stubbed; KV v2 REST client not enabled yet",
+            self.addr
+        )))
+    }
+
+    fn set(&self, key: &str, _value: &str) -> CoreResult<()> {
+        let _parsed = OpenBaoRef::parse(key)?;
+        Err(CoreError::UnsupportedFeature(format!(
+            "OpenBao backend ({}) is stubbed; KV v2 writes not enabled yet",
+            self.addr
+        )))
+    }
+
+    fn delete(&self, key: &str) -> CoreResult<()> {
+        let _parsed = OpenBaoRef::parse(key)?;
+        Err(CoreError::UnsupportedFeature(format!(
+            "OpenBao backend ({}) is stubbed; KV v2 deletes not enabled yet",
+            self.addr
+        )))
+    }
+
+    fn list_keys(&self) -> CoreResult<Vec<String>> {
+        Err(CoreError::UnsupportedFeature(format!(
+            "OpenBao backend ({}) is stubbed; KV v2 listing not enabled yet",
+            self.addr
+        )))
+    }
+}
+
+/// Local encrypted credential store backed by Argon2id + XChaCha20-Poly1305 (`crate::crypto`).
+pub struct EncryptedFileCredentialStore {
+    path: PathBuf,
+    passphrase: String,
+    kdf_params: Option<(u32, u32, u32)>,
+    cache: RwLock<BTreeMap<String, String>>,
+}
+
+impl EncryptedFileCredentialStore {
+    /// Opens or initializes an encrypted credential file on disk.
+    pub fn open(path: impl AsRef<Path>, passphrase: impl Into<String>) -> CoreResult<Self> {
+        Self::open_with_params(path, passphrase, None)
+    }
+
+    /// Opens or initializes with explicit Argon2id parameters (useful for fast unit tests).
+    pub fn open_with_params(
+        path: impl AsRef<Path>,
+        passphrase: impl Into<String>,
+        kdf_params: Option<(u32, u32, u32)>,
+    ) -> CoreResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        let passphrase = passphrase.into();
+        let map = if path.exists() {
+            let raw = std::fs::read_to_string(&path)?;
+            let blob: EncryptedBlob = serde_json::from_str(&raw)
+                .map_err(|e| CoreError::Storage(format!("parse vault blob: {e}")))?;
+            let plain = crypto::decrypt(&passphrase, &blob)
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            serde_json::from_slice(&plain)
+                .map_err(|e| CoreError::Storage(format!("parse vault map: {e}")))?
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self {
+            path,
+            passphrase,
+            kdf_params,
+            cache: RwLock::new(map),
+        })
+    }
+
+    fn flush(&self, map: &BTreeMap<String, String>) -> CoreResult<()> {
+        let plain = serde_json::to_vec(map)
+            .map_err(|e| CoreError::Storage(format!("serialize vault map: {e}")))?;
+        let blob = match self.kdf_params {
+            Some(p) => crypto::encrypt_with(&self.passphrase, &plain, p),
+            None => crypto::encrypt(&self.passphrase, &plain),
+        }
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let raw = serde_json::to_string_pretty(&blob)
+            .map_err(|e| CoreError::Storage(format!("serialize vault blob: {e}")))?;
+        std::fs::write(&self.path, raw)?;
+        Ok(())
+    }
+}
+
+impl CredentialStore for EncryptedFileCredentialStore {
+    fn backend_name(&self) -> &'static str {
+        "Local Encrypted File (Argon2id + XChaCha20-Poly1305)"
+    }
+
+    fn get(&self, key: &str) -> CoreResult<Option<String>> {
+        Ok(self.cache.read().get(key).cloned())
+    }
+
+    fn set(&self, key: &str, value: &str) -> CoreResult<()> {
+        let mut guard = self.cache.write();
+        guard.insert(key.to_string(), value.to_string());
+        self.flush(&guard)
+    }
+
+    fn delete(&self, key: &str) -> CoreResult<()> {
+        let mut guard = self.cache.write();
+        guard.remove(key);
+        self.flush(&guard)
+    }
+
+    fn list_keys(&self) -> CoreResult<Vec<String>> {
+        Ok(self.cache.read().keys().cloned().collect())
+    }
+}
+
+/// Pluggable in-band file transfer protocol trait (Zmodem / Kermit deferred; SFTP lives in `termbot-net`).
+pub trait TransferProtocol: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn send_file(&self, local_path: &Path) -> CoreResult<()>;
+    fn receive_file(&self, dest_dir: &Path) -> CoreResult<PathBuf>;
+}
+
+#[derive(Debug, Default)]
+pub struct ZmodemStub;
+
+impl TransferProtocol for ZmodemStub {
+    fn name(&self) -> &'static str {
+        "Zmodem (stub)"
+    }
+
+    fn send_file(&self, _local_path: &Path) -> CoreResult<()> {
+        Err(CoreError::UnsupportedFeature(
+            "Zmodem transfer is stubbed and not implemented yet".into(),
+        ))
+    }
+
+    fn receive_file(&self, _dest_dir: &Path) -> CoreResult<PathBuf> {
+        Err(CoreError::UnsupportedFeature(
+            "Zmodem transfer is stubbed and not implemented yet".into(),
+        ))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct KermitStub;
+
+impl TransferProtocol for KermitStub {
+    fn name(&self) -> &'static str {
+        "Kermit (stub)"
+    }
+
+    fn send_file(&self, _local_path: &Path) -> CoreResult<()> {
+        Err(CoreError::UnsupportedFeature(
+            "Kermit transfer is stubbed and not implemented yet".into(),
+        ))
+    }
+
+    fn receive_file(&self, _dest_dir: &Path) -> CoreResult<PathBuf> {
+        Err(CoreError::UnsupportedFeature(
+            "Kermit transfer is stubbed and not implemented yet".into(),
+        ))
+    }
+}
+
+/// Scripting / automation hook trait (deferred; stubbed for future Lua/Python/WASM engines).
+pub trait ScriptHook: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn on_connect(&self, session_name: &str) -> CoreResult<()>;
+    fn on_disconnect(&self, session_name: &str) -> CoreResult<()>;
+    fn on_output_line(&self, line: &str) -> CoreResult<Option<String>>;
+}
+
+#[derive(Debug, Default)]
+pub struct NoopScriptHook;
+
+impl ScriptHook for NoopScriptHook {
+    fn name(&self) -> &'static str {
+        "No-op Script Hook (stub)"
+    }
+
+    fn on_connect(&self, _session_name: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    fn on_disconnect(&self, _session_name: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    fn on_output_line(&self, _line: &str) -> CoreResult<Option<String>> {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openbao_ref_parsing() {
+        let r = OpenBaoRef::parse("openbao://secret/data/ssh/prod#password").unwrap();
+        assert_eq!(r.path, "secret/data/ssh/prod");
+        assert_eq!(r.field.as_deref(), Some("password"));
+
+        let r2 = OpenBaoRef::parse("openbao://ssh/sign/ops").unwrap();
+        assert_eq!(r2.path, "ssh/sign/ops");
+        assert_eq!(r2.field, None);
+
+        assert!(OpenBaoRef::parse("local://foo").is_err());
+        assert!(OpenBaoRef::parse("openbao://").is_err());
+    }
+
+    #[test]
+    fn encrypted_file_credential_store_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("vault.enc.json");
+
+        {
+            let store =
+                EncryptedFileCredentialStore::open_with_params(&vault_path, "master-pw", Some((1024, 1, 1)))
+                    .unwrap();
+            store.set("sess-1/password", "hunter2").unwrap();
+            store.set("sess-2/passphrase", "correct-horse").unwrap();
+            assert_eq!(store.get("sess-1/password").unwrap().as_deref(), Some("hunter2"));
+            assert_eq!(store.list_keys().unwrap().len(), 2);
+        }
+
+        // Reopen with same passphrase
+        let reopened =
+            EncryptedFileCredentialStore::open_with_params(&vault_path, "master-pw", Some((1024, 1, 1)))
+                .unwrap();
+        assert_eq!(reopened.get("sess-1/password").unwrap().as_deref(), Some("hunter2"));
+        reopened.delete("sess-1/password").unwrap();
+        assert_eq!(reopened.get("sess-1/password").unwrap(), None);
+
+        // Wrong passphrase must fail
+        assert!(
+            EncryptedFileCredentialStore::open_with_params(&vault_path, "wrong-pw", Some((1024, 1, 1)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn deferred_stubs_return_unsupported() {
+        let serial = SerialTransportStub::new("/dev/ttyUSB0", 115200);
+        assert!(matches!(
+            serial.send_bytes(b"AT\r"),
+            Err(CoreError::UnsupportedFeature(_))
+        ));
+
+        let krb = KerberosGssapiStub;
+        assert!(!krb.is_available());
+        assert!(matches!(
+            krb.authenticate("host", "user"),
+            Err(CoreError::UnsupportedFeature(_))
+        ));
+
+        let bao = OpenBaoCredentialStoreStub::new("https://bao.internal:8200", None);
+        assert!(matches!(
+            bao.get("openbao://secret/data/ssh#pw"),
+            Err(CoreError::UnsupportedFeature(_))
+        ));
+    }
+}
