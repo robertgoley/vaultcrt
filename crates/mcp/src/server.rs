@@ -52,7 +52,7 @@ pub async fn serve_loopback(addr: SocketAddr, handler: McpHandler) -> Result<Mcp
                         continue;
                     }
                     let resp = match serde_json::from_str::<serde_json::Value>(&line) {
-                        Ok(req) => h.handle_jsonrpc(&req),
+                        Ok(req) => h.handle_jsonrpc_async(&req).await,
                         Err(e) => serde_json::json!({
                             "jsonrpc": "2.0",
                             "id": null,
@@ -81,7 +81,15 @@ mod tests {
     fn loopback_validation_blocks_external_interfaces() {
         assert!(validate_loopback(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9222)).is_ok());
         assert!(validate_loopback(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9222)).is_ok());
-        assert!(validate_loopback(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9222)).is_err());
-        assert!(validate_loopback(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 9222)).is_err());
+        assert!(
+            validate_loopback(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9222)).is_err()
+        );
+        assert!(
+            validate_loopback(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+                9222
+            ))
+            .is_err()
+        );
     }
 }

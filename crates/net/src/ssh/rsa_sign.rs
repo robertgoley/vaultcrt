@@ -93,8 +93,8 @@ impl russh::Signer for RingRsa {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use russh::keys::ssh_key::{Algorithm, Signature};
     use rsa::signature::Verifier;
+    use russh::keys::ssh_key::{Algorithm, Signature};
 
     fn keygen(dir: &std::path::Path, bits: &str) -> PrivateKey {
         let path = dir.join(format!("rsa{bits}"));

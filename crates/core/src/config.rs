@@ -22,6 +22,9 @@ pub enum ForwardKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortForward {
     pub kind: ForwardKind,
+    /// Local bind address for -L/-D listeners (default loopback); remote bind address for -R.
+    #[serde(default = "default_bind_host")]
+    pub bind_host: String,
     pub bind_port: u16,
     #[serde(default)]
     pub target_host: String,
@@ -33,6 +36,60 @@ pub struct PortForward {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_bind_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+impl Default for PortForward {
+    fn default() -> Self {
+        Self {
+            kind: ForwardKind::Dynamic,
+            bind_host: default_bind_host(),
+            bind_port: 1080,
+            target_host: String::new(),
+            target_port: 0,
+            enabled: true,
+        }
+    }
+}
+
+impl PortForward {
+    pub fn bind_host_or_loopback(&self) -> &str {
+        if self.bind_host.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            self.bind_host.trim()
+        }
+    }
+
+    /// OpenSSH-style description, e.g. "-D 127.0.0.1:1080".
+    pub fn describe(&self) -> String {
+        match self.kind {
+            ForwardKind::Local => format!(
+                "-L {}:{}:{}:{}",
+                self.bind_host_or_loopback(),
+                self.bind_port,
+                self.target_host,
+                self.target_port
+            ),
+            ForwardKind::Remote => format!(
+                "-R {}:{}:{}:{}",
+                self.bind_host_or_loopback(),
+                self.bind_port,
+                self.target_host,
+                self.target_port
+            ),
+            ForwardKind::Dynamic => {
+                format!(
+                    "-D {}:{} (SOCKS5)",
+                    self.bind_host_or_loopback(),
+                    self.bind_port
+                )
+            }
+        }
+    }
 }
 
 /// Concrete, fully resolved session configuration (also used as the root `Default` session).
@@ -374,9 +431,200 @@ impl SessionTree {
     }
 
     pub fn load_from_toml(path: &Path) -> Result<Self> {
-        let body = std::fs::read_to_string(path)
-            .with_context(|| format!("read {}", path.display()))?;
+        let body =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         Self::from_toml_str(&body)
+    }
+}
+
+impl SessionTree {
+    /// Writes sessions.toml atomically: serialize to a sibling temp file, fsync it, then
+    /// rename it over the destination so a crash never leaves a half-written file.
+    pub fn save_to_toml_atomic(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        let body = self.to_toml_string()?;
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "sessions.toml".into());
+        let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+        {
+            let mut f =
+                std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("replace {}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Loads sessions.toml; returns the starter sample tree when the file does not exist yet.
+    pub fn load_or_sample(path: &Path) -> Result<Self> {
+        if path.exists() {
+            Self::load_from_toml(path)
+        } else {
+            Ok(Self::sample())
+        }
+    }
+
+    /// Lists every folder as (id, "Parent/Child") path labels, depth-first (for folder pickers).
+    pub fn folder_choices(&self) -> Vec<(Uuid, String)> {
+        fn walk(nodes: &[SessionNode], prefix: &str, out: &mut Vec<(Uuid, String)>) {
+            for n in nodes {
+                if let SessionNode::Folder {
+                    id, name, children, ..
+                } = n
+                {
+                    let label = if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    out.push((*id, label.clone()));
+                    walk(children, &label, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.roots, "", &mut out);
+        out
+    }
+
+    /// Inserts node into parent folder (or at the root when None/not found).
+    pub fn insert_node(&mut self, parent: Option<Uuid>, node: SessionNode) {
+        if let Some(pid) = parent
+            && insert_into(&mut self.roots, pid, &node)
+        {
+            return;
+        }
+        self.roots.push(node);
+    }
+
+    /// Removes the node (and its subtree) with id, returning it.
+    pub fn remove_node(&mut self, id: Uuid) -> Option<SessionNode> {
+        remove_from(&mut self.roots, id)
+    }
+
+    /// Finds a node by id.
+    pub fn find_node(&self, id: Uuid) -> Option<&SessionNode> {
+        fn walk(nodes: &[SessionNode], id: Uuid) -> Option<&SessionNode> {
+            for n in nodes {
+                if n.id() == id {
+                    return Some(n);
+                }
+                if let SessionNode::Folder { children, .. } = n
+                    && let Some(found) = walk(children, id)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&self.roots, id)
+    }
+
+    /// Finds a mutable node by id.
+    pub fn find_node_mut(&mut self, id: Uuid) -> Option<&mut SessionNode> {
+        fn walk(nodes: &mut [SessionNode], id: Uuid) -> Option<&mut SessionNode> {
+            for n in nodes {
+                if n.id() == id {
+                    return Some(n);
+                }
+                if let SessionNode::Folder { children, .. } = n
+                    && let Some(found) = walk(children, id)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&mut self.roots, id)
+    }
+
+    /// Parent folder id of id (Some(None) = root, None = not found).
+    pub fn parent_of(&self, id: Uuid) -> Option<Option<Uuid>> {
+        fn walk(nodes: &[SessionNode], id: Uuid, parent: Option<Uuid>) -> Option<Option<Uuid>> {
+            for n in nodes {
+                if n.id() == id {
+                    return Some(parent);
+                }
+                if let SessionNode::Folder {
+                    id: fid, children, ..
+                } = n
+                    && let Some(found) = walk(children, id, Some(*fid))
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&self.roots, id, None)
+    }
+}
+
+fn insert_into(nodes: &mut [SessionNode], parent: Uuid, node: &SessionNode) -> bool {
+    for n in nodes.iter_mut() {
+        if let SessionNode::Folder { id, children, .. } = n {
+            if *id == parent {
+                children.push(node.clone());
+                return true;
+            }
+            if insert_into(children, parent, node) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn remove_from(nodes: &mut Vec<SessionNode>, id: Uuid) -> Option<SessionNode> {
+    if let Some(pos) = nodes.iter().position(|n| n.id() == id) {
+        return Some(nodes.remove(pos));
+    }
+    for n in nodes.iter_mut() {
+        if let SessionNode::Folder { children, .. } = n
+            && let Some(found) = remove_from(children, id)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Platform default configuration directory:
+/// - Linux: $XDG_CONFIG_HOME/termbot or ~/.config/termbot
+/// - Windows: %APPDATA%\TermBot
+/// - macOS: ~/Library/Application Support/TermBot
+pub fn default_config_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        dirs::config_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("TermBot")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("Library/Application Support/TermBot")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return std::path::PathBuf::from(xdg).join("termbot");
+        }
+        dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(".config/termbot")
     }
 }
 
@@ -437,5 +685,66 @@ mod tests {
         sample.save_to_toml(&path).unwrap();
         let loaded = SessionTree::load_from_toml(&path).unwrap();
         assert_eq!(sample, loaded);
+    }
+
+    #[test]
+    fn atomic_persistence_round_trip_and_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("sessions.toml");
+        let mut tree = SessionTree::load_or_sample(&path).unwrap();
+        let folder = Uuid::new_v4();
+        tree.insert_node(
+            None,
+            SessionNode::Folder {
+                id: folder,
+                name: "Prod".into(),
+                defaults: SessionOverride::default(),
+                children: vec![],
+            },
+        );
+        let sess = Uuid::new_v4();
+        tree.insert_node(
+            Some(folder),
+            SessionNode::Session {
+                id: sess,
+                name: "db".into(),
+                overrides: SessionOverride {
+                    host: Some("db.prod".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(tree.parent_of(sess), Some(Some(folder)));
+        assert!(
+            tree.folder_choices()
+                .iter()
+                .any(|(id, l)| *id == folder && l == "Prod")
+        );
+        tree.save_to_toml_atomic(&path).unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let mut loaded = SessionTree::load_or_sample(&path).unwrap();
+        assert_eq!(loaded, tree);
+        if let Some(SessionNode::Session { name, .. }) = loaded.find_node_mut(sess) {
+            *name = "db-renamed".into();
+        } else {
+            panic!("session missing");
+        }
+        let removed = loaded.remove_node(folder).unwrap();
+        assert_eq!(removed.name(), "Prod");
+        assert!(loaded.find_node(sess).is_none());
+        loaded.save_to_toml_atomic(&path).unwrap();
+        assert_eq!(SessionTree::load_from_toml(&path).unwrap(), loaded);
+    }
+
+    #[test]
+    fn default_config_dir_is_named_for_app() {
+        let d = default_config_dir();
+        let name = d.file_name().unwrap().to_string_lossy().to_lowercase();
+        assert_eq!(name, "termbot");
     }
 }

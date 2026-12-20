@@ -1,23 +1,39 @@
-//! Main SecureCRT-style application shell built on `eframe` / `egui` 0.38 and `egui_dock` 0.23.
+//! Main SecureCRT-style application shell built on eframe / egui 0.38 and egui_dock 0.23.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{self, Color32, RichText};
 use egui_dock::{DockArea, DockState, Style, TabViewer};
 use parking_lot::Mutex;
-use termbot_core::config::SessionTree;
-use termbot_core::traits::{Emulation, ProtocolKind, Transport};
+use termbot_core::config::{SessionConfig, SessionNode, SessionOverride, SessionTree};
+use termbot_core::secrets::OsKeyringStore;
+use termbot_core::traits::{CredentialStore, Emulation, ProtocolKind, Transport};
 use termbot_mcp::{McpServerHandle, TabHandle, TerminalRegistry};
 use termbot_net::local_pty::LocalPtyTransport;
 use termbot_net::mock::MockTransport;
-use termbot_term::core::{CursorPref, Feeder, GridSize, QueryPalette, SharedTerm, new_terminal, term_config};
+use termbot_net::ssh::session::{
+    HostKeyChallenge, HostKeyDecision, HostKeyPrompt, SshAuth, SshClient, SshConnectParams,
+};
+use termbot_net::switchable::SwitchableTransport;
+use termbot_term::core::{
+    CursorPref, Feeder, GridSize, QueryPalette, SharedTerm, new_terminal, term_config,
+};
 use termbot_term::scheme::SCHEMES;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::button_bar::show_button_bar;
 use crate::command_window::CommandWindowState;
+use crate::host_key_dialog::{
+    PendingCredential, PendingHostKey, PromptKind, show_credential_modal, show_host_key_modal,
+};
+use crate::quick_connect::{ConnectRequest, QuickConnectState};
+use crate::session_dialogs::{DialogOutcome, SessionDialog, SessionForm, show_dialog};
 use crate::session_manager::{SessionManagerAction, SessionManagerState};
 use crate::terminal_widget::{self, Action, RepaintThrottler, SplitDir, TermStyle, TermView};
 
@@ -28,22 +44,65 @@ struct SessionTab {
     shared: SharedTerm,
     _feeder: Arc<Mutex<Feeder>>,
     transport: Arc<dyn Transport>,
-    _mock: Option<Arc<MockTransport>>,
+    switchable: Option<Arc<SwitchableTransport>>,
+    mock: Option<Arc<MockTransport>>,
+    status: String,
     view: TermView,
 }
 
-/// Startup configuration passed from `main.rs`.
+/// Parameters for a background connection attempt.
+#[derive(Clone, Debug)]
+pub struct ConnectSpec {
+    pub title: String,
+    pub cfg: SessionConfig,
+    pub password: Option<String>,
+    pub passphrase: Option<String>,
+}
+
+enum ConnEvent {
+    HostKey {
+        tab_id: Uuid,
+        challenge: HostKeyChallenge,
+        reply: std::sync::mpsc::Sender<HostKeyDecision>,
+    },
+    NeedCredential {
+        tab_id: Uuid,
+        kind: PromptKind,
+        reply: oneshot::Sender<Option<String>>,
+    },
+    Connected {
+        tab_id: Uuid,
+        transport: Arc<dyn Transport>,
+    },
+    Failed {
+        tab_id: Uuid,
+        message: String,
+    },
+    Status {
+        tab_id: Uuid,
+        message: String,
+    },
+}
+
+/// Startup configuration passed from main.rs.
 pub struct AppOptions {
     pub start_mock: bool,
     pub mcp_addr: Option<SocketAddr>,
     pub runtime: Arc<tokio::runtime::Runtime>,
+    pub config_dir: PathBuf,
 }
 
 pub struct TermBotApp {
     ctx: egui::Context,
     tree: SessionTree,
+    config_path: PathBuf,
+    config_dir: PathBuf,
+    runtime: Arc<tokio::runtime::Runtime>,
+    credentials: Arc<dyn CredentialStore>,
     session_manager: SessionManagerState,
     command_window: CommandWindowState,
+    quick_connect: QuickConnectState,
+    dialog: Option<SessionDialog>,
     dock_state: DockState<Uuid>,
     tabs: HashMap<Uuid, SessionTab>,
     active_tab: Option<Uuid>,
@@ -53,25 +112,64 @@ pub struct TermBotApp {
     show_session_manager: bool,
     show_button_bar: bool,
     show_command_window: bool,
+    allow_mock: bool,
     scheme_index: usize,
     font_size: f32,
     status_notice: Option<String>,
+    events_tx: Sender<ConnEvent>,
+    events_rx: Receiver<ConnEvent>,
+    host_key_queue: VecDeque<PendingHostKey>,
+    credential_queue: VecDeque<PendingCredential>,
+}
+
+fn known_hosts_path(config_dir: &std::path::Path) -> PathBuf {
+    config_dir.join("known_hosts")
 }
 
 impl TermBotApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: AppOptions) -> Self {
         let ctx = cc.egui_ctx.clone();
         let registry = TerminalRegistry::new();
+        let (events_tx, events_rx) = channel();
+
+        let config_path = opts.config_dir.join("sessions.toml");
+        let (tree, load_notice) = match SessionTree::load_or_sample(&config_path) {
+            Ok(t) => {
+                let notice = if config_path.exists() {
+                    format!("Loaded {}", config_path.display())
+                } else {
+                    format!("New configuration: {}", config_path.display())
+                };
+                (t, Some(notice))
+            }
+            Err(e) => (
+                SessionTree::sample(),
+                Some(format!("Could not load {}: {e:#}", config_path.display())),
+            ),
+        };
 
         // Start loopback-only MCP server if explicitly opted in at runtime.
-        let (mcp_server, mcp_bound_addr, status_notice) = if let Some(addr) = opts.mcp_addr {
-            let handler = termbot_mcp::McpHandler::new(registry.clone());
+        let (mcp_server, mcp_bound_addr, mcp_notice) = if let Some(addr) = opts.mcp_addr {
+            #[allow(unused_mut)]
+            let mut handler = termbot_mcp::McpHandler::new(registry.clone());
+            #[cfg(feature = "mcp-test")]
+            {
+                cc.egui_ctx
+                    .add_plugin(egui_inspection::InspectionPlugin::new(Some(
+                        "TermBot".into(),
+                    )));
+                handler = handler.with_ui(ctx.clone());
+            }
             match opts
                 .runtime
                 .block_on(termbot_mcp::server::serve_loopback(addr, handler))
             {
                 Ok(handle) => {
                     let bound = handle.local_addr;
+                    let line = format!("TERMBOT_MCP_READY={bound}");
+                    println!("{line}");
+                    std::io::stdout().flush().ok();
+                    eprintln!("{line}");
                     (
                         Some(handle),
                         Some(bound),
@@ -86,9 +184,15 @@ impl TermBotApp {
 
         let mut app = Self {
             ctx,
-            tree: SessionTree::sample(),
+            tree,
+            config_path,
+            config_dir: opts.config_dir,
+            runtime: opts.runtime,
+            credentials: Arc::new(OsKeyringStore::default_service()),
             session_manager: SessionManagerState::default(),
             command_window: CommandWindowState::new(),
+            quick_connect: QuickConnectState::default(),
+            dialog: None,
             dock_state: DockState::new(Vec::new()),
             tabs: HashMap::new(),
             active_tab: None,
@@ -98,9 +202,14 @@ impl TermBotApp {
             show_session_manager: true,
             show_button_bar: true,
             show_command_window: true,
+            allow_mock: opts.start_mock,
             scheme_index: 0,
             font_size: 13.0,
-            status_notice,
+            status_notice: mcp_notice.or(load_notice),
+            events_tx,
+            events_rx,
+            host_key_queue: VecDeque::new(),
+            credential_queue: VecDeque::new(),
         };
 
         // Launch cleanly into a working Local Shell (or Mock Terminal if --mock was passed).
@@ -114,6 +223,16 @@ impl TermBotApp {
         app
     }
 
+    fn persist(&mut self, notice: String) {
+        match self.tree.save_to_toml_atomic(&self.config_path) {
+            Ok(()) => {
+                self.status_notice =
+                    Some(format!("{notice} (saved {})", self.config_path.display()))
+            }
+            Err(e) => self.status_notice = Some(format!("{notice}, but saving failed: {e:#}")),
+        }
+    }
+
     fn make_terminal(&self) -> (SharedTerm, Arc<Mutex<Feeder>>) {
         let scheme = &SCHEMES[self.scheme_index];
         let (shared, rx) = new_terminal(
@@ -125,42 +244,87 @@ impl TermBotApp {
         (shared, feeder)
     }
 
+    /// Output sink that feeds the terminal and writes terminal replies (DA, DSR, ...) back.
+    fn make_sink(
+        &self,
+        feeder: Arc<Mutex<Feeder>>,
+        reply_to: Arc<SwitchableTransport>,
+    ) -> termbot_net::OutputSink {
+        let throttler = RepaintThrottler::new(self.ctx.clone(), 16);
+        Arc::new(move |bytes| {
+            let (replies, _) = feeder.lock().feed(bytes);
+            if !replies.is_empty() {
+                let _ = reply_to.send_bytes(&replies);
+            }
+            throttler.request_repaint();
+        })
+    }
+
     fn open_local_shell_tab(&mut self, title: &str) -> anyhow::Result<Uuid> {
         let (shared, feeder) = self.make_terminal();
-        let throttler = RepaintThrottler::new(self.ctx.clone(), 16);
-        let feeder_sink = feeder.clone();
-        let sink: termbot_net::OutputSink = Arc::new(move |bytes| {
-            let _ = feeder_sink.lock().feed(bytes);
-            throttler.request_repaint();
-        });
+        let sw = SwitchableTransport::new(ProtocolKind::LocalShell);
+        let sink = self.make_sink(feeder.clone(), sw.clone());
         let emulation = Emulation::Xterm256Color;
-        let transport: Arc<dyn Transport> =
-            Arc::new(LocalPtyTransport::spawn(80, 24, emulation.term_env(), None, sink)?);
-
-        Ok(self.insert_tab(title, ProtocolKind::LocalShell, emulation, shared, feeder, transport, None))
+        let local = Arc::new(LocalPtyTransport::spawn(
+            80,
+            24,
+            emulation.term_env(),
+            None,
+            sink,
+        )?);
+        sw.attach(local);
+        let transport: Arc<dyn Transport> = sw.clone();
+        let id = self.insert_tab(
+            title,
+            ProtocolKind::LocalShell,
+            emulation,
+            shared,
+            feeder,
+            transport,
+            None,
+        );
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.switchable = Some(sw);
+            tab.status = "Connected".into();
+        }
+        Ok(id)
     }
 
     fn open_mock_tab(&mut self, title: &str) -> Uuid {
         let (shared, feeder) = self.make_terminal();
-        let throttler = RepaintThrottler::new(self.ctx.clone(), 16);
-        let feeder_sink = feeder.clone();
-        let sink: termbot_net::OutputSink = Arc::new(move |bytes| {
-            let _ = feeder_sink.lock().feed(bytes);
-            throttler.request_repaint();
-        });
+        let sw = SwitchableTransport::new(ProtocolKind::Mock);
+        let sink = self.make_sink(feeder.clone(), sw.clone());
         let mock = MockTransport::new(sink, true);
+        sw.attach(mock.clone());
         mock.inject_output(
             b"\x1b[1;36mTermBot Mock Terminal\x1b[0m (deterministic MCP test transport)\r\nmock> ",
         );
-        self.insert_tab(
+        let id = self.insert_tab(
             title,
             ProtocolKind::Mock,
             Emulation::Xterm256Color,
             shared,
             feeder,
-            mock.clone(),
-            Some(mock),
-        )
+            sw.clone(),
+            Some(mock.clone()),
+        );
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.switchable = Some(sw);
+            tab.mock = Some(mock);
+            tab.status = "Connected".into();
+        }
+        // Keep registry pointing at the mock so term_inject_bytes works.
+        if let Some(tab) = self.tabs.get(&id) {
+            self.registry.register(TabHandle {
+                id,
+                title: tab.title.clone(),
+                protocol: ProtocolKind::Mock,
+                terminal: tab.shared.clone(),
+                transport: tab.transport.clone(),
+                mock: tab.mock.clone(),
+            });
+        }
+        id
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -193,7 +357,9 @@ impl TermBotApp {
                 shared,
                 _feeder: feeder,
                 transport,
-                _mock: mock,
+                switchable: None,
+                mock,
+                status: String::new(),
                 view,
             },
         );
@@ -203,64 +369,324 @@ impl TermBotApp {
         id
     }
 
+    /// Opens a tab immediately (status "Connecting...") and starts the transport in the background.
+    fn start_connection(&mut self, spec: ConnectSpec) {
+        let protocol = spec.cfg.protocol;
+        match protocol {
+            ProtocolKind::LocalShell => {
+                if let Err(e) = self.open_local_shell_tab(&spec.title) {
+                    self.status_notice = Some(format!("Failed to open {}: {e}", spec.title));
+                }
+                return;
+            }
+            ProtocolKind::Mock => {
+                self.open_mock_tab(&spec.title);
+                return;
+            }
+            ProtocolKind::Serial => {
+                self.status_notice =
+                    Some("Serial transport is deferred (stubbed in termbot-core)".into());
+                return;
+            }
+            _ => {}
+        }
+
+        let (shared, feeder) = self.make_terminal();
+        let sw = SwitchableTransport::new(protocol);
+        let sink = self.make_sink(feeder.clone(), sw.clone());
+        let transport: Arc<dyn Transport> = sw.clone();
+        let id = self.insert_tab(
+            &spec.title,
+            protocol,
+            spec.cfg.emulation,
+            shared,
+            feeder,
+            transport,
+            None,
+        );
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.switchable = Some(sw);
+            tab.status = format!("Connecting to {}:{}...", spec.cfg.host, spec.cfg.port);
+        }
+        write_tab_status(
+            &self.tabs,
+            id,
+            &format!(
+                "Connecting to {}:{} ({})...\r\n",
+                spec.cfg.host,
+                spec.cfg.port,
+                protocol.label()
+            ),
+        );
+
+        let tx = self.events_tx.clone();
+        let ctx = self.ctx.clone();
+        let config_dir = self.config_dir.clone();
+        let credentials = self.credentials.clone();
+        self.runtime.spawn(async move {
+            let send = |ev: ConnEvent| {
+                let _ = tx.send(ev);
+                ctx.request_repaint();
+            };
+            let result =
+                connect_in_background(id, spec, sink, &tx, &ctx, &config_dir, credentials).await;
+            match result {
+                Ok(transport) => send(ConnEvent::Connected {
+                    tab_id: id,
+                    transport,
+                }),
+                Err(e) => send(ConnEvent::Failed {
+                    tab_id: id,
+                    message: format!("{e:#}"),
+                }),
+            }
+        });
+    }
+
     fn open_configured_session(&mut self, session_id: Uuid) {
         let Some((name, cfg)) = self.tree.resolve_session(session_id) else {
             return;
         };
-        match cfg.protocol {
-            ProtocolKind::LocalShell => {
-                if let Err(e) = self.open_local_shell_tab(&name) {
-                    self.status_notice = Some(format!("Failed to open {name}: {e}"));
+        // Resolve stored credential reference, if any.
+        let mut password = None;
+        if let Some(r) = &cfg.credential_ref {
+            if r.starts_with("openbao://") {
+                self.status_notice = Some(
+                    "OpenBao credential backend is stubbed; enter the password when prompted"
+                        .into(),
+                );
+            } else {
+                let key = r.strip_prefix("local://").unwrap_or(r);
+                password = self.credentials.get(key).ok().flatten();
+            }
+        }
+        self.start_connection(ConnectSpec {
+            title: name,
+            cfg,
+            password,
+            passphrase: None,
+        });
+    }
+
+    fn handle_quick_connect(&mut self, req: ConnectRequest) {
+        let mut cfg = self.tree.default_session.clone();
+        cfg.protocol = req.protocol;
+        cfg.host = req.host.clone();
+        if req.port != 0 {
+            cfg.port = req.port;
+        } else {
+            cfg.port = req.protocol.default_port();
+        }
+        cfg.username = req.username.clone();
+        cfg.auth_method = req.auth_method;
+        if let Some(k) = &req.key_file {
+            cfg.identity_file = Some(k.clone());
+        }
+        if let Some(r) = &req.credential_ref {
+            cfg.credential_ref = Some(r.clone());
+        }
+        let title = if req.host.is_empty() {
+            req.protocol.label().to_string()
+        } else if req.username.is_empty() {
+            format!("{}:{}", req.host, cfg.port)
+        } else {
+            format!("{}@{}", req.username, req.host)
+        };
+
+        let mut password = req.password.clone();
+        if password.is_none()
+            && let Some(r) = &req.credential_ref
+            && !r.starts_with("openbao://")
+        {
+            let key = r.strip_prefix("local://").unwrap_or(r);
+            password = self.credentials.get(key).ok().flatten();
+        }
+
+        if let Some((name, folder)) = req.save_as {
+            let overrides = SessionOverride {
+                protocol: Some(cfg.protocol),
+                host: (!cfg.host.is_empty()).then(|| cfg.host.clone()),
+                port: Some(cfg.port),
+                username: (!cfg.username.is_empty()).then(|| cfg.username.clone()),
+                auth_method: Some(cfg.auth_method),
+                identity_file: cfg.identity_file.clone(),
+                credential_ref: cfg.credential_ref.clone(),
+                ..Default::default()
+            };
+            self.tree.insert_node(
+                folder,
+                SessionNode::Session {
+                    id: Uuid::new_v4(),
+                    name: name.clone(),
+                    overrides,
+                },
+            );
+            self.persist(format!("Saved session {name}"));
+        }
+
+        self.start_connection(ConnectSpec {
+            title,
+            cfg,
+            password,
+            passphrase: req.passphrase,
+        });
+    }
+
+    fn poll_events(&mut self) {
+        while let Ok(ev) = self.events_rx.try_recv() {
+            match ev {
+                ConnEvent::HostKey {
+                    tab_id,
+                    challenge,
+                    reply,
+                } => {
+                    self.host_key_queue.push_back(PendingHostKey {
+                        tab_id,
+                        challenge,
+                        reply,
+                    });
                 }
-            }
-            ProtocolKind::Mock => {
-                self.open_mock_tab(&name);
-            }
-            ProtocolKind::Telnet => {
-                let (shared, feeder) = self.make_terminal();
-                let throttler = RepaintThrottler::new(self.ctx.clone(), 16);
-                let feeder_sink = feeder.clone();
-                let sink: termbot_net::OutputSink = Arc::new(move |bytes| {
-                    let _ = feeder_sink.lock().feed(bytes);
-                    throttler.request_repaint();
-                });
-                match termbot_net::telnet::TelnetTransport::connect(
-                    &cfg.host,
-                    cfg.port,
-                    80,
-                    24,
-                    cfg.emulation.term_env(),
-                    sink,
-                ) {
-                    Ok(t) => {
-                        self.insert_tab(&name, ProtocolKind::Telnet, cfg.emulation, shared, feeder, Arc::new(t), None);
+                ConnEvent::NeedCredential {
+                    tab_id,
+                    kind,
+                    reply,
+                } => {
+                    let title = self
+                        .tabs
+                        .get(&tab_id)
+                        .map(|t| t.title.clone())
+                        .unwrap_or_default();
+                    self.credential_queue.push_back(PendingCredential {
+                        tab_id,
+                        title,
+                        kind,
+                        input: String::new(),
+                        reply,
+                    });
+                }
+                ConnEvent::Connected { tab_id, transport } => {
+                    if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        if let Some(sw) = &tab.switchable {
+                            sw.attach(transport);
+                        }
+                        if !tab.status.starts_with("-L")
+                            && !tab.status.starts_with("-R")
+                            && !tab.status.starts_with("-D")
+                        {
+                            tab.status = "Connected".into();
+                        }
                     }
-                    Err(e) => self.status_notice = Some(format!("Telnet {name} failed: {e}")),
                 }
-            }
-            ProtocolKind::Raw => {
-                let (shared, feeder) = self.make_terminal();
-                let throttler = RepaintThrottler::new(self.ctx.clone(), 16);
-                let feeder_sink = feeder.clone();
-                let sink: termbot_net::OutputSink = Arc::new(move |bytes| {
-                    let _ = feeder_sink.lock().feed(bytes);
-                    throttler.request_repaint();
-                });
-                match termbot_net::telnet::RawTcpTransport::connect(&cfg.host, cfg.port, sink) {
-                    Ok(t) => {
-                        self.insert_tab(&name, ProtocolKind::Raw, cfg.emulation, shared, feeder, Arc::new(t), None);
+                ConnEvent::Failed { tab_id, message } => {
+                    if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        tab.status = format!("Failed: {message}");
                     }
-                    Err(e) => self.status_notice = Some(format!("Raw TCP {name} failed: {e}")),
+                    write_tab_status(
+                        &self.tabs,
+                        tab_id,
+                        &format!("\r\n\x1b[31mConnection failed:\x1b[0m {message}\r\n"),
+                    );
+                    self.status_notice = Some(format!("Connection failed: {message}"));
+                }
+                ConnEvent::Status { tab_id, message } => {
+                    if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        tab.status = message;
+                    }
                 }
             }
-            ProtocolKind::Ssh2 => {
-                self.status_notice = Some(format!(
-                    "SSH2 session '{name}' ({}:{}) ready — wire credential prompt in next milestone",
-                    cfg.host, cfg.port
-                ));
+        }
+    }
+
+    fn show_modals(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = self.host_key_queue.front()
+            && let Some(decision) = show_host_key_modal(ctx, pending)
+        {
+            if let Some(p) = self.host_key_queue.pop_front() {
+                p.answer(decision);
+                let _ = self.events_tx.send(ConnEvent::Status {
+                    tab_id: p.tab_id,
+                    message: match decision {
+                        HostKeyDecision::Reject => "Host key rejected".into(),
+                        HostKeyDecision::AcceptOnce => "Host key accepted once".into(),
+                        HostKeyDecision::AcceptAndSave => "Host key accepted and saved".into(),
+                    },
+                });
             }
-            ProtocolKind::Serial => {
-                self.status_notice = Some("Serial transport is deferred (stubbed in termbot-core)".into());
+            return;
+        }
+        if let Some(pending) = self.credential_queue.front_mut()
+            && let Some(answer) = show_credential_modal(ctx, pending)
+            && let Some(p) = self.credential_queue.pop_front()
+        {
+            let _ = p.reply.send(answer);
+        }
+        if self.host_key_queue.is_empty()
+            && self.credential_queue.is_empty()
+            && let Some(req) = self.quick_connect.show(ctx, &self.tree, self.allow_mock)
+        {
+            self.handle_quick_connect(req);
+        }
+        if let Some(dialog) = self.dialog.as_mut() {
+            match show_dialog(ctx, dialog, &mut self.tree) {
+                DialogOutcome::None => {}
+                DialogOutcome::Closed => self.dialog = None,
+                DialogOutcome::Changed(msg) => {
+                    self.dialog = None;
+                    self.persist(msg);
+                }
+            }
+        }
+    }
+
+    fn handle_session_manager_action(&mut self, act: SessionManagerAction) {
+        match act {
+            SessionManagerAction::OpenSession(id) | SessionManagerAction::Connect(id) => {
+                self.open_configured_session(id);
+            }
+            SessionManagerAction::NewLocalShell => {
+                let _ = self.open_local_shell_tab("Local Shell");
+            }
+            SessionManagerAction::NewMockTerminal => {
+                self.open_mock_tab("Mock Terminal");
+            }
+            SessionManagerAction::NewFolder { parent } => {
+                self.dialog = Some(SessionDialog::NewFolder {
+                    parent,
+                    name: String::new(),
+                    error: None,
+                });
+            }
+            SessionManagerAction::NewSession { parent } => {
+                self.dialog = Some(SessionDialog::NewSession {
+                    parent,
+                    form: Box::new(SessionForm::default()),
+                    error: None,
+                });
+            }
+            SessionManagerAction::Edit(id) => match self.tree.find_node(id) {
+                Some(SessionNode::Folder { name, .. }) => {
+                    self.dialog = Some(SessionDialog::EditFolder {
+                        id,
+                        name: name.clone(),
+                        error: None,
+                    });
+                }
+                Some(SessionNode::Session {
+                    name, overrides, ..
+                }) => {
+                    let parent = self.tree.parent_of(id).flatten();
+                    self.dialog = Some(SessionDialog::EditSession {
+                        id,
+                        parent,
+                        form: Box::new(SessionForm::from_session(name, overrides)),
+                        base: Box::new(overrides.clone()),
+                        error: None,
+                    });
+                }
+                None => {}
+            },
+            SessionManagerAction::Delete(id) => {
+                self.dialog = Some(SessionDialog::ConfirmDelete { id });
             }
         }
     }
@@ -278,9 +704,17 @@ impl TermBotApp {
     }
 
     fn show_menu_bar(&mut self, ui: &mut egui::Ui) {
-                egui::Panel::top("menu_bar").show(ui, |ui| {
+        egui::Panel::top("menu_bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
+                    if ui
+                        .button("Quick Connect...\tAlt+Q")
+                        .clicked()
+                    {
+                        self.quick_connect.open_dialog();
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("New Local Shell").clicked() {
                         let _ = self.open_local_shell_tab("Local Shell");
                         ui.close();
@@ -346,7 +780,7 @@ impl TermBotApp {
                 ui.menu_button("Help", |ui| {
                     if ui.button("About TermBot").clicked() {
                         self.status_notice = Some(
-                            "TermBot v0.1.0 — Rust egui 0.38 + russh 0.66 SecureCRT-style client (MIT)"
+                            "TermBot v0.1.0 - Rust egui 0.38 + russh 0.66 SecureCRT-style client (MIT)"
                                 .into(),
                         );
                         ui.close();
@@ -362,8 +796,12 @@ impl TermBotApp {
                 if let Some(id) = self.active_tab
                     && let Some(tab) = self.tabs.get(&id)
                 {
-                    let status = if tab.transport.is_connected() {
+                    let connected = tab.transport.is_connected();
+                    let connecting = !connected && tab.status.starts_with("Connecting");
+                    let status = if connected {
                         RichText::new("CONNECTED").color(Color32::from_rgb(90, 200, 120))
+                    } else if connecting {
+                        RichText::new("CONNECTING").color(Color32::from_rgb(230, 190, 80))
                     } else {
                         RichText::new("DISCONNECTED").color(Color32::from_rgb(220, 100, 100))
                     };
@@ -375,6 +813,10 @@ impl TermBotApp {
                     if let Some(grid) = tab.view.grid {
                         ui.separator();
                         ui.label(format!("{}x{}", grid.cols, grid.rows));
+                    }
+                    if !tab.status.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new(&tab.status).small());
                     }
                 } else {
                     ui.label("No active session");
@@ -404,6 +846,183 @@ impl TermBotApp {
                 }
             });
         });
+    }
+}
+
+fn write_tab_status(tabs: &HashMap<Uuid, SessionTab>, id: Uuid, text: &str) {
+    if let Some(tab) = tabs.get(&id) {
+        // Feed directly into the terminal grid (not through the transport).
+        // Use the feeder so parser state stays consistent.
+        let _ = tab._feeder.lock().feed(text.as_bytes());
+    }
+}
+
+async fn ask_credential(
+    tab_id: Uuid,
+    kind: PromptKind,
+    tx: &Sender<ConnEvent>,
+    ctx: &egui::Context,
+) -> anyhow::Result<String> {
+    let (reply, rx) = oneshot::channel();
+    let _ = tx.send(ConnEvent::NeedCredential {
+        tab_id,
+        kind,
+        reply,
+    });
+    ctx.request_repaint();
+    match rx.await {
+        Ok(Some(secret)) => Ok(secret),
+        _ => anyhow::bail!("cancelled by user"),
+    }
+}
+
+async fn connect_in_background(
+    tab_id: Uuid,
+    spec: ConnectSpec,
+    sink: termbot_net::OutputSink,
+    tx: &Sender<ConnEvent>,
+    ctx: &egui::Context,
+    config_dir: &std::path::Path,
+    _credentials: Arc<dyn CredentialStore>,
+) -> anyhow::Result<Arc<dyn Transport>> {
+    let cfg = &spec.cfg;
+    match cfg.protocol {
+        ProtocolKind::Telnet => {
+            let t = termbot_net::telnet::TelnetTransport::connect(
+                &cfg.host,
+                cfg.port,
+                80,
+                24,
+                cfg.emulation.term_env(),
+                sink,
+            )?;
+            Ok(Arc::new(t))
+        }
+        ProtocolKind::Raw => {
+            let t = termbot_net::telnet::RawTcpTransport::connect(&cfg.host, cfg.port, sink)?;
+            Ok(Arc::new(t))
+        }
+        ProtocolKind::Ssh2 => {
+            use termbot_core::traits::AuthMethod;
+            let auth = match cfg.auth_method {
+                AuthMethod::PublicKey => {
+                    let path = cfg
+                        .identity_file
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("no key file configured"))?;
+                    let path = termbot_net::ssh::expand_tilde_pub(&path);
+                    let mut passphrase = spec.passphrase.clone();
+                    if passphrase.is_none()
+                        && let Ok(text) = termbot_net::ssh::keys::read_key_file(&path)
+                        && termbot_net::ssh::keys::is_encrypted(&text)
+                    {
+                        passphrase =
+                            Some(ask_credential(tab_id, PromptKind::KeyPassphrase, tx, ctx).await?);
+                    }
+                    SshAuth::KeyFile { path, passphrase }
+                }
+                AuthMethod::Agent => SshAuth::Agent,
+                AuthMethod::Password | AuthMethod::Auto | AuthMethod::KeyboardInteractive => {
+                    let pw = match spec.password.clone() {
+                        Some(p) => p,
+                        None => ask_credential(tab_id, PromptKind::Password, tx, ctx).await?,
+                    };
+                    SshAuth::Password(pw)
+                }
+                AuthMethod::KerberosGssapi | AuthMethod::Pkcs11 => {
+                    anyhow::bail!(
+                        "{:?} authentication is stubbed and not implemented yet",
+                        cfg.auth_method
+                    )
+                }
+            };
+
+            let prompt_tx = tx.clone();
+            let prompt_ctx = ctx.clone();
+            let prompt: HostKeyPrompt = Arc::new(move |challenge: HostKeyChallenge| {
+                let prompt_tx = prompt_tx.clone();
+                let prompt_ctx = prompt_ctx.clone();
+                Box::pin(async move {
+                    let (reply, rx) = std::sync::mpsc::channel();
+                    let _ = prompt_tx.send(ConnEvent::HostKey {
+                        tab_id,
+                        challenge,
+                        reply,
+                    });
+                    prompt_ctx.request_repaint();
+                    tokio::task::spawn_blocking(move || {
+                        rx.recv().unwrap_or(HostKeyDecision::Reject)
+                    })
+                    .await
+                    .unwrap_or(HostKeyDecision::Reject)
+                })
+            });
+
+            let user_known_hosts = termbot_net::ssh::home_dir_pub().join(".ssh/known_hosts");
+            let params = SshConnectParams {
+                host: cfg.host.clone(),
+                port: cfg.port,
+                username: if cfg.username.is_empty() {
+                    std::env::var("USER").unwrap_or_default()
+                } else {
+                    cfg.username.clone()
+                },
+                auth,
+                term_env: cfg.emulation.term_env().to_string(),
+                cols: 80,
+                rows: 24,
+                keepalive_secs: cfg.keepalive_secs,
+                host_key_policy: termbot_net::ssh::session::HostKeyPolicy::Strict,
+                known_hosts_path: Some(known_hosts_path(config_dir)),
+                user_known_hosts: Some(user_known_hosts),
+                host_key_prompt: Some(prompt),
+            };
+            let client = SshClient::connect(&params).await?;
+            let shell = client
+                .open_shell(cfg.emulation.term_env(), 80, 24, sink)
+                .await?;
+            // Start configured -L / -R / dynamic SOCKS5 (-D) forwards for this session.
+            let forwards = client.start_forwards(&cfg.forwards).await;
+            if !forwards.status.is_empty() {
+                let _ = tx.send(ConnEvent::Status {
+                    tab_id,
+                    message: forwards.status.join("; "),
+                });
+                ctx.request_repaint();
+            }
+            // Keep the client handle and forward listeners alive as long as the shell transport lives.
+            Ok(Arc::new(SshShellWithClient {
+                shell,
+                _client: client,
+                _forwards: forwards,
+            }))
+        }
+        other => anyhow::bail!("{} connections are not supported here", other.label()),
+    }
+}
+
+/// Keeps the SSH client handle alive while its shell channel is open.
+struct SshShellWithClient {
+    shell: termbot_net::ssh::session::SshShellTransport,
+    _client: SshClient,
+    _forwards: termbot_net::ssh::session::ForwardSet,
+}
+
+impl Transport for SshShellWithClient {
+    fn protocol(&self) -> ProtocolKind {
+        ProtocolKind::Ssh2
+    }
+    fn send_bytes(&self, data: &[u8]) -> termbot_core::traits::CoreResult<()> {
+        self.shell.send_bytes(data)
+    }
+    fn resize(&self, cols: u16, rows: u16) -> termbot_core::traits::CoreResult<()> {
+        self.shell.resize(cols, rows)
+    }
+    fn close(&self) -> termbot_core::traits::CoreResult<()> {
+        self.shell.close()
+    }
+    fn is_connected(&self) -> bool {
+        self.shell.is_connected()
     }
 }
 
@@ -452,7 +1071,7 @@ impl TabViewer for TermTabViewer<'_> {
         };
 
         let rect = ui.available_rect_before_wrap();
-        let alive = tab.transport.is_connected();
+        let alive = tab.transport.is_connected() || tab.status.starts_with("Connecting");
         let resp = terminal_widget::show(
             ui,
             rect,
@@ -498,6 +1117,12 @@ impl TabViewer for TermTabViewer<'_> {
 
 impl eframe::App for TermBotApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_events();
+
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Q)) {
+            self.quick_connect.open_dialog();
+        }
+
         self.show_menu_bar(ui);
         self.show_status_bar(ui);
 
@@ -523,21 +1148,11 @@ impl eframe::App for TermBotApp {
 
         if self.show_session_manager {
             egui::Panel::left("session_manager")
-                .default_size(220.0)
+                .default_size(240.0)
                 .resizable(true)
                 .show(ui, |ui| {
                     if let Some(act) = self.session_manager.show(ui, &self.tree) {
-                        match act {
-                            SessionManagerAction::OpenSession(id) => {
-                                self.open_configured_session(id);
-                            }
-                            SessionManagerAction::NewLocalShell => {
-                                let _ = self.open_local_shell_tab("Local Shell");
-                            }
-                            SessionManagerAction::NewMockTerminal => {
-                                self.open_mock_tab("Mock Terminal");
-                            }
-                        }
+                        self.handle_session_manager_action(act);
                     }
                 });
         }
@@ -583,5 +1198,8 @@ impl eframe::App for TermBotApp {
         if let Some((_src, _dir)) = pending_split {
             let _ = self.open_local_shell_tab("Local Shell");
         }
+
+        let ctx = ui.ctx().clone();
+        self.show_modals(&ctx);
     }
 }

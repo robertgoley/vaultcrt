@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use tokio::sync::oneshot;
 
-
 /// Why a connection failed or ended. Every error the user sees names its cause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnError {

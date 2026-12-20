@@ -505,11 +505,7 @@ pub fn show(
 ) -> TermResponse {
     let mut out = TermResponse::default();
     let id = *view.id.get_or_insert_with(|| {
-        ui.make_persistent_id((
-            "terminal",
-            rect.min.x as i64,
-            rect.min.y as i64,
-        ))
+        ui.make_persistent_id(("terminal", rect.min.x as i64, rect.min.y as i64))
     });
     let ppp = ui.ctx().pixels_per_point();
     let cell = vec2(style.cell.x.max(1.0), style.cell.y.max(1.0));

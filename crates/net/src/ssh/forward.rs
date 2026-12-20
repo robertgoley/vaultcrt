@@ -44,9 +44,10 @@ where
     if rule.kind == ForwardKind::Remote {
         bail!("use remote_forward on the SSH session handle for -R rules");
     }
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, rule.bind_port))
+    let bind_host = rule.bind_host_or_loopback().to_string();
+    let listener = TcpListener::bind((bind_host.as_str(), rule.bind_port))
         .await
-        .with_context(|| format!("bind loopback port {}", rule.bind_port))?;
+        .with_context(|| format!("bind {bind_host}:{}", rule.bind_port))?;
     let bound_addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let child_cancel = cancel.clone();
@@ -107,7 +108,9 @@ async fn socks5_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let mut req = [0u8; 4];
     stream.read_exact(&mut req).await?;
     if req[0] != 0x05 || req[1] != 0x01 {
-        let _ = stream.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+        let _ = stream
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
         bail!("unsupported SOCKS5 command");
     }
     let host = match req[3] {

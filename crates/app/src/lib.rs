@@ -1,0 +1,10 @@
+//! TermBot application library: SecureCRT-style egui shell, dialogs, and connection management.
+
+pub mod app;
+pub mod button_bar;
+pub mod command_window;
+pub mod host_key_dialog;
+pub mod quick_connect;
+pub mod session_dialogs;
+pub mod session_manager;
+pub mod terminal_widget;

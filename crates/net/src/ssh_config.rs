@@ -8,8 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use termbot_core::config::{ForwardKind, PortForward as Forward};
 use crate::ssh::{expand_tilde, home_dir};
+use termbot_core::config::{ForwardKind, PortForward as Forward};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SshConfigHost {
@@ -313,9 +313,22 @@ fn forward(key: &str, args: &[String]) -> Option<Forward> {
     let port_of =
         |s: &str| -> Option<u16> { s.rsplit(':').next()?.parse::<u16>().ok().filter(|&p| p > 0) };
     let listen_port = port_of(args.first()?)?;
+    let listen_spec = args.first()?.as_str();
+    let bind_host = match listen_spec.rsplit_once(':') {
+        Some((bind, _)) if !bind.is_empty() => {
+            let b = bind.trim_start_matches('[').trim_end_matches(']');
+            if b == "*" {
+                "0.0.0.0".to_string()
+            } else {
+                b.to_string()
+            }
+        }
+        _ => "127.0.0.1".to_string(),
+    };
     if key == "dynamicforward" {
         return Some(Forward {
             kind: ForwardKind::Dynamic,
+            bind_host: bind_host.clone(),
             bind_port: listen_port,
             target_host: String::new(),
             target_port: 0,
@@ -335,6 +348,7 @@ fn forward(key: &str, args: &[String]) -> Option<Forward> {
         } else {
             ForwardKind::Remote
         },
+        bind_host,
         bind_port: listen_port,
         target_host: host.to_string(),
         target_port,
@@ -375,6 +389,7 @@ Host *
         assert_eq!(app.proxy_jump, ["bastion"]);
         let f = |kind, listen_port, host: &str, port| Forward {
             kind,
+            bind_host: "127.0.0.1".into(),
             bind_port: listen_port,
             target_host: host.into(),
             target_port: port,

@@ -10,7 +10,6 @@ pub mod rsa_sign;
 pub mod session;
 pub mod types;
 
-
 pub(crate) fn home_dir() -> std::path::PathBuf {
     dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."))
 }
@@ -48,3 +47,12 @@ pub(crate) fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Res
     Ok(())
 }
 
+/// Public wrapper for tilde expansion.
+pub fn expand_tilde_pub(path: &str) -> std::path::PathBuf {
+    expand_tilde(path)
+}
+
+/// Public wrapper for the home directory.
+pub fn home_dir_pub() -> std::path::PathBuf {
+    home_dir()
+}

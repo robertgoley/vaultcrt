@@ -1,4 +1,5 @@
 //! Custom TermBot MCP tools and JSON-RPC 2.0 dispatcher.
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
@@ -21,11 +22,24 @@ pub struct ToolDescriptor {
 #[derive(Clone)]
 pub struct McpHandler {
     registry: TerminalRegistry,
+    #[cfg(feature = "mcp-test")]
+    ui: Option<Arc<crate::ui_bridge::PluginTransport>>,
 }
 
 impl McpHandler {
     pub fn new(registry: TerminalRegistry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            #[cfg(feature = "mcp-test")]
+            ui: None,
+        }
+    }
+
+    /// Attaches the live egui app so ui_* inspection tools are served.
+    #[cfg(feature = "mcp-test")]
+    pub fn with_ui(mut self, ctx: egui::Context) -> Self {
+        self.ui = Some(Arc::new(crate::ui_bridge::PluginTransport::new(ctx)));
+        self
     }
 
     /// Lists all custom TermBot tools (plus `egui_inspection_tools` when `mcp-test` is enabled).
@@ -97,7 +111,8 @@ impl McpHandler {
                 list.push(ToolDescriptor {
                     name: t.name.to_string(),
                     description: t.description.to_string(),
-                    input_schema: serde_json::to_value(&t.input_schema).unwrap_or_else(|_| json!({})),
+                    input_schema: serde_json::to_value(&t.input_schema)
+                        .unwrap_or_else(|_| json!({})),
                 });
             }
         }
@@ -121,10 +136,8 @@ impl McpHandler {
                 Ok(serde_json::to_value(snap)?)
             }
             "term_get_scrollback" => {
-                let max_lines = args
-                    .get("max_lines")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(200) as usize;
+                let max_lines =
+                    args.get("max_lines").and_then(Value::as_u64).unwrap_or(200) as usize;
                 let lines = self
                     .registry
                     .scrollback(tab_id, max_lines)
@@ -167,6 +180,63 @@ impl McpHandler {
         }
     }
 
+    /// Handles one JSON-RPC 2.0 request object (async so ui_* tools can await egui frames).
+    pub async fn handle_jsonrpc_async(&self, req: &Value) -> Value {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        if method == "tools/call" {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            #[cfg(feature = "mcp-test")]
+            if name.starts_with("ui_") {
+                let result = self.call_ui(name, &args).await;
+                return match result {
+                    Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": err.to_string() }
+                    }),
+                };
+            }
+        }
+        if method == "notifications/initialized" || method.starts_with("notifications/") {
+            return Value::Null;
+        }
+        if method == "ping" {
+            return json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+        }
+        self.handle_jsonrpc(req)
+    }
+
+    #[cfg(feature = "mcp-test")]
+    async fn call_ui(&self, name: &str, args: &Value) -> Result<Value> {
+        let Some(ui) = &self.ui else {
+            bail!("UI inspection is not attached to this MCP server");
+        };
+        let out = crate::ui_bridge::call_ui_tool(ui, name, args).await;
+        let mut content = Vec::new();
+        for c in out.content {
+            match c {
+                egui_inspection_tools::Content::Text(text) => {
+                    content.push(json!({ "type": "text", "text": text }));
+                }
+                egui_inspection_tools::Content::Image { bytes, mime_type } => {
+                    content.push(json!({
+                        "type": "image",
+                        "data": B64.encode(bytes),
+                        "mimeType": mime_type,
+                    }));
+                }
+            }
+        }
+        Ok(json!({ "content": content, "isError": out.is_error }))
+    }
+
     /// Handles one JSON-RPC 2.0 request object and returns a JSON-RPC 2.0 response object.
     pub fn handle_jsonrpc(&self, req: &Value) -> Value {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -182,7 +252,10 @@ impl McpHandler {
             "tools/list" => Ok(json!({ "tools": self.list_tools() })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 self.call_tool(name, &args).map(|val| {
                     json!({
                         "content": [{ "type": "text", "text": val.to_string() }]
@@ -219,7 +292,9 @@ mod tests {
     use crate::registry::TabHandle;
     use termbot_core::traits::ProtocolKind;
     use termbot_net::mock::MockTransport;
-    use termbot_term::core::{CursorPref, Feeder, GridSize, QueryPalette, new_terminal, term_config};
+    use termbot_term::core::{
+        CursorPref, Feeder, GridSize, QueryPalette, new_terminal, term_config,
+    };
     use termbot_term::scheme::SCHEMES;
 
     #[test]
@@ -264,7 +339,10 @@ mod tests {
 
         // 3. term_inject_bytes -> term_get_grid
         handler
-            .call_tool("term_inject_bytes", &json!({ "text": "router# show ver\r\nOK" }))
+            .call_tool(
+                "term_inject_bytes",
+                &json!({ "text": "router# show ver\r\nOK" }),
+            )
             .unwrap();
         let grid = handler.call_tool("term_get_grid", &json!({})).unwrap();
         assert_eq!(grid["lines"][0], "router# show ver");

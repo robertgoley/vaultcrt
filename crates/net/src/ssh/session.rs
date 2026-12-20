@@ -3,9 +3,12 @@
 //! Adapted from TernaryShell (`src/ssh/session.rs`, commit `ca1c818`, MIT) and upgraded to
 //! `russh` 0.66 + `russh-sftp` 4.0, decoupled from `egui` and TernaryShell's bookmark model.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,6 +33,92 @@ pub enum HostKeyPolicy {
     AcceptNew,
 }
 
+/// Why the host key needs a user decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostKeyIssue {
+    /// Nothing is recorded for this host (first use).
+    Unknown,
+    /// A different key is recorded for this host (possible MITM or server reinstall).
+    Changed {
+        previous: Vec<known_hosts::KnownKey>,
+    },
+}
+
+/// Details shown in the host-key verification modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostKeyChallenge {
+    pub host: String,
+    pub port: u16,
+    pub algorithm: String,
+    pub fingerprint_sha256: String,
+    pub issue: HostKeyIssue,
+}
+
+/// The user's answer to a host-key challenge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKeyDecision {
+    /// Trust and record the key in known_hosts.
+    AcceptAndSave,
+    /// Trust for this connection only.
+    AcceptOnce,
+    /// Abort the handshake.
+    Reject,
+}
+
+/// Result of applying a decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostKeyOutcome {
+    pub accept: bool,
+    pub save: bool,
+}
+
+/// Pure decision logic for the TOFU flow (unit-tested independently of the network).
+pub fn apply_host_key_decision(decision: HostKeyDecision) -> HostKeyOutcome {
+    match decision {
+        HostKeyDecision::AcceptAndSave => HostKeyOutcome {
+            accept: true,
+            save: true,
+        },
+        HostKeyDecision::AcceptOnce => HostKeyOutcome {
+            accept: true,
+            save: false,
+        },
+        HostKeyDecision::Reject => HostKeyOutcome {
+            accept: false,
+            save: false,
+        },
+    }
+}
+
+/// Builds the challenge for a known_hosts check result, or None when no prompt is needed
+/// (key already known) or prompting is not allowed (revoked).
+pub fn challenge_for(
+    check: &Check,
+    host: &str,
+    port: u16,
+    algorithm: &str,
+    fingerprint_sha256: &str,
+) -> Option<HostKeyChallenge> {
+    let issue = match check {
+        Check::Unknown => HostKeyIssue::Unknown,
+        Check::Changed { known } => HostKeyIssue::Changed {
+            previous: known.clone(),
+        },
+        Check::Known | Check::Revoked => return None,
+    };
+    Some(HostKeyChallenge {
+        host: host.to_string(),
+        port,
+        algorithm: algorithm.to_string(),
+        fingerprint_sha256: fingerprint_sha256.to_string(),
+        issue,
+    })
+}
+
+pub type HostKeyFuture = Pin<Box<dyn Future<Output = HostKeyDecision> + Send>>;
+/// Async callback invoked while the SSH handshake is paused on an unknown/changed host key.
+pub type HostKeyPrompt = Arc<dyn Fn(HostKeyChallenge) -> HostKeyFuture + Send + Sync>;
+
 /// Authentication credentials supplied when opening an SSH session.
 #[derive(Clone, Debug)]
 pub enum SshAuth {
@@ -38,11 +127,13 @@ pub enum SshAuth {
         path: PathBuf,
         passphrase: Option<String>,
     },
+    /// Keys held by the SSH agent (SSH_AUTH_SOCK on Unix, OpenSSH named pipe / Pageant on Windows).
+    Agent,
     None,
 }
 
 /// Parameters for connecting an SSH2 session.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SshConnectParams {
     pub host: String,
     pub port: u16,
@@ -53,13 +144,36 @@ pub struct SshConnectParams {
     pub rows: u32,
     pub keepalive_secs: u64,
     pub host_key_policy: HostKeyPolicy,
+    /// App known_hosts file (read/write). Defaults to ~/.ssh/known_hosts.
+    pub known_hosts_path: Option<PathBuf>,
+    /// Read-only user known_hosts consulted in addition (e.g. ~/.ssh/known_hosts).
+    pub user_known_hosts: Option<PathBuf>,
+    /// Interactive prompt for unknown/changed host keys. When None, host_key_policy decides.
+    pub host_key_prompt: Option<HostKeyPrompt>,
+}
+
+impl SshConnectParams {
+    /// Resolved app known_hosts path.
+    pub fn known_hosts_file(&self) -> PathBuf {
+        self.known_hosts_path
+            .clone()
+            .unwrap_or_else(|| crate::ssh::home_dir().join(".ssh/known_hosts"))
+    }
 }
 
 struct ClientHandler {
     host: String,
     port: u16,
     policy: HostKeyPolicy,
+    known_hosts_path: PathBuf,
+    user_known_hosts: Option<PathBuf>,
+    prompt: Option<HostKeyPrompt>,
+    /// Remote (-R) forwards: server listen port -> local (host, port) to deliver to.
+    remote_targets: RemoteTargets,
 }
+
+/// Shared table of active remote forwards keyed by the port the server listens on.
+pub type RemoteTargets = Arc<Mutex<HashMap<u16, (String, u16)>>>;
 
 impl Handler for ClientHandler {
     type Error = anyhow::Error;
@@ -70,24 +184,149 @@ impl Handler for ClientHandler {
     ) -> Result<bool, Self::Error> {
         let pubkey = match server_public_key {
             PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
-            PublicKeyOrCertificate::Certificate(c) => russh::keys::PublicKey::from(c.public_key().clone()),
+            PublicKeyOrCertificate::Certificate(c) => {
+                russh::keys::PublicKey::from(c.public_key().clone())
+            }
         };
-        let path = crate::ssh::home_dir().join(".ssh/known_hosts");
-        match known_hosts::check(&path, None, &self.host, self.port, &pubkey)? {
-            Check::Known => Ok(true),
+        let path = self.known_hosts_path.clone();
+        let check = known_hosts::check(
+            &path,
+            self.user_known_hosts.as_deref(),
+            &self.host,
+            self.port,
+            &pubkey,
+        )?;
+        if check == Check::Known {
+            return Ok(true);
+        }
+        if check == Check::Revoked {
+            bail!(
+                "host key for {}:{} is @revoked - connection refused",
+                self.host,
+                self.port
+            );
+        }
+        if let Some(prompt) = &self.prompt {
+            let fingerprint = pubkey.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+            let algorithm = pubkey.algorithm().to_string();
+            let Some(challenge) =
+                challenge_for(&check, &self.host, self.port, &algorithm, &fingerprint)
+            else {
+                return Ok(false);
+            };
+            let outcome = apply_host_key_decision(prompt(challenge).await);
+            if outcome.accept && outcome.save {
+                known_hosts::learn(&path, &self.host, self.port, &pubkey)
+                    .with_context(|| format!("save host key to {}", path.display()))?;
+            }
+            return Ok(outcome.accept);
+        }
+        match check {
             Check::Unknown if self.policy == HostKeyPolicy::AcceptNew => {
                 let _ = known_hosts::learn(&path, &self.host, self.port, &pubkey);
                 Ok(true)
             }
             Check::Unknown => bail!("unknown host key for {}:{}", self.host, self.port),
-            Check::Changed { .. } => {
-                bail!("HOST KEY CHANGED for {}:{} — connection refused", self.host, self.port)
-            }
-            Check::Revoked => {
-                bail!("host key for {}:{} is @revoked — connection refused", self.host, self.port)
-            }
+            _ => bail!(
+                "HOST KEY CHANGED for {}:{} - connection refused",
+                self.host,
+                self.port
+            ),
         }
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        let Some((host, port)) = self.remote_target(connected_port) else {
+            return Ok(()); // dropped reply rejects the channel
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            if let Ok(mut local) = tokio::net::TcpStream::connect((host.as_str(), port)).await {
+                let mut stream = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
+            }
+        });
+        Ok(())
+    }
+}
+
+impl ClientHandler {
+    fn remote_target(&self, connected_port: u32) -> Option<(String, u16)> {
+        let map = self.remote_targets.lock().ok()?;
+        if let Some(t) = map.get(&(connected_port as u16)) {
+            return Some(t.clone());
+        }
+        // Server-assigned ports (requested 0): fall back to the only rule.
+        if map.len() == 1 {
+            return map.values().next().cloned();
+        }
+        None
+    }
+}
+
+/// Authenticates with keys held by the running SSH agent.
+async fn authenticate_with_agent(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+) -> Result<bool> {
+    use russh::keys::agent::AgentIdentity;
+    use russh::keys::agent::client::AgentClient;
+
+    #[cfg(unix)]
+    let mut agent = AgentClient::connect_env()
+        .await
+        .map_err(|e| anyhow!("no SSH agent reachable via SSH_AUTH_SOCK: {e}"))?;
+    #[cfg(windows)]
+    let mut agent = {
+        let pipe = std::env::var("SSH_AUTH_SOCK")
+            .unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".to_string());
+        match AgentClient::connect_named_pipe(&pipe).await {
+            Ok(a) => a,
+            Err(_) => AgentClient::connect_pageant()
+                .await
+                .map_err(|e| anyhow!("no SSH agent reachable (named pipe or Pageant): {e}"))?,
+        }
+    };
+
+    let identities = agent
+        .request_identities()
+        .await
+        .map_err(|e| anyhow!("SSH agent did not answer: {e}"))?;
+    let keys: Vec<_> = identities
+        .into_iter()
+        .filter_map(|id| match id {
+            AgentIdentity::PublicKey { key, .. } => Some(key),
+            AgentIdentity::Certificate { .. } => None,
+        })
+        .collect();
+    if keys.is_empty() {
+        bail!("the SSH agent has no keys (add one with ssh-add)");
+    }
+    let rsa_hash = handle.best_supported_rsa_hash().await?.flatten();
+    for key in keys.into_iter().take(5) {
+        let hash = if key.algorithm().is_rsa() {
+            rsa_hash.or(Some(russh::keys::HashAlg::Sha256))
+        } else {
+            None
+        };
+        let result = handle
+            .authenticate_publickey_with(username, key, hash, &mut agent)
+            .await
+            .map_err(|e| anyhow!("SSH agent could not sign: {e}"))?;
+        if result.success() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 enum ShellCmd {
@@ -99,6 +338,7 @@ enum ShellCmd {
 /// Connected SSH2 client handle capable of opening interactive shells and SFTP channels.
 pub struct SshClient {
     handle: Arc<Handle<ClientHandler>>,
+    remote_targets: RemoteTargets,
 }
 
 impl SshClient {
@@ -112,7 +352,12 @@ impl SshClient {
             host: params.host.clone(),
             port: params.port,
             policy: params.host_key_policy,
+            known_hosts_path: params.known_hosts_file(),
+            user_known_hosts: params.user_known_hosts.clone(),
+            prompt: params.host_key_prompt.clone(),
+            remote_targets: Arc::new(Mutex::new(HashMap::new())),
         };
+        let remote_targets = handler.remote_targets.clone();
         let mut handle = client::connect(
             Arc::new(config),
             (params.host.as_str(), params.port),
@@ -140,6 +385,7 @@ impl SshClient {
                     .context("SSH publickey auth")?
                     .success()
             }
+            SshAuth::Agent => authenticate_with_agent(&mut handle, &params.username).await?,
             SshAuth::None => handle
                 .authenticate_none(&params.username)
                 .await
@@ -148,11 +394,16 @@ impl SshClient {
         };
 
         if !authed {
-            bail!("SSH authentication failed for {}@{}", params.username, params.host);
+            bail!(
+                "SSH authentication failed for {}@{}",
+                params.username,
+                params.host
+            );
         }
 
         Ok(Self {
             handle: Arc::new(handle),
+            remote_targets,
         })
     }
 
@@ -173,7 +424,10 @@ impl SshClient {
             .request_pty(false, term_env, cols, rows, 0, 0, &[])
             .await
             .context("request PTY")?;
-        channel.request_shell(false).await.context("request shell")?;
+        channel
+            .request_shell(false)
+            .await
+            .context("request shell")?;
 
         let (tx, mut rx) = mpsc::unbounded_channel::<ShellCmd>();
         let connected = Arc::new(AtomicBool::new(true));
@@ -232,6 +486,82 @@ impl SshClient {
         Ok(Arc::new(sftp))
     }
 
+    /// Starts every enabled port forward configured for this session:
+    /// local (-L), dynamic SOCKS5 (-D) and remote (-R).
+    /// Individual failures are reported per rule instead of failing the session.
+    pub async fn start_forwards(&self, rules: &[termbot_core::config::PortForward]) -> ForwardSet {
+        use termbot_core::config::ForwardKind;
+        let mut set = ForwardSet::default();
+        for rule in rules.iter().filter(|r| r.enabled) {
+            match rule.kind {
+                ForwardKind::Local | ForwardKind::Dynamic => {
+                    let handle = self.handle.clone();
+                    let opener = Arc::new(move |host: String, port: u16| {
+                        let handle = handle.clone();
+                        async move {
+                            let ch = handle
+                                .channel_open_direct_tcpip(
+                                    host.clone(),
+                                    u32::from(port),
+                                    "127.0.0.1",
+                                    0,
+                                )
+                                .await
+                                .with_context(|| {
+                                    format!("open direct-tcpip channel to {host}:{port}")
+                                })?;
+                            Ok(ch.into_stream())
+                        }
+                    });
+                    match crate::ssh::forward::start_local_or_socks(rule.clone(), opener).await {
+                        Ok(active) => {
+                            set.status.push(format!(
+                                "{} listening on {}",
+                                rule.describe(),
+                                active.bound_addr
+                            ));
+                            set.local.push(active);
+                        }
+                        Err(e) => set
+                            .status
+                            .push(format!("{} failed: {e:#}", rule.describe())),
+                    }
+                }
+                ForwardKind::Remote => {
+                    let bind = rule.bind_host_or_loopback().to_string();
+                    match self
+                        .handle
+                        .tcpip_forward(bind.clone(), u32::from(rule.bind_port))
+                        .await
+                    {
+                        Ok(assigned) => {
+                            let key = if rule.bind_port == 0 {
+                                assigned as u16
+                            } else {
+                                rule.bind_port
+                            };
+                            if let Ok(mut map) = self.remote_targets.lock() {
+                                map.insert(key, (rule.target_host.clone(), rule.target_port));
+                            }
+                            set.remote.push((bind.clone(), u32::from(key)));
+                            let shown = if rule.bind_port == 0 {
+                                assigned
+                            } else {
+                                u32::from(rule.bind_port)
+                            };
+                            set.status.push(format!(
+                                "{} listening on server port {shown}",
+                                rule.describe()
+                            ));
+                        }
+                        Err(e) => set.status.push(format!("{} failed: {e}", rule.describe())),
+                    }
+                }
+            }
+        }
+        set
+    }
+
     pub async fn disconnect(&self) -> Result<()> {
         self.handle
             .disconnect(Disconnect::ByApplication, "closing session", "en")
@@ -271,5 +601,77 @@ impl Transport for SshShellTransport {
 
     fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod host_key_tests {
+    use super::*;
+
+    #[test]
+    fn decision_flow_maps_to_accept_and_save() {
+        assert_eq!(
+            apply_host_key_decision(HostKeyDecision::AcceptAndSave),
+            HostKeyOutcome {
+                accept: true,
+                save: true
+            }
+        );
+        assert_eq!(
+            apply_host_key_decision(HostKeyDecision::AcceptOnce),
+            HostKeyOutcome {
+                accept: true,
+                save: false
+            }
+        );
+        assert_eq!(
+            apply_host_key_decision(HostKeyDecision::Reject),
+            HostKeyOutcome {
+                accept: false,
+                save: false
+            }
+        );
+    }
+
+    #[test]
+    fn challenge_distinguishes_unknown_changed_known_and_revoked() {
+        let unknown = challenge_for(&Check::Unknown, "h", 22, "ssh-ed25519", "SHA256:abc").unwrap();
+        assert_eq!(unknown.issue, HostKeyIssue::Unknown);
+        assert_eq!(unknown.fingerprint_sha256, "SHA256:abc");
+
+        let prev = vec![known_hosts::KnownKey {
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:old".into(),
+        }];
+        let changed = challenge_for(
+            &Check::Changed {
+                known: prev.clone(),
+            },
+            "h",
+            2222,
+            "ssh-rsa",
+            "SHA256:new",
+        )
+        .unwrap();
+        assert_eq!(changed.issue, HostKeyIssue::Changed { previous: prev });
+        assert_eq!(changed.port, 2222);
+
+        assert!(challenge_for(&Check::Known, "h", 22, "ssh-ed25519", "x").is_none());
+        assert!(challenge_for(&Check::Revoked, "h", 22, "ssh-ed25519", "x").is_none());
+    }
+}
+
+/// Running forwards for one SSH connection; dropping it stops local/SOCKS5 listeners.
+#[derive(Default)]
+pub struct ForwardSet {
+    pub local: Vec<crate::ssh::forward::ActiveForward>,
+    pub remote: Vec<(String, u32)>,
+    /// Human-readable per-rule results for the status line.
+    pub status: Vec<String>,
+}
+
+impl ForwardSet {
+    pub fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.remote.is_empty()
     }
 }

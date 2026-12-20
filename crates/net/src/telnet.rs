@@ -318,12 +318,8 @@ mod tests {
         let mut codec = TelnetCodec::default();
         // Server: WILL ECHO, DO SGA, DO TTYPE, DO NAWS, then SB TTYPE SEND SE, plus plain text
         let input = [
-            IAC, WILL, OPT_ECHO,
-            IAC, DO, OPT_SGA,
-            IAC, DO, OPT_TTYPE,
-            IAC, DO, OPT_NAWS,
-            IAC, SB, OPT_TTYPE, TTYPE_SEND, IAC, SE,
-            b'l', b'o', b'g', b'i', b'n', b':',
+            IAC, WILL, OPT_ECHO, IAC, DO, OPT_SGA, IAC, DO, OPT_TTYPE, IAC, DO, OPT_NAWS, IAC, SB,
+            OPT_TTYPE, TTYPE_SEND, IAC, SE, b'l', b'o', b'g', b'i', b'n', b':',
         ];
         let (data, reply) = codec.feed(&input, "xterm-256color", (80, 24));
         assert_eq!(data, b"login:");

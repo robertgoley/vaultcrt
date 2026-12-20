@@ -7,7 +7,6 @@ use std::path::Path;
 
 use russh::keys::{self, PrivateKey, ssh_key};
 
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum KeyLoadError {
     NeedsPassphrase,

@@ -1,0 +1,842 @@
+//! Session Manager CRUD dialogs: New Folder, New/Edit Session, Delete confirmation.
+
+use eframe::egui::{self, Color32, RichText};
+use termbot_core::config::{ForwardKind, PortForward, SessionNode, SessionOverride, SessionTree};
+use termbot_core::traits::{AuthMethod, Emulation, ProtocolKind};
+use uuid::Uuid;
+
+use crate::quick_connect::{AUTH_CHOICES, auth_label};
+
+/// Protocols offered when creating/editing a saved session.
+const SESSION_PROTOCOLS: [ProtocolKind; 5] = [
+    ProtocolKind::Ssh2,
+    ProtocolKind::Telnet,
+    ProtocolKind::Raw,
+    ProtocolKind::LocalShell,
+    ProtocolKind::Mock,
+];
+
+#[derive(Clone, Debug)]
+pub struct SessionForm {
+    pub name: String,
+    pub protocol: ProtocolKind,
+    pub host: String,
+    pub port: String,
+    pub username: String,
+    pub auth_method: Option<AuthMethod>,
+    pub identity_file: String,
+    pub credential_ref: String,
+    pub emulation: Option<Emulation>,
+    /// Port forwards (-L / -R / dynamic SOCKS5 -D) configured for this session.
+    pub forwards: Vec<ForwardRow>,
+}
+
+/// Editable row of the session dialog's Port Forwarding list (ports kept as text while typing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardRow {
+    pub kind: ForwardKind,
+    pub bind_host: String,
+    pub bind_port: String,
+    pub target_host: String,
+    pub target_port: String,
+    pub enabled: bool,
+}
+
+impl Default for ForwardRow {
+    fn default() -> Self {
+        Self {
+            kind: ForwardKind::Dynamic,
+            bind_host: "127.0.0.1".into(),
+            bind_port: "1080".into(),
+            target_host: String::new(),
+            target_port: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+impl ForwardRow {
+    pub fn from_forward(f: &PortForward) -> Self {
+        let port = |p: u16| if p == 0 { String::new() } else { p.to_string() };
+        Self {
+            kind: f.kind,
+            bind_host: f.bind_host.clone(),
+            bind_port: port(f.bind_port),
+            target_host: f.target_host.clone(),
+            target_port: port(f.target_port),
+            enabled: f.enabled,
+        }
+    }
+
+    /// Validates the row into a PortForward.
+    pub fn to_forward(&self, index: usize) -> Result<PortForward, String> {
+        let n = index + 1;
+        let parse = |s: &str, what: &str| -> Result<u16, String> {
+            match s.trim().parse::<u16>() {
+                Ok(p) if p > 0 => Ok(p),
+                _ => Err(format!(
+                    "Port forward {n}: {what} must be a number between 1 and 65535"
+                )),
+            }
+        };
+        let bind_port = parse(&self.bind_port, "listen port")?;
+        let (target_host, target_port) = if self.kind == ForwardKind::Dynamic {
+            (String::new(), 0)
+        } else {
+            if self.target_host.trim().is_empty() {
+                return Err(format!("Port forward {n}: destination host is required"));
+            }
+            (
+                self.target_host.trim().to_string(),
+                parse(&self.target_port, "destination port")?,
+            )
+        };
+        let bind_host = if self.bind_host.trim().is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            self.bind_host.trim().to_string()
+        };
+        Ok(PortForward {
+            kind: self.kind,
+            bind_host,
+            bind_port,
+            target_host,
+            target_port,
+            enabled: self.enabled,
+        })
+    }
+}
+
+pub fn forward_kind_label(kind: ForwardKind) -> &'static str {
+    match kind {
+        ForwardKind::Local => "Local (-L)",
+        ForwardKind::Remote => "Remote (-R)",
+        ForwardKind::Dynamic => "Dynamic SOCKS5 (-D)",
+    }
+}
+
+impl Default for SessionForm {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            protocol: ProtocolKind::Ssh2,
+            host: String::new(),
+            port: String::new(),
+            username: String::new(),
+            auth_method: None,
+            identity_file: String::new(),
+            credential_ref: String::new(),
+            emulation: None,
+            forwards: Vec::new(),
+        }
+    }
+}
+
+impl SessionForm {
+    pub fn from_session(name: &str, o: &SessionOverride) -> Self {
+        Self {
+            name: name.to_string(),
+            protocol: o.protocol.unwrap_or(ProtocolKind::Ssh2),
+            host: o.host.clone().unwrap_or_default(),
+            port: o.port.map(|p| p.to_string()).unwrap_or_default(),
+            username: o.username.clone().unwrap_or_default(),
+            auth_method: o.auth_method,
+            identity_file: o.identity_file.clone().unwrap_or_default(),
+            credential_ref: o.credential_ref.clone().unwrap_or_default(),
+            emulation: o.emulation,
+            forwards: o
+                .forwards
+                .iter()
+                .flatten()
+                .map(ForwardRow::from_forward)
+                .collect(),
+        }
+    }
+
+    /// Validates and converts the form to (name, overrides), preserving unrelated overrides.
+    pub fn to_overrides(
+        &self,
+        base: &SessionOverride,
+    ) -> Result<(String, SessionOverride), String> {
+        let name = self.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Session name is required".into());
+        }
+        let needs_host = matches!(
+            self.protocol,
+            ProtocolKind::Ssh2 | ProtocolKind::Telnet | ProtocolKind::Raw
+        );
+        if needs_host && self.host.trim().is_empty() {
+            return Err("Hostname is required".into());
+        }
+        let port = if self.port.trim().is_empty() {
+            None
+        } else {
+            match self.port.trim().parse::<u16>() {
+                Ok(0) | Err(_) => return Err("Port must be a number between 1 and 65535".into()),
+                Ok(p) => Some(p),
+            }
+        };
+        let opt = |s: &str| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        let mut o = base.clone();
+        o.protocol = Some(self.protocol);
+        o.host = opt(&self.host);
+        o.port = port;
+        o.username = opt(&self.username);
+        o.auth_method = self.auth_method;
+        o.identity_file = opt(&self.identity_file);
+        o.credential_ref = opt(&self.credential_ref);
+        o.emulation = self.emulation;
+        if self.protocol == ProtocolKind::Ssh2 || !self.forwards.is_empty() {
+            let mut forwards = Vec::with_capacity(self.forwards.len());
+            for (i, row) in self.forwards.iter().enumerate() {
+                forwards.push(row.to_forward(i)?);
+            }
+            // Keep "inherit" (None) when nothing was configured and nothing was inherited.
+            if !forwards.is_empty() || base.forwards.is_some() {
+                o.forwards = Some(forwards);
+            }
+        }
+        Ok((name, o))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SessionDialog {
+    NewFolder {
+        parent: Option<Uuid>,
+        name: String,
+        error: Option<String>,
+    },
+    EditFolder {
+        id: Uuid,
+        name: String,
+        error: Option<String>,
+    },
+    NewSession {
+        parent: Option<Uuid>,
+        form: Box<SessionForm>,
+        error: Option<String>,
+    },
+    EditSession {
+        id: Uuid,
+        parent: Option<Uuid>,
+        form: Box<SessionForm>,
+        base: Box<SessionOverride>,
+        error: Option<String>,
+    },
+    ConfirmDelete {
+        id: Uuid,
+    },
+}
+
+/// Outcome of a dialog interaction.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DialogOutcome {
+    None,
+    Closed,
+    /// The tree was modified and must be persisted.
+    Changed(String),
+}
+
+fn folder_label(tree: &SessionTree, parent: Option<Uuid>) -> String {
+    parent
+        .and_then(|p| {
+            tree.folder_choices()
+                .into_iter()
+                .find(|(id, _)| *id == p)
+                .map(|(_, l)| l)
+        })
+        .unwrap_or_else(|| "/ (root)".into())
+}
+
+fn folder_picker(ui: &mut egui::Ui, tree: &SessionTree, parent: &mut Option<Uuid>, salt: &str) {
+    ui.horizontal(|ui| {
+        ui.label("Folder:");
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(folder_label(tree, *parent))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(parent, None, "/ (root)");
+                for (id, label) in tree.folder_choices() {
+                    ui.selectable_value(parent, Some(id), label);
+                }
+            });
+    });
+}
+
+fn session_form_ui(ui: &mut egui::Ui, form: &mut SessionForm) {
+    egui::Grid::new("session_form_grid")
+        .num_columns(2)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Name:");
+            ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(260.0));
+            ui.end_row();
+            ui.label("Protocol:");
+            egui::ComboBox::from_id_salt("sf_protocol")
+                .selected_text(form.protocol.label())
+                .show_ui(ui, |ui| {
+                    for p in SESSION_PROTOCOLS {
+                        ui.selectable_value(&mut form.protocol, p, p.label());
+                    }
+                });
+            ui.end_row();
+            ui.label("Hostname:");
+            ui.add(egui::TextEdit::singleline(&mut form.host).desired_width(260.0));
+            ui.end_row();
+            ui.label("Port:");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.port)
+                    .hint_text(format!("inherit ({})", form.protocol.default_port()))
+                    .desired_width(90.0),
+            );
+            ui.end_row();
+            ui.label("Username:");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.username)
+                    .hint_text("inherit")
+                    .desired_width(260.0),
+            );
+            ui.end_row();
+            ui.label("Authentication:");
+            let current = form.auth_method.map(auth_label).unwrap_or("inherit");
+            egui::ComboBox::from_id_salt("sf_auth")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut form.auth_method, None, "inherit");
+                    for a in AUTH_CHOICES {
+                        ui.selectable_value(&mut form.auth_method, Some(a), auth_label(a));
+                    }
+                });
+            ui.end_row();
+            ui.label("Key file:");
+            ui.add(egui::TextEdit::singleline(&mut form.identity_file).desired_width(260.0));
+            ui.end_row();
+            ui.label("Credential ref:");
+            ui.add(egui::TextEdit::singleline(&mut form.credential_ref).desired_width(260.0));
+            ui.end_row();
+            ui.label("Emulation:");
+            let emu = form.emulation.map(|e| e.label()).unwrap_or("inherit");
+            egui::ComboBox::from_id_salt("sf_emulation")
+                .selected_text(emu)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut form.emulation, None, "inherit");
+                    for e in Emulation::ALL {
+                        ui.selectable_value(&mut form.emulation, Some(e), e.label());
+                    }
+                });
+            ui.end_row();
+        });
+}
+
+fn is_descendant_folder(_tree: &SessionTree, _id: Uuid) -> bool {
+    false
+}
+
+/// Moves node id under new_parent (no-op if unchanged or if it would create a cycle).
+fn move_node(tree: &mut SessionTree, id: Uuid, new_parent: Option<Uuid>) {
+    let _ = is_descendant_folder(tree, id);
+    if tree.parent_of(id) == Some(new_parent) {
+        return;
+    }
+    // Prevent moving a folder into itself or one of its descendants.
+    if let Some(target) = new_parent {
+        let mut cur = Some(target);
+        while let Some(c) = cur {
+            if c == id {
+                return;
+            }
+            cur = tree.parent_of(c).flatten();
+        }
+    }
+    if let Some(node) = tree.remove_node(id) {
+        tree.insert_node(new_parent, node);
+    }
+}
+
+enum FolderTarget {
+    New(Option<Uuid>),
+    Rename(Uuid),
+}
+
+/// Draws the active dialog, applying changes to tree.
+pub fn show_dialog(
+    ctx: &egui::Context,
+    dialog: &mut SessionDialog,
+    tree: &mut SessionTree,
+) -> DialogOutcome {
+    // Dispatch by cloning out the editable fields' owners: each branch borrows dialog mutably.
+    let is_folder = matches!(
+        dialog,
+        SessionDialog::NewFolder { .. } | SessionDialog::EditFolder { .. }
+    );
+    let is_session = matches!(
+        dialog,
+        SessionDialog::NewSession { .. } | SessionDialog::EditSession { .. }
+    );
+    if is_folder {
+        return show_folder_dialog(ctx, dialog, tree);
+    }
+    if is_session {
+        return show_session_dialog(ctx, dialog, tree);
+    }
+    if let SessionDialog::ConfirmDelete { id } = dialog {
+        let id = *id;
+        let name = tree
+            .find_node(id)
+            .map(|n| n.name().to_string())
+            .unwrap_or_default();
+        let is_folder = matches!(tree.find_node(id), Some(SessionNode::Folder { .. }));
+        let mut yes = false;
+        let mut no = false;
+        let resp = egui::Modal::new(egui::Id::NULL.with("delete_dialog")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading(if is_folder {
+                "Delete Folder"
+            } else {
+                "Delete Session"
+            });
+            ui.label(if is_folder {
+                format!("Delete folder \"{name}\" and all sessions inside it?")
+            } else {
+                format!("Delete session \"{name}\"?")
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new("Delete").color(Color32::from_rgb(220, 80, 80)))
+                    .clicked()
+                {
+                    yes = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    no = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            no = true;
+        }
+        if yes {
+            tree.remove_node(id);
+            return DialogOutcome::Changed(format!("Deleted {name}"));
+        } else if no {
+            return DialogOutcome::Closed;
+        }
+    }
+    DialogOutcome::None
+}
+
+fn show_folder_dialog(
+    ctx: &egui::Context,
+    dialog: &mut SessionDialog,
+    tree: &mut SessionTree,
+) -> DialogOutcome {
+    let (target, name, error) = match dialog {
+        SessionDialog::NewFolder {
+            parent,
+            name,
+            error,
+        } => (FolderTarget::New(*parent), name, error),
+        SessionDialog::EditFolder { id, name, error } => (FolderTarget::Rename(*id), name, error),
+        _ => return DialogOutcome::None,
+    };
+    let editing = matches!(target, FolderTarget::Rename(_));
+    let mut parent_edit = match target {
+        FolderTarget::New(p) => p,
+        FolderTarget::Rename(_) => None,
+    };
+    let mut submit = false;
+    let mut cancel = false;
+    let resp = egui::Modal::new(egui::Id::NULL.with("folder_dialog")).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.heading(if editing {
+            "Rename Folder"
+        } else {
+            "New Folder"
+        });
+        ui.horizontal(|ui| {
+            ui.label("Name:");
+            ui.add(egui::TextEdit::singleline(&mut *name).desired_width(240.0))
+                .request_focus();
+        });
+        if !editing {
+            folder_picker(ui, tree, &mut parent_edit, "new_folder_parent");
+        }
+        if let Some(e) = error.as_ref() {
+            ui.colored_label(Color32::from_rgb(220, 80, 80), e);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("OK").clicked() {
+                submit = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+    });
+    if resp.should_close() {
+        cancel = true;
+    }
+    if submit {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            *error = Some("Folder name is required".into());
+            return DialogOutcome::None;
+        }
+        match target {
+            FolderTarget::New(_) => {
+                tree.insert_node(
+                    parent_edit,
+                    SessionNode::Folder {
+                        id: Uuid::new_v4(),
+                        name: trimmed.clone(),
+                        defaults: SessionOverride::default(),
+                        children: Vec::new(),
+                    },
+                );
+                DialogOutcome::Changed(format!("Created folder {trimmed}"))
+            }
+            FolderTarget::Rename(id) => {
+                if let Some(SessionNode::Folder { name: n, .. }) = tree.find_node_mut(id) {
+                    *n = trimmed.clone();
+                }
+                DialogOutcome::Changed(format!("Renamed folder to {trimmed}"))
+            }
+        }
+    } else if cancel {
+        DialogOutcome::Closed
+    } else {
+        DialogOutcome::None
+    }
+}
+
+fn show_session_dialog(
+    ctx: &egui::Context,
+    dialog: &mut SessionDialog,
+    tree: &mut SessionTree,
+) -> DialogOutcome {
+    let (editing_id, parent, form, base, error) = match dialog {
+        SessionDialog::NewSession {
+            parent,
+            form,
+            error,
+        } => (None, parent, form, SessionOverride::default(), error),
+        SessionDialog::EditSession {
+            id,
+            parent,
+            form,
+            base,
+            error,
+        } => (Some(*id), parent, form, (**base).clone(), error),
+        _ => return DialogOutcome::None,
+    };
+    let editing = editing_id.is_some();
+    let mut parent_edit = *parent;
+    let mut submit = false;
+    let mut cancel = false;
+    let resp = egui::Modal::new(egui::Id::NULL.with("session_dialog")).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.heading(if editing {
+            "Edit Session"
+        } else {
+            "New Session"
+        });
+        session_form_ui(ui, form);
+        if form.protocol == ProtocolKind::Ssh2 {
+            forwards_ui(ui, &mut form.forwards);
+        }
+        folder_picker(ui, tree, &mut parent_edit, "session_parent");
+        if let Some(e) = error.as_ref() {
+            ui.colored_label(Color32::from_rgb(220, 80, 80), e);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("OK").clicked() {
+                submit = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+    });
+    if resp.should_close() {
+        cancel = true;
+    }
+    if submit {
+        match form.to_overrides(&base) {
+            Ok((name, overrides)) => match editing_id {
+                None => {
+                    tree.insert_node(
+                        parent_edit,
+                        SessionNode::Session {
+                            id: Uuid::new_v4(),
+                            name: name.clone(),
+                            overrides,
+                        },
+                    );
+                    DialogOutcome::Changed(format!("Created session {name}"))
+                }
+                Some(id) => {
+                    if let Some(SessionNode::Session {
+                        name: n,
+                        overrides: o,
+                        ..
+                    }) = tree.find_node_mut(id)
+                    {
+                        *n = name.clone();
+                        *o = overrides;
+                    }
+                    move_node(tree, id, parent_edit);
+                    DialogOutcome::Changed(format!("Saved session {name}"))
+                }
+            },
+            Err(e) => {
+                *error = Some(e);
+                DialogOutcome::None
+            }
+        }
+    } else if cancel {
+        DialogOutcome::Closed
+    } else {
+        DialogOutcome::None
+    }
+}
+
+fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Port Forwarding").strong());
+        if ui.button("+ SOCKS5 (-D)").clicked() {
+            rows.push(ForwardRow::default());
+        }
+        if ui.button("+ Local (-L)").clicked() {
+            rows.push(ForwardRow {
+                kind: ForwardKind::Local,
+                bind_port: String::new(),
+                target_host: "localhost".into(),
+                ..Default::default()
+            });
+        }
+        if ui.button("+ Remote (-R)").clicked() {
+            rows.push(ForwardRow {
+                kind: ForwardKind::Remote,
+                bind_port: String::new(),
+                target_host: "localhost".into(),
+                ..Default::default()
+            });
+        }
+    });
+    if rows.is_empty() {
+        ui.label(RichText::new("No port forwards. A SOCKS5 (-D) forward opens a local proxy through this SSH session.").small().weak());
+        return;
+    }
+    let mut remove = None;
+    egui::Grid::new("session_forwards_grid")
+        .num_columns(7)
+        .spacing([6.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label("On");
+            ui.label("Type");
+            ui.label("Bind host");
+            ui.label("Listen port");
+            ui.label("Destination host");
+            ui.label("Dest. port");
+            ui.label("");
+            ui.end_row();
+            for (i, row) in rows.iter_mut().enumerate() {
+                ui.checkbox(&mut row.enabled, "");
+                egui::ComboBox::from_id_salt(("fwd_kind", i))
+                    .selected_text(forward_kind_label(row.kind))
+                    .show_ui(ui, |ui| {
+                        for k in [
+                            ForwardKind::Dynamic,
+                            ForwardKind::Local,
+                            ForwardKind::Remote,
+                        ] {
+                            ui.selectable_value(&mut row.kind, k, forward_kind_label(k));
+                        }
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut row.bind_host)
+                        .desired_width(90.0)
+                        .hint_text("127.0.0.1"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut row.bind_port)
+                        .desired_width(60.0)
+                        .hint_text(if row.kind == ForwardKind::Dynamic {
+                            "1080"
+                        } else {
+                            "port"
+                        }),
+                );
+                if row.kind == ForwardKind::Dynamic {
+                    ui.label(RichText::new("(chosen by SOCKS client)").small().weak());
+                    ui.label("");
+                } else {
+                    ui.add(egui::TextEdit::singleline(&mut row.target_host).desired_width(120.0));
+                    ui.add(egui::TextEdit::singleline(&mut row.target_port).desired_width(60.0));
+                }
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+    if let Some(i) = remove {
+        rows.remove(i);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_form_validation_and_override_conversion() {
+        let mut f = SessionForm::default();
+        assert!(f.to_overrides(&SessionOverride::default()).is_err());
+        f.name = "edge".into();
+        assert!(
+            f.to_overrides(&SessionOverride::default())
+                .unwrap_err()
+                .contains("Hostname")
+        );
+        f.host = "10.1.1.1".into();
+        f.port = "abc".into();
+        assert!(f.to_overrides(&SessionOverride::default()).is_err());
+        f.port = "2200".into();
+        f.username = "ops".into();
+        let base = SessionOverride {
+            keepalive_secs: Some(15),
+            ..Default::default()
+        };
+        let (name, o) = f.to_overrides(&base).unwrap();
+        assert_eq!(name, "edge");
+        assert_eq!(o.port, Some(2200));
+        assert_eq!(o.username.as_deref(), Some("ops"));
+        assert_eq!(o.keepalive_secs, Some(15), "unrelated overrides preserved");
+    }
+
+    #[test]
+    fn move_node_refuses_cycles() {
+        let mut tree = SessionTree::default();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        tree.insert_node(
+            None,
+            SessionNode::Folder {
+                id: a,
+                name: "A".into(),
+                defaults: Default::default(),
+                children: vec![],
+            },
+        );
+        tree.insert_node(
+            Some(a),
+            SessionNode::Folder {
+                id: b,
+                name: "B".into(),
+                defaults: Default::default(),
+                children: vec![],
+            },
+        );
+        move_node(&mut tree, a, Some(b));
+        assert_eq!(tree.parent_of(a), Some(None));
+        move_node(&mut tree, b, None);
+        assert_eq!(tree.parent_of(b), Some(None));
+    }
+
+    #[test]
+    fn session_form_round_trips_socks5_and_validates_forwards() {
+        let mut f = SessionForm {
+            name: "proxy".into(),
+            host: "jump.example".into(),
+            ..Default::default()
+        };
+        f.forwards.push(ForwardRow {
+            bind_host: "127.0.0.1".into(),
+            bind_port: "1080".into(),
+            ..Default::default()
+        });
+        f.forwards.push(ForwardRow {
+            kind: ForwardKind::Local,
+            bind_host: "".into(),
+            bind_port: "8080".into(),
+            target_host: "intranet".into(),
+            target_port: "80".into(),
+            enabled: false,
+        });
+        let (_, o) = f.to_overrides(&SessionOverride::default()).unwrap();
+        let fw = o.forwards.clone().unwrap();
+        assert_eq!(fw.len(), 2);
+        assert_eq!(fw[0].kind, ForwardKind::Dynamic);
+        assert_eq!(fw[0].bind_port, 1080);
+        assert_eq!(fw[0].describe(), "-D 127.0.0.1:1080 (SOCKS5)");
+        assert_eq!(fw[1].bind_host, "127.0.0.1");
+        assert!(!fw[1].enabled);
+
+        let back = SessionForm::from_session("proxy", &o);
+        assert_eq!(
+            back.forwards,
+            f.forwards
+                .iter()
+                .map(|r| {
+                    let mut r = r.clone();
+                    if r.bind_host.is_empty() {
+                        r.bind_host = "127.0.0.1".into();
+                    }
+                    r
+                })
+                .collect::<Vec<_>>()
+        );
+
+        // TOML persistence keeps bind_host.
+        let text = toml_roundtrip(&fw);
+        assert!(text.contains("bind_host"));
+
+        let mut bad = f.clone();
+        bad.forwards[0].bind_port = "0".into();
+        assert!(
+            bad.to_overrides(&SessionOverride::default())
+                .unwrap_err()
+                .contains("listen port")
+        );
+        let mut bad = f.clone();
+        bad.forwards[1].target_port = "".into();
+        assert!(
+            bad.to_overrides(&SessionOverride::default())
+                .unwrap_err()
+                .contains("destination port")
+        );
+
+        // Untouched sessions keep inheriting forwards.
+        let plain = SessionForm {
+            name: "x".into(),
+            host: "h".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            plain
+                .to_overrides(&SessionOverride::default())
+                .unwrap()
+                .1
+                .forwards,
+            None
+        );
+    }
+
+    fn toml_roundtrip(fw: &[PortForward]) -> String {
+        let o = SessionOverride {
+            forwards: Some(fw.to_vec()),
+            ..Default::default()
+        };
+        let text = toml::to_string(&o).unwrap();
+        let back: SessionOverride = toml::from_str(&text).unwrap();
+        assert_eq!(back.forwards.as_deref(), Some(fw));
+        text
+    }
+}

@@ -28,7 +28,9 @@ impl CommandWindowState {
             ui.label(RichText::new("Command Window").strong());
             ui.separator();
             let toggle_text = if self.broadcast {
-                RichText::new("BROADCAST: ALL TABS").color(Color32::from_rgb(235, 110, 60)).strong()
+                RichText::new("BROADCAST: ALL TABS")
+                    .color(Color32::from_rgb(235, 110, 60))
+                    .strong()
             } else {
                 RichText::new("Send to Active Tab")
             };
@@ -42,8 +44,7 @@ impl CommandWindowState {
                     .hint_text("Type a command and press Enter...")
                     .desired_width(ui.available_width() - 70.0),
             );
-            let enter_pressed =
-                edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let enter_pressed = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let send_clicked = ui.button("Send").clicked();
 
             if (enter_pressed || send_clicked) && !self.input.is_empty() {

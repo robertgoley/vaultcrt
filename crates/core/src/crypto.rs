@@ -94,11 +94,7 @@ fn damaged() -> anyhow::Error {
 
 pub fn decrypt(passphrase: &str, blob: &EncryptedBlob) -> Result<Vec<u8>> {
     if blob.kdf != KDF_ARGON2ID || blob.cipher != CIPHER_XCHACHA {
-        bail!(
-            "Unsupported encryption ({} / {}).",
-            blob.kdf,
-            blob.cipher
-        );
+        bail!("Unsupported encryption ({} / {}).", blob.kdf, blob.cipher);
     }
     if blob.m_cost > MAX_M_COST
         || blob.t_cost == 0

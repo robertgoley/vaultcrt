@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "termbot_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "termbot"
 path = "src/main.rs"
@@ -24,7 +28,7 @@ anyhow.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui_dock.workspace = true
-egui_inspection = { workspace = true, optional = true }
+egui_inspection = { workspace = true, optional = true, features = ["plugin"] }
 parking_lot.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -36,3 +40,8 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "x1
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "wgpu_no_default_features", "accesskit", "default_fonts"] }
+
+[dev-dependencies]
+toml.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true

@@ -30,7 +30,6 @@ pub enum CursorPref {
     Underline,
 }
 
-
 pub const MIN_COLS: usize = 2;
 pub const MIN_ROWS: usize = 1;
 const MAX_TITLE_CHARS: usize = 512;

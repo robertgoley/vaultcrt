@@ -35,8 +35,8 @@ impl CastRecorder {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let file = File::create(&path)
-            .with_context(|| format!("create recording {}", path.display()))?;
+        let file =
+            File::create(&path).with_context(|| format!("create recording {}", path.display()))?;
         let mut writer = BufWriter::new(file);
         let header = CastHeader {
             version: 2,

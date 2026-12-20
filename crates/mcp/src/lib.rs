@@ -15,3 +15,6 @@ pub mod tools;
 pub use registry::{TabHandle, TabInfo, TerminalRegistry};
 pub use server::{McpServerHandle, validate_loopback};
 pub use tools::{McpHandler, ToolDescriptor};
+
+#[cfg(feature = "mcp-test")]
+pub mod ui_bridge;

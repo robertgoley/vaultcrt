@@ -103,10 +103,7 @@ mod tests {
     fn mock_transport_inject_and_echo() {
         let out = Arc::new(Mutex::new(Vec::<u8>::new()));
         let out_c = out.clone();
-        let mock = MockTransport::new(
-            Arc::new(move |b| out_c.lock().extend_from_slice(b)),
-            true,
-        );
+        let mock = MockTransport::new(Arc::new(move |b| out_c.lock().extend_from_slice(b)), true);
         mock.inject_output(b"welcome> ");
         mock.send_bytes(b"ls\r").unwrap();
         mock.resize(120, 40).unwrap();

@@ -260,9 +260,9 @@ pub struct OpenBaoRef {
 
 impl OpenBaoRef {
     pub fn parse(uri: &str) -> CoreResult<Self> {
-        let rest = uri
-            .strip_prefix("openbao://")
-            .ok_or_else(|| CoreError::InvalidReference(format!("expected openbao:// URI, got {uri}")))?;
+        let rest = uri.strip_prefix("openbao://").ok_or_else(|| {
+            CoreError::InvalidReference(format!("expected openbao:// URI, got {uri}"))
+        })?;
         let (path, field) = match rest.split_once('#') {
             Some((p, f)) if !f.is_empty() => (p.to_string(), Some(f.to_string())),
             Some((p, _)) => (p.to_string(), None),
@@ -519,27 +519,43 @@ mod tests {
         let vault_path = dir.path().join("vault.enc.json");
 
         {
-            let store =
-                EncryptedFileCredentialStore::open_with_params(&vault_path, "master-pw", Some((1024, 1, 1)))
-                    .unwrap();
+            let store = EncryptedFileCredentialStore::open_with_params(
+                &vault_path,
+                "master-pw",
+                Some((1024, 1, 1)),
+            )
+            .unwrap();
             store.set("sess-1/password", "hunter2").unwrap();
             store.set("sess-2/passphrase", "correct-horse").unwrap();
-            assert_eq!(store.get("sess-1/password").unwrap().as_deref(), Some("hunter2"));
+            assert_eq!(
+                store.get("sess-1/password").unwrap().as_deref(),
+                Some("hunter2")
+            );
             assert_eq!(store.list_keys().unwrap().len(), 2);
         }
 
         // Reopen with same passphrase
-        let reopened =
-            EncryptedFileCredentialStore::open_with_params(&vault_path, "master-pw", Some((1024, 1, 1)))
-                .unwrap();
-        assert_eq!(reopened.get("sess-1/password").unwrap().as_deref(), Some("hunter2"));
+        let reopened = EncryptedFileCredentialStore::open_with_params(
+            &vault_path,
+            "master-pw",
+            Some((1024, 1, 1)),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.get("sess-1/password").unwrap().as_deref(),
+            Some("hunter2")
+        );
         reopened.delete("sess-1/password").unwrap();
         assert_eq!(reopened.get("sess-1/password").unwrap(), None);
 
         // Wrong passphrase must fail
         assert!(
-            EncryptedFileCredentialStore::open_with_params(&vault_path, "wrong-pw", Some((1024, 1, 1)))
-                .is_err()
+            EncryptedFileCredentialStore::open_with_params(
+                &vault_path,
+                "wrong-pw",
+                Some((1024, 1, 1))
+            )
+            .is_err()
         );
     }
 

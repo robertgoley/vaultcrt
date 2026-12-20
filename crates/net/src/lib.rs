@@ -15,6 +15,7 @@ pub mod recording;
 pub mod sftp;
 pub mod ssh;
 pub mod ssh_config;
+pub mod switchable;
 pub mod telnet;
 
 /// Callback invoked whenever a transport receives output bytes from a remote or local session.
