@@ -13,7 +13,8 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 use vaultcrt_core::config::{
-    SessionConfig, SessionLogConfig, SessionNode, SessionOverride, SessionTree, expand_log_template,
+    PortForward, SessionConfig, SessionLogConfig, SessionNode, SessionOverride, SessionTree,
+    expand_log_template,
 };
 use vaultcrt_core::secrets::OsKeyringStore;
 use vaultcrt_core::traits::{CredentialStore, Emulation, ProtocolKind, Transport};
@@ -22,7 +23,8 @@ use vaultcrt_net::local_pty::LocalPtyTransport;
 use vaultcrt_net::mock::MockTransport;
 use vaultcrt_net::recording::SessionLogSlot;
 use vaultcrt_net::ssh::session::{
-    HostKeyChallenge, HostKeyDecision, HostKeyPrompt, SshAuth, SshClient, SshConnectParams,
+    HostKeyChallenge, HostKeyDecision, HostKeyPrompt, RunningForward, SshAuth, SshClient,
+    SshConnectParams,
 };
 use vaultcrt_net::switchable::SwitchableTransport;
 use vaultcrt_term::core::{
@@ -32,6 +34,7 @@ use vaultcrt_term::scheme::SCHEMES;
 
 use crate::button_bar::show_button_bar;
 use crate::command_window::CommandWindowState;
+use crate::forwarding_manager::{ForwardAction, ForwardState, ForwardingManagerState};
 use crate::host_key_dialog::{
     PendingCredential, PendingHostKey, PromptKind, show_credential_modal, show_host_key_modal,
 };
@@ -52,6 +55,7 @@ struct SessionTab {
     transport: Arc<dyn Transport>,
     switchable: Option<Arc<SwitchableTransport>>,
     mock: Option<Arc<MockTransport>>,
+    ssh_client: Option<SshClient>,
     status: String,
     view: TermView,
 }
@@ -79,6 +83,18 @@ enum ConnEvent {
     Connected {
         tab_id: Uuid,
         transport: Arc<dyn Transport>,
+        ssh_client: Option<SshClient>,
+        configured_forwards: Vec<PortForward>,
+    },
+    ForwardStarted {
+        forward_id: Uuid,
+        tab_id: Uuid,
+        running: RunningForward,
+    },
+    ForwardFailed {
+        forward_id: Uuid,
+        tab_id: Uuid,
+        error: String,
     },
     Failed {
         tab_id: Uuid,
@@ -118,6 +134,9 @@ pub struct VaultCRTApp {
     show_session_manager: bool,
     show_button_bar: bool,
     show_command_window: bool,
+    show_forwarding_manager: bool,
+    forwarding_manager: ForwardingManagerState,
+    running_forwards: HashMap<Uuid, RunningForward>,
     allow_mock: bool,
     scheme_index: usize,
     font_size: f32,
@@ -208,6 +227,9 @@ impl VaultCRTApp {
             show_session_manager: true,
             show_button_bar: true,
             show_command_window: true,
+            show_forwarding_manager: false,
+            forwarding_manager: ForwardingManagerState::default(),
+            running_forwards: HashMap::new(),
             allow_mock: opts.start_mock,
             scheme_index: 0,
             font_size: 13.0,
@@ -384,6 +406,7 @@ impl VaultCRTApp {
                 transport,
                 switchable: None,
                 mock,
+                ssh_client: None,
                 status: String::new(),
                 view,
             },
@@ -461,9 +484,11 @@ impl VaultCRTApp {
             let result =
                 connect_in_background(id, spec, sink, &tx, &ctx, &config_dir, credentials).await;
             match result {
-                Ok(transport) => send(ConnEvent::Connected {
+                Ok((transport, ssh_client, configured_forwards)) => send(ConnEvent::Connected {
                     tab_id: id,
                     transport,
+                    ssh_client,
+                    configured_forwards,
                 }),
                 Err(e) => send(ConnEvent::Failed {
                     tab_id: id,
@@ -594,17 +619,60 @@ impl VaultCRTApp {
                         reply,
                     });
                 }
-                ConnEvent::Connected { tab_id, transport } => {
+                ConnEvent::Connected {
+                    tab_id,
+                    transport,
+                    ssh_client,
+                    configured_forwards,
+                } => {
+                    let mut to_start = Vec::new();
                     if let Some(tab) = self.tabs.get_mut(&tab_id) {
                         if let Some(sw) = &tab.switchable {
                             sw.attach(transport);
                         }
-                        if !tab.status.starts_with("-L")
-                            && !tab.status.starts_with("-R")
-                            && !tab.status.starts_with("-D")
-                        {
-                            tab.status = "Connected".into();
+                        tab.ssh_client = ssh_client;
+                        tab.status = "Connected".into();
+                        if tab.ssh_client.is_some() && !configured_forwards.is_empty() {
+                            let assigned = self.forwarding_manager.register_tab_forwards(
+                                tab_id,
+                                &tab.title,
+                                &configured_forwards,
+                            );
+                            for (fid, rule) in assigned {
+                                if rule.enabled {
+                                    to_start.push(fid);
+                                }
+                            }
                         }
+                    }
+                    for fid in to_start {
+                        self.start_managed_forward(fid);
+                    }
+                }
+                ConnEvent::ForwardStarted {
+                    forward_id,
+                    tab_id,
+                    running,
+                } => {
+                    let info = running.bound_summary();
+                    self.running_forwards.insert(forward_id, running);
+                    self.forwarding_manager
+                        .set_state(forward_id, ForwardState::Running(info.clone()));
+                    if let Some(entry) = self.forwarding_manager.get(forward_id)
+                        && let Some(tab) = self.tabs.get_mut(&tab_id)
+                    {
+                        tab.status = format!("{} {info}", entry.rule.describe());
+                    }
+                }
+                ConnEvent::ForwardFailed {
+                    forward_id,
+                    tab_id,
+                    error,
+                } => {
+                    self.forwarding_manager
+                        .set_state(forward_id, ForwardState::Error(error.clone()));
+                    if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        tab.status = format!("Forward failed: {error}");
                     }
                 }
                 ConnEvent::Failed { tab_id, message } => {
@@ -721,6 +789,59 @@ impl VaultCRTApp {
         }
     }
 
+    fn start_managed_forward(&mut self, forward_id: Uuid) {
+        let Some(entry) = self.forwarding_manager.get(forward_id).cloned() else {
+            return;
+        };
+        let Some(client) = self
+            .tabs
+            .get(&entry.tab_id)
+            .and_then(|t| t.ssh_client.clone())
+        else {
+            self.forwarding_manager.set_state(
+                forward_id,
+                ForwardState::Error("SSH session is not connected".into()),
+            );
+            return;
+        };
+        let tx = self.events_tx.clone();
+        let ctx = self.ctx.clone();
+        let tab_id = entry.tab_id;
+        let rule = entry.rule;
+        self.runtime.spawn(async move {
+            match client.start_one_forward(&rule).await {
+                Ok(running) => {
+                    let _ = tx.send(ConnEvent::ForwardStarted {
+                        forward_id,
+                        tab_id,
+                        running,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(ConnEvent::ForwardFailed {
+                        forward_id,
+                        tab_id,
+                        error: format!("{e:#}"),
+                    });
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn stop_managed_forward(&mut self, forward_id: Uuid) {
+        let tab_id = self.forwarding_manager.get(forward_id).map(|e| e.tab_id);
+        if let Some(running) = self.running_forwards.remove(&forward_id)
+            && let Some(tid) = tab_id
+            && let Some(client) = self.tabs.get(&tid).and_then(|t| t.ssh_client.clone())
+        {
+            self.runtime.spawn(async move {
+                let _ = client.stop_forward(running).await;
+            });
+        }
+        self.forwarding_manager
+            .set_state(forward_id, ForwardState::Stopped);
+    }
     fn resolve_log_path(&self, tab: &SessionTab) -> PathBuf {
         let template = tab
             .log_config
@@ -859,6 +980,7 @@ impl VaultCRTApp {
                     ui.checkbox(&mut self.show_session_manager, "Session Manager");
                     ui.checkbox(&mut self.show_button_bar, "Button Bar");
                     ui.checkbox(&mut self.show_command_window, "Command Window");
+                    ui.checkbox(&mut self.show_forwarding_manager, "Forwarding Manager");
                     ui.separator();
                     ui.menu_button("Color Scheme", |ui| {
                         for (idx, scheme) in SCHEMES.iter().enumerate() {
@@ -938,6 +1060,16 @@ impl VaultCRTApp {
                     ui.label("No active session");
                 }
 
+                let active_fwds = self.forwarding_manager.running_count();
+                if active_fwds > 0 {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("FWD: {active_fwds}"))
+                            .color(Color32::from_rgb(90, 200, 120))
+                            .strong(),
+                    );
+                }
+
                 if self.command_window.broadcast {
                     ui.separator();
                     ui.label(
@@ -1000,7 +1132,7 @@ async fn connect_in_background(
     ctx: &egui::Context,
     config_dir: &std::path::Path,
     _credentials: Arc<dyn CredentialStore>,
-) -> anyhow::Result<Arc<dyn Transport>> {
+) -> anyhow::Result<(Arc<dyn Transport>, Option<SshClient>, Vec<PortForward>)> {
     let cfg = &spec.cfg;
     match cfg.protocol {
         ProtocolKind::Telnet => {
@@ -1012,11 +1144,11 @@ async fn connect_in_background(
                 cfg.emulation.term_env(),
                 sink,
             )?;
-            Ok(Arc::new(t))
+            Ok((Arc::new(t), None, Vec::new()))
         }
         ProtocolKind::Raw => {
             let t = vaultcrt_net::telnet::RawTcpTransport::connect(&cfg.host, cfg.port, sink)?;
-            Ok(Arc::new(t))
+            Ok((Arc::new(t), None, Vec::new()))
         }
         ProtocolKind::Ssh2 => {
             use vaultcrt_core::traits::AuthMethod;
@@ -1074,7 +1206,15 @@ async fn connect_in_background(
                 })
             });
 
-            let user_known_hosts = vaultcrt_net::ssh::home_dir_pub().join(".ssh/known_hosts");
+            let home = vaultcrt_net::ssh::home_dir_pub();
+            let user_known_hosts = home.join(".ssh/known_hosts");
+            let ssh_cfg_hosts =
+                vaultcrt_net::ssh_config::parse_file(&home.join(".ssh/config")).unwrap_or_default();
+            let jump_hops = vaultcrt_net::ssh_config::resolve_proxy_jumps(
+                &cfg.host,
+                cfg.proxy_jump.as_deref(),
+                &ssh_cfg_hosts,
+            );
             let params = SshConnectParams {
                 host: cfg.host.clone(),
                 port: cfg.port,
@@ -1092,26 +1232,18 @@ async fn connect_in_background(
                 known_hosts_path: Some(known_hosts_path(config_dir)),
                 user_known_hosts: Some(user_known_hosts),
                 host_key_prompt: Some(prompt),
+                jump_hops,
             };
             let client = SshClient::connect(&params).await?;
             let shell = client
                 .open_shell(cfg.emulation.term_env(), 80, 24, sink)
                 .await?;
-            // Start configured -L / -R / dynamic SOCKS5 (-D) forwards for this session.
-            let forwards = client.start_forwards(&cfg.forwards).await;
-            if !forwards.status.is_empty() {
-                let _ = tx.send(ConnEvent::Status {
-                    tab_id,
-                    message: forwards.status.join("; "),
-                });
-                ctx.request_repaint();
-            }
-            // Keep the client handle and forward listeners alive as long as the shell transport lives.
-            Ok(Arc::new(SshShellWithClient {
+            // Keep the client handle alive as long as the shell transport lives.
+            let transport: Arc<dyn Transport> = Arc::new(SshShellWithClient {
                 shell,
-                _client: client,
-                _forwards: forwards,
-            }))
+                _client: client.clone(),
+            });
+            Ok((transport, Some(client), cfg.forwards.clone()))
         }
         other => anyhow::bail!("{} connections are not supported here", other.label()),
     }
@@ -1121,7 +1253,6 @@ async fn connect_in_background(
 struct SshShellWithClient {
     shell: vaultcrt_net::ssh::session::SshShellTransport,
     _client: SshClient,
-    _forwards: vaultcrt_net::ssh::session::ForwardSet,
 }
 
 impl Transport for SshShellWithClient {
@@ -1242,6 +1373,20 @@ impl eframe::App for VaultCRTApp {
         self.show_menu_bar(ui);
         self.show_status_bar(ui);
 
+        if self.show_forwarding_manager {
+            egui::Panel::bottom("forwarding_manager")
+                .default_size(150.0)
+                .resizable(true)
+                .show(ui, |ui| {
+                    if let Some(act) = self.forwarding_manager.show(ui) {
+                        match act {
+                            ForwardAction::Start(fid) => self.start_managed_forward(fid),
+                            ForwardAction::Stop(fid) => self.stop_managed_forward(fid),
+                        }
+                    }
+                });
+        }
+
         if self.show_command_window {
             egui::Panel::bottom("command_window")
                 .resizable(false)
@@ -1300,7 +1445,17 @@ impl eframe::App for VaultCRTApp {
             });
 
         for id in pending_close {
+            let fwd_ids = self.forwarding_manager.remove_tab(id);
             if let Some(tab) = self.tabs.remove(&id) {
+                for fid in fwd_ids {
+                    if let Some(running) = self.running_forwards.remove(&fid)
+                        && let Some(client) = tab.ssh_client.clone()
+                    {
+                        self.runtime.spawn(async move {
+                            let _ = client.stop_forward(running).await;
+                        });
+                    }
+                }
                 tab.log.stop();
                 let _ = tab.transport.close();
             }

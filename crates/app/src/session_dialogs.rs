@@ -27,6 +27,7 @@ pub struct SessionForm {
     pub username: String,
     pub auth_method: Option<AuthMethod>,
     pub identity_file: String,
+    pub proxy_jump: String,
     pub credential_ref: String,
     pub emulation: Option<Emulation>,
     /// Port forwards (-L / -R / dynamic SOCKS5 -D) configured for this session.
@@ -132,6 +133,7 @@ impl Default for SessionForm {
             username: String::new(),
             auth_method: None,
             identity_file: String::new(),
+            proxy_jump: String::new(),
             credential_ref: String::new(),
             emulation: None,
             forwards: Vec::new(),
@@ -153,6 +155,7 @@ impl SessionForm {
             username: o.username.clone().unwrap_or_default(),
             auth_method: o.auth_method,
             identity_file: o.identity_file.clone().unwrap_or_default(),
+            proxy_jump: o.proxy_jump.clone().unwrap_or_default(),
             credential_ref: o.credential_ref.clone().unwrap_or_default(),
             emulation: o.emulation,
             forwards: o
@@ -208,6 +211,7 @@ impl SessionForm {
         o.username = opt(&self.username);
         o.auth_method = self.auth_method;
         o.identity_file = opt(&self.identity_file);
+        o.proxy_jump = opt(&self.proxy_jump);
         o.credential_ref = opt(&self.credential_ref);
         o.emulation = self.emulation;
         if self.protocol == ProtocolKind::Ssh2 || !self.forwards.is_empty() {
@@ -342,6 +346,13 @@ fn session_form_ui(ui: &mut egui::Ui, form: &mut SessionForm) {
             ui.end_row();
             ui.label("Key file:");
             ui.add(egui::TextEdit::singleline(&mut form.identity_file).desired_width(260.0));
+            ui.end_row();
+            ui.label("Jump host:");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.proxy_jump)
+                    .hint_text("e.g. user@bastion:22 or ssh_config alias")
+                    .desired_width(260.0),
+            );
             ui.end_row();
             ui.label("Credential ref:");
             ui.add(egui::TextEdit::singleline(&mut form.credential_ref).desired_width(260.0));

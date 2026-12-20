@@ -150,6 +150,8 @@ pub struct SshConnectParams {
     pub user_known_hosts: Option<PathBuf>,
     /// Interactive prompt for unknown/changed host keys. When None, host_key_policy decides.
     pub host_key_prompt: Option<HostKeyPrompt>,
+    /// Optional ProxyJump hops (`-J`) to tunnel through before reaching `host:port`.
+    pub jump_hops: Vec<crate::ssh_config::JumpHop>,
 }
 
 impl SshConnectParams {
@@ -336,9 +338,49 @@ enum ShellCmd {
 }
 
 /// Connected SSH2 client handle capable of opening interactive shells and SFTP channels.
+#[derive(Clone)]
 pub struct SshClient {
     handle: Arc<Handle<ClientHandler>>,
+    _jump_handles: Vec<Arc<Handle<ClientHandler>>>,
     remote_targets: RemoteTargets,
+}
+
+async fn authenticate_handle(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+    host: &str,
+    auth: &SshAuth,
+) -> Result<()> {
+    let authed = match auth {
+        SshAuth::Password(pw) => handle
+            .authenticate_password(username, pw)
+            .await
+            .context("SSH password auth")?
+            .success(),
+        SshAuth::KeyFile { path, passphrase } => {
+            let raw = keys::read_key_file(path)
+                .map_err(|e| anyhow!("read key {}: {e}", path.display()))?;
+            let key = keys::decode_key(&raw, passphrase.as_deref())
+                .map_err(|e| anyhow!("decode key {}: {e}", path.display()))?;
+            let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
+            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+            handle
+                .authenticate_publickey(username, key_with_alg)
+                .await
+                .context("SSH publickey auth")?
+                .success()
+        }
+        SshAuth::Agent => authenticate_with_agent(handle, username).await?,
+        SshAuth::None => handle
+            .authenticate_none(username)
+            .await
+            .context("SSH none auth")?
+            .success(),
+    };
+    if !authed {
+        bail!("SSH authentication failed for {username}@{host}");
+    }
+    Ok(())
 }
 
 impl SshClient {
@@ -348,6 +390,51 @@ impl SshClient {
             config.keepalive_interval = Some(Duration::from_secs(params.keepalive_secs));
             config.keepalive_max = 3;
         }
+        let config = Arc::new(config);
+        let mut jump_handles: Vec<Arc<Handle<ClientHandler>>> = Vec::new();
+
+        for hop in &params.jump_hops {
+            let hop_handler = ClientHandler {
+                host: hop.host.clone(),
+                port: hop.port,
+                policy: params.host_key_policy,
+                known_hosts_path: params.known_hosts_file(),
+                user_known_hosts: params.user_known_hosts.clone(),
+                prompt: params.host_key_prompt.clone(),
+                remote_targets: Arc::new(Mutex::new(HashMap::new())),
+            };
+            let mut hop_handle = if let Some(prev) = jump_handles.last() {
+                let ch = prev
+                    .channel_open_direct_tcpip(
+                        hop.host.clone(),
+                        u32::from(hop.port),
+                        "127.0.0.1",
+                        0,
+                    )
+                    .await
+                    .with_context(|| format!("ProxyJump channel to {}:{}", hop.host, hop.port))?;
+                client::connect_stream(config.clone(), ch.into_stream(), hop_handler)
+                    .await
+                    .with_context(|| {
+                        format!("ProxyJump SSH handshake to {}:{}", hop.host, hop.port)
+                    })?
+            } else {
+                client::connect(config.clone(), (hop.host.as_str(), hop.port), hop_handler)
+                    .await
+                    .with_context(|| format!("ProxyJump connect to {}:{}", hop.host, hop.port))?
+            };
+            let hop_user = hop.username.as_deref().unwrap_or(&params.username);
+            let hop_auth = match &hop.identity_file {
+                Some(path) => SshAuth::KeyFile {
+                    path: path.clone(),
+                    passphrase: None,
+                },
+                None => params.auth.clone(),
+            };
+            authenticate_handle(&mut hop_handle, hop_user, &hop.host, &hop_auth).await?;
+            jump_handles.push(Arc::new(hop_handle));
+        }
+
         let handler = ClientHandler {
             host: params.host.clone(),
             port: params.port,
@@ -358,51 +445,35 @@ impl SshClient {
             remote_targets: Arc::new(Mutex::new(HashMap::new())),
         };
         let remote_targets = handler.remote_targets.clone();
-        let mut handle = client::connect(
-            Arc::new(config),
-            (params.host.as_str(), params.port),
-            handler,
-        )
-        .await
-        .with_context(|| format!("SSH connect to {}:{}", params.host, params.port))?;
-
-        let authed = match &params.auth {
-            SshAuth::Password(pw) => handle
-                .authenticate_password(&params.username, pw)
+        let mut handle = if let Some(prev) = jump_handles.last() {
+            let ch = prev
+                .channel_open_direct_tcpip(
+                    params.host.clone(),
+                    u32::from(params.port),
+                    "127.0.0.1",
+                    0,
+                )
                 .await
-                .context("SSH password auth")?
-                .success(),
-            SshAuth::KeyFile { path, passphrase } => {
-                let raw = keys::read_key_file(path)
-                    .map_err(|e| anyhow!("read key {}: {e}", path.display()))?;
-                let key = keys::decode_key(&raw, passphrase.as_deref())
-                    .map_err(|e| anyhow!("decode key {}: {e}", path.display()))?;
-                let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
-                let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
-                handle
-                    .authenticate_publickey(&params.username, key_with_alg)
-                    .await
-                    .context("SSH publickey auth")?
-                    .success()
-            }
-            SshAuth::Agent => authenticate_with_agent(&mut handle, &params.username).await?,
-            SshAuth::None => handle
-                .authenticate_none(&params.username)
+                .with_context(|| format!("ProxyJump tunnel to {}:{}", params.host, params.port))?;
+            client::connect_stream(config, ch.into_stream(), handler)
                 .await
-                .context("SSH none auth")?
-                .success(),
+                .with_context(|| {
+                    format!(
+                        "SSH connect via ProxyJump to {}:{}",
+                        params.host, params.port
+                    )
+                })?
+        } else {
+            client::connect(config, (params.host.as_str(), params.port), handler)
+                .await
+                .with_context(|| format!("SSH connect to {}:{}", params.host, params.port))?
         };
 
-        if !authed {
-            bail!(
-                "SSH authentication failed for {}@{}",
-                params.username,
-                params.host
-            );
-        }
+        authenticate_handle(&mut handle, &params.username, &params.host, &params.auth).await?;
 
         Ok(Self {
             handle: Arc::new(handle),
+            _jump_handles: jump_handles,
             remote_targets,
         })
     }
@@ -562,6 +633,77 @@ impl SshClient {
         set
     }
 
+    /// Starts a single port-forwarding rule (-L, -D SOCKS5, or -R).
+    pub async fn start_one_forward(
+        &self,
+        rule: &vaultcrt_core::config::PortForward,
+    ) -> Result<RunningForward> {
+        use vaultcrt_core::config::ForwardKind;
+        match rule.kind {
+            ForwardKind::Local | ForwardKind::Dynamic => {
+                let handle = self.handle.clone();
+                let opener = Arc::new(move |host: String, port: u16| {
+                    let handle = handle.clone();
+                    async move {
+                        let ch = handle
+                            .channel_open_direct_tcpip(
+                                host.clone(),
+                                u32::from(port),
+                                "127.0.0.1",
+                                0,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("open direct-tcpip channel to {host}:{port}")
+                            })?;
+                        Ok(ch.into_stream())
+                    }
+                });
+                let active =
+                    crate::ssh::forward::start_local_or_socks(rule.clone(), opener).await?;
+                Ok(RunningForward::Local(active))
+            }
+            ForwardKind::Remote => {
+                let bind = rule.bind_host_or_loopback().to_string();
+                let assigned = self
+                    .handle
+                    .tcpip_forward(bind.clone(), u32::from(rule.bind_port))
+                    .await
+                    .with_context(|| format!("request remote forward {bind}:{}", rule.bind_port))?;
+                let key = if rule.bind_port == 0 {
+                    assigned as u16
+                } else {
+                    rule.bind_port
+                };
+                if let Ok(mut map) = self.remote_targets.lock() {
+                    map.insert(key, (rule.target_host.clone(), rule.target_port));
+                }
+                Ok(RunningForward::Remote {
+                    bind_host: bind,
+                    port: u32::from(key),
+                })
+            }
+        }
+    }
+
+    /// Stops a running port forward (cancels local listener or remote tcpip_forward).
+    pub async fn stop_forward(&self, running: RunningForward) -> Result<()> {
+        match running {
+            RunningForward::Local(active) => {
+                active.stop();
+                Ok(())
+            }
+            RunningForward::Remote { bind_host, port } => {
+                if let Ok(mut map) = self.remote_targets.lock() {
+                    map.remove(&(port as u16));
+                }
+                self.handle
+                    .cancel_tcpip_forward(bind_host, port)
+                    .await
+                    .context("cancel remote tcpip_forward")
+            }
+        }
+    }
     pub async fn disconnect(&self) -> Result<()> {
         self.handle
             .disconnect(Disconnect::ByApplication, "closing session", "en")
@@ -661,6 +803,22 @@ mod host_key_tests {
     }
 }
 
+/// Handle to a single active port forward (-L, -D SOCKS5, or -R).
+pub enum RunningForward {
+    Local(crate::ssh::forward::ActiveForward),
+    Remote { bind_host: String, port: u32 },
+}
+
+impl RunningForward {
+    pub fn bound_summary(&self) -> String {
+        match self {
+            RunningForward::Local(a) => format!("listening on {}", a.bound_addr),
+            RunningForward::Remote { bind_host, port } => {
+                format!("server listening on {bind_host}:{port}")
+            }
+        }
+    }
+}
 /// Running forwards for one SSH connection; dropping it stops local/SOCKS5 listeners.
 #[derive(Default)]
 pub struct ForwardSet {

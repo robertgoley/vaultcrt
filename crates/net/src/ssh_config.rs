@@ -356,6 +356,111 @@ fn forward(key: &str, args: &[String]) -> Option<Forward> {
     })
 }
 
+/// One resolved SSH jump hop for ProxyJump (`-J`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpHop {
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub identity_file: Option<PathBuf>,
+}
+
+/// Parses a single OpenSSH destination spec `[user@]host[:port]` (supports IPv6 `[::1]:2222`).
+pub fn parse_jump_token(token: &str) -> Option<(Option<String>, String, Option<u16>)> {
+    let t = token.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let (user, hostport) = match t.rsplit_once('@') {
+        Some((u, hp)) if !u.is_empty() => (Some(u.to_string()), hp),
+        _ => (None, t),
+    };
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0);
+        return Some((user, host.to_string(), port));
+    }
+    if let Some((h, p)) = hostport.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(port) = p.parse::<u16>()
+        && port > 0
+    {
+        return Some((user, h.to_string(), Some(port)));
+    }
+    Some((user, hostport.to_string(), None))
+}
+
+/// Resolves ProxyJump hops from an explicit session `proxy_jump` string or from `~/.ssh/config`.
+/// Expands aliases found in `config_hosts` recursively (bounded to prevent cycles).
+pub fn resolve_proxy_jumps(
+    target_host: &str,
+    explicit_proxy_jump: Option<&str>,
+    config_hosts: &[SshConfigHost],
+) -> Vec<JumpHop> {
+    let raw_tokens: Vec<String> = match explicit_proxy_jump.map(str::trim) {
+        Some(s) if !s.is_empty() => {
+            if s.eq_ignore_ascii_case("none") {
+                return Vec::new();
+            }
+            s.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect()
+        }
+        _ => config_hosts
+            .iter()
+            .find(|h| h.alias == target_host || h.hostname.as_deref() == Some(target_host))
+            .map(|h| h.proxy_jump.clone())
+            .unwrap_or_default(),
+    };
+    let mut out = Vec::new();
+    let mut visited = Vec::new();
+    for token in raw_tokens {
+        expand_jump_token(&token, config_hosts, &mut visited, &mut out, 0);
+    }
+    out
+}
+
+fn expand_jump_token(
+    token: &str,
+    config_hosts: &[SshConfigHost],
+    visited: &mut Vec<String>,
+    out: &mut Vec<JumpHop>,
+    depth: usize,
+) {
+    if depth >= 8 {
+        return;
+    }
+    let Some((user, host, port)) = parse_jump_token(token) else {
+        return;
+    };
+    if let Some(cfg) = config_hosts.iter().find(|h| h.alias == host) {
+        if visited.iter().any(|v| v == &cfg.alias) {
+            return;
+        }
+        visited.push(cfg.alias.clone());
+        for nested in &cfg.proxy_jump {
+            expand_jump_token(nested, config_hosts, visited, out, depth + 1);
+        }
+        out.push(JumpHop {
+            host: cfg.hostname.clone().unwrap_or_else(|| host.clone()),
+            port: port.or(cfg.port).unwrap_or(22),
+            username: user.or_else(|| cfg.user.clone()),
+            identity_file: cfg.identity_file.as_deref().map(expand_tilde),
+        });
+    } else {
+        out.push(JumpHop {
+            host,
+            port: port.unwrap_or(22),
+            username: user,
+            identity_file: None,
+        });
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +607,52 @@ Match host foo
         let mut names: Vec<_> = hosts.iter().map(|h| h.alias.clone()).collect();
         names.sort();
         assert_eq!(names, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn proxy_jump_resolution_handles_aliases_chains_and_cycles() {
+        let cfg = r#"
+Host outer
+    HostName outer.example.com
+    User ops
+    Port 2222
+
+Host inner
+    HostName 10.0.0.5
+    ProxyJump outer
+
+Host db
+    HostName 10.0.1.9
+    ProxyJump inner
+
+Host loop_a
+    ProxyJump loop_b
+Host loop_b
+    ProxyJump loop_a
+"#;
+        let hosts = parse_str(cfg);
+        // Implicit resolution from ssh_config expands inner -> outer.
+        let hops = resolve_proxy_jumps("db", None, &hosts);
+        assert_eq!(hops.len(), 2);
+        assert_eq!(hops[0].host, "outer.example.com");
+        assert_eq!(hops[0].port, 2222);
+        assert_eq!(hops[0].username.as_deref(), Some("ops"));
+        assert_eq!(hops[1].host, "10.0.0.5");
+        assert_eq!(hops[1].port, 22);
+
+        // Explicit override takes precedence and parses inline user@host:port.
+        let explicit = resolve_proxy_jumps("db", Some("admin@jump.local:2200,outer"), &hosts);
+        assert_eq!(explicit.len(), 2);
+        assert_eq!(explicit[0].host, "jump.local");
+        assert_eq!(explicit[0].port, 2200);
+        assert_eq!(explicit[0].username.as_deref(), Some("admin"));
+        assert_eq!(explicit[1].host, "outer.example.com");
+
+        // Explicit "none" disables ssh_config ProxyJump.
+        assert!(resolve_proxy_jumps("db", Some("none"), &hosts).is_empty());
+
+        // Cycles terminate cleanly.
+        let cyc = resolve_proxy_jumps("loop_a", None, &hosts);
+        assert!(cyc.len() <= 2);
     }
 }
