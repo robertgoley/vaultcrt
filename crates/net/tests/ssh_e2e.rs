@@ -1,0 +1,761 @@
+//! Automated in-process real-SSH2, SFTP, and live -L / -R / -D SOCKS5 integration tests.
+//! Runs an in-process russh::server on 127.0.0.1:0 with zero external sshd dependency.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use russh::keys::PrivateKey;
+use russh::keys::ssh_key::private::Ed25519Keypair;
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Server as _, Session};
+use russh::{Channel, ChannelId, Pty};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status,
+    StatusCode,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+use vaultcrt_core::config::{ForwardKind, PortForward};
+use vaultcrt_core::traits::Transport;
+use vaultcrt_net::sftp::remote;
+use vaultcrt_net::ssh::session::{
+    HostKeyChallenge, HostKeyDecision, HostKeyIssue, HostKeyPolicy, HostKeyPrompt, RunningForward,
+    SshAuth, SshClient, SshConnectParams,
+};
+
+const TEST_USER: &str = "vaultcrt-test";
+const TEST_PASS: &str = "s3cr3t-pass";
+
+/// Minimal filesystem-backed SFTP server handler rooted at a temporary directory.
+struct TestSftpHandler {
+    root: PathBuf,
+    next_handle: u64,
+    open_files: HashMap<Vec<u8>, PathBuf>,
+    open_dirs: HashMap<Vec<u8>, (PathBuf, bool)>,
+}
+
+impl TestSftpHandler {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            next_handle: 1,
+            open_files: HashMap::new(),
+            open_dirs: HashMap::new(),
+        }
+    }
+
+    fn alloc_handle(&mut self) -> String {
+        let id = self.next_handle;
+        self.next_handle += 1;
+        format!("h-{id}")
+    }
+
+    fn resolve(&self, remote_path: &str) -> PathBuf {
+        let trimmed = remote_path.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == "/" {
+            return self.root.clone();
+        }
+        let p = PathBuf::from(trimmed);
+        if p.starts_with(&self.root) {
+            return p;
+        }
+        let rel = trimmed.trim_start_matches('/');
+        self.root.join(rel)
+    }
+
+    fn attrs_for(meta: &std::fs::Metadata) -> FileAttributes {
+        let mut a = FileAttributes::empty();
+        a.size = Some(meta.len());
+        let perm = if meta.is_dir() { 0o040755 } else { 0o100644 };
+        a.permissions = Some(perm);
+        a
+    }
+}
+
+impl russh_sftp::server::Handler for TestSftpHandler {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported
+    }
+
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
+        let resolved = self.resolve(path.as_ref());
+        let display = resolved.to_string_lossy().to_string();
+        Ok(Name {
+            id,
+            files: vec![File::dummy(display)],
+        })
+    }
+
+    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        let p = self.resolve(path.as_ref());
+        let meta = std::fs::metadata(&p).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(Attrs {
+            id,
+            attrs: Self::attrs_for(&meta),
+        })
+    }
+
+    async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        let p = self.resolve(path.as_ref());
+        let meta = std::fs::symlink_metadata(&p).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(Attrs {
+            id,
+            attrs: Self::attrs_for(&meta),
+        })
+    }
+
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, Self::Error> {
+        let p = self.resolve(path.as_ref());
+        if !p.is_dir() {
+            return Err(StatusCode::NoSuchFile);
+        }
+        let h = self.alloc_handle();
+        self.open_dirs.insert(h.as_bytes().to_vec(), (p, false));
+        Ok(Handle {
+            id,
+            handle: h.into(),
+        })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let Some((dir, done)) = self.open_dirs.get_mut(handle.as_ref()) else {
+            return Err(StatusCode::Failure);
+        };
+        if *done {
+            return Err(StatusCode::Eof);
+        }
+        *done = true;
+        let mut files = Vec::new();
+        let rd = std::fs::read_dir(dir.as_path()).map_err(|_| StatusCode::Failure)?;
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let meta = entry.metadata().map_err(|_| StatusCode::Failure)?;
+            files.push(File::new(name, Self::attrs_for(&meta)));
+        }
+        Ok(Name { id, files })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: SftpString,
+        pflags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        let p = self.resolve(filename.as_ref());
+        if pflags.contains(OpenFlags::CREATE) || pflags.contains(OpenFlags::TRUNCATE) {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(pflags.contains(OpenFlags::TRUNCATE))
+                .open(&p)
+                .map_err(|_| StatusCode::Failure)?;
+        } else if !p.exists() {
+            return Err(StatusCode::NoSuchFile);
+        }
+        let h = self.alloc_handle();
+        self.open_files.insert(h.as_bytes().to_vec(), p);
+        Ok(Handle {
+            id,
+            handle: h.into(),
+        })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        let Some(path) = self.open_files.get(handle.as_ref()) else {
+            return Err(StatusCode::Failure);
+        };
+        let bytes = std::fs::read(path).map_err(|_| StatusCode::Failure)?;
+        let start = offset as usize;
+        if start >= bytes.len() {
+            return Err(StatusCode::Eof);
+        }
+        let end = (start + len as usize).min(bytes.len());
+        Ok(Data {
+            id,
+            data: bytes[start..end].to_vec(),
+        })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        use std::io::{Seek, SeekFrom, Write};
+        let Some(path) = self.open_files.get(handle.as_ref()) else {
+            return Err(StatusCode::Failure);
+        };
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|_| StatusCode::Failure)?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|_| StatusCode::Failure)?;
+        f.write_all(&data).map_err(|_| StatusCode::Failure)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: "en".into(),
+        })
+    }
+
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        let key: &[u8] = handle.as_ref();
+        self.open_files.remove(key);
+        self.open_dirs.remove(key);
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: "en".into(),
+        })
+    }
+
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: SftpString,
+        _attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let p = self.resolve(path.as_ref());
+        std::fs::create_dir(&p).map_err(|_| StatusCode::Failure)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: "en".into(),
+        })
+    }
+
+    async fn rename(
+        &mut self,
+        id: u32,
+        oldpath: SftpString,
+        newpath: SftpString,
+    ) -> Result<Status, Self::Error> {
+        let from = self.resolve(oldpath.as_ref());
+        let to = self.resolve(newpath.as_ref());
+        std::fs::rename(from, to).map_err(|_| StatusCode::Failure)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: "en".into(),
+        })
+    }
+
+    async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+        let p = self.resolve(filename.as_ref());
+        std::fs::remove_file(p).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: "en".into(),
+        })
+    }
+
+    async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
+        let p = self.resolve(path.as_ref());
+        std::fs::remove_dir(p).map_err(|_| StatusCode::Failure)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: "en".into(),
+        })
+    }
+}
+
+struct TestSshHandler {
+    sftp_root: PathBuf,
+    channels: HashMap<ChannelId, Channel<Msg>>,
+    shell_channels: HashSet<ChannelId>,
+    remote_cancels: HashMap<u32, CancellationToken>,
+}
+
+impl server::Handler for TestSshHandler {
+    type Error = anyhow::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if user == TEST_USER && password == TEST_PASS {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let id = channel.id();
+        self.channels.insert(id, channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.shell_channels.insert(channel);
+        session.channel_success(channel)?;
+        session.data(channel, b"WELCOME-VAULTCRT\r\n".to_vec())?;
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if self.shell_channels.contains(&channel) {
+            let mut out = b"SHELL:".to_vec();
+            out.extend_from_slice(data);
+            session.data(channel, out)?;
+        }
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name == "sftp"
+            && let Some(ch) = self.channels.remove(&channel)
+        {
+            session.channel_success(channel)?;
+            let handler = TestSftpHandler::new(self.sftp_root.clone());
+            russh_sftp::server::run(ch.into_stream(), handler).await;
+            return Ok(());
+        }
+        session.channel_failure(channel)?;
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let target = format!("{host_to_connect}:{port_to_connect}");
+        match TcpStream::connect(&target).await {
+            Ok(mut upstream) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                });
+            }
+            Err(_) => {
+                // Dropping reply rejects the direct-tcpip channel.
+            }
+        }
+        Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let bind_addr = if address.is_empty() {
+            "127.0.0.1"
+        } else {
+            address
+        };
+        let listener = TcpListener::bind((bind_addr, *port as u16)).await?;
+        let actual_port = u32::from(listener.local_addr()?.port());
+        *port = actual_port;
+        let handle = session.handle();
+        let cancel = CancellationToken::new();
+        let child_cancel = cancel.clone();
+        let bind_owned = bind_addr.to_string();
+        self.remote_cancels.insert(actual_port, cancel);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = child_cancel.cancelled() => break,
+                    res = listener.accept() => {
+                        let Ok((mut inbound, peer)) = res else { break };
+                        let h = handle.clone();
+                        let addr = bind_owned.clone();
+                        tokio::spawn(async move {
+                            if let Ok(ch) = h.channel_open_forwarded_tcpip(
+                                addr,
+                                actual_port,
+                                peer.ip().to_string(),
+                                u32::from(peer.port()),
+                            ).await {
+                                let mut stream = ch.into_stream();
+                                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut stream).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        _address: &str,
+        port: u32,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        if let Some(c) = self.remote_cancels.remove(&port) {
+            c.cancel();
+        }
+        Ok(true)
+    }
+}
+
+#[derive(Clone)]
+struct TestSshServer {
+    sftp_root: PathBuf,
+}
+
+impl server::Server for TestSshServer {
+    type Handler = TestSshHandler;
+    fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+        TestSshHandler {
+            sftp_root: self.sftp_root.clone(),
+            channels: HashMap::new(),
+            shell_channels: HashSet::new(),
+            remote_cancels: HashMap::new(),
+        }
+    }
+}
+
+async fn start_test_ssh_server(sftp_root: PathBuf) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    let mut cfg = server::Config::default();
+    cfg.keys.push(key);
+    let cfg = Arc::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut srv = TestSshServer { sftp_root };
+    let task = tokio::spawn(async move {
+        let _ = srv.run_on_socket(cfg, &listener).await;
+    });
+    (addr, task)
+}
+
+async fn start_echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = stream.read(&mut buf).await
+                    && n > 0
+                {
+                    let mut resp = b"ECHO:".to_vec();
+                    resp.extend_from_slice(&buf[..n]);
+                    let _ = stream.write_all(&resp).await;
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+fn base_params(
+    addr: SocketAddr,
+    known_hosts: PathBuf,
+    prompt: Option<HostKeyPrompt>,
+) -> SshConnectParams {
+    SshConnectParams {
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        username: TEST_USER.into(),
+        auth: SshAuth::Password(TEST_PASS.into()),
+        term_env: "xterm-256color".into(),
+        cols: 80,
+        rows: 24,
+        keepalive_secs: 0,
+        host_key_policy: HostKeyPolicy::AcceptNew,
+        known_hosts_path: Some(known_hosts),
+        user_known_hosts: None,
+        host_key_prompt: prompt,
+        jump_hops: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn ssh_auth_tofu_and_interactive_shell_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (addr, server_task) = start_test_ssh_server(tmp.path().to_path_buf()).await;
+    let kh = tmp.path().join("known_hosts");
+
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = prompt_calls.clone();
+    let prompt: HostKeyPrompt = Arc::new(move |ch: HostKeyChallenge| {
+        let c = calls_clone.clone();
+        Box::pin(async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(ch.issue, HostKeyIssue::Unknown);
+            assert!(ch.fingerprint_sha256.starts_with("SHA256:"));
+            HostKeyDecision::AcceptAndSave
+        })
+    });
+
+    let client = SshClient::connect(&base_params(addr, kh.clone(), Some(prompt.clone())))
+        .await
+        .expect("SSH connect");
+    assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
+
+    // Second connection to the same server should be recognized from known_hosts without prompting.
+    let client2 = SshClient::connect(&base_params(addr, kh, Some(prompt)))
+        .await
+        .expect("second SSH connect");
+    assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
+    let _ = client2.disconnect().await;
+
+    // Interactive shell round-trip.
+    let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let recv_clone = received.clone();
+    let shell = client
+        .open_shell(
+            "xterm-256color",
+            80,
+            24,
+            Arc::new(move |bytes| recv_clone.lock().extend_from_slice(bytes)),
+        )
+        .await
+        .expect("open shell");
+
+    shell.send_bytes(b"hello-vaultcrt\r").unwrap();
+    let mut got = String::new();
+    for _ in 0..50 {
+        got = String::from_utf8_lossy(&received.lock()).to_string();
+        if got.contains("WELCOME-VAULTCRT") && got.contains("SHELL:hello-vaultcrt") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(got.contains("WELCOME-VAULTCRT"), "missing banner: {got:?}");
+    assert!(
+        got.contains("SHELL:hello-vaultcrt"),
+        "missing shell echo: {got:?}"
+    );
+
+    let _ = shell.close();
+    let _ = client.disconnect().await;
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn sftp_list_upload_download_mkdir_rename_and_delete_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sftp_root = tmp.path().join("remote_root");
+    std::fs::create_dir_all(&sftp_root).unwrap();
+    let (addr, server_task) = start_test_ssh_server(sftp_root.clone()).await;
+    let kh = tmp.path().join("known_hosts");
+
+    let client = SshClient::connect(&base_params(addr, kh, None))
+        .await
+        .expect("SSH connect");
+    let sftp = client.open_sftp().await.expect("open SFTP");
+
+    let payload = b"VaultCRT SFTP round-trip payload 0123456789\n";
+    let local_src = tmp.path().join("upload.txt");
+    std::fs::write(&local_src, payload).unwrap();
+
+    let uploaded = remote::upload_file(&sftp, &local_src, "/upload.txt")
+        .await
+        .expect("SFTP upload");
+    assert_eq!(uploaded, payload.len() as u64);
+
+    remote::mkdir(&sftp, "/sub").await.expect("SFTP mkdir");
+    let entries = remote::list(&sftp, "/").await.expect("SFTP list");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "upload.txt" && e.size == payload.len() as u64)
+    );
+    assert!(entries.iter().any(|e| e.name == "sub" && e.is_dir));
+
+    remote::rename(&sftp, "/upload.txt", "/renamed.txt")
+        .await
+        .expect("SFTP rename");
+
+    let local_dst = tmp.path().join("downloaded.txt");
+    let downloaded = remote::download_file(&sftp, "/renamed.txt", &local_dst)
+        .await
+        .expect("SFTP download");
+    assert_eq!(downloaded, payload.len() as u64);
+    assert_eq!(std::fs::read(&local_dst).unwrap(), payload);
+
+    remote::remove(&sftp, "/renamed.txt")
+        .await
+        .expect("SFTP remove");
+    let after = remote::list(&sftp, "/").await.expect("SFTP list after");
+    assert!(!after.iter().any(|e| e.name == "renamed.txt"));
+
+    let _ = client.disconnect().await;
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn live_local_remote_and_dynamic_socks5_forwarding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ssh_addr, server_task) = start_test_ssh_server(tmp.path().to_path_buf()).await;
+    let (echo_addr, echo_task) = start_echo_server().await;
+    let kh = tmp.path().join("known_hosts");
+
+    let client = SshClient::connect(&base_params(ssh_addr, kh, None))
+        .await
+        .expect("SSH connect");
+
+    // 1. Local (-L) forward through SSH direct-tcpip to echo_addr.
+    let local_rule = PortForward {
+        kind: ForwardKind::Local,
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        target_host: "127.0.0.1".into(),
+        target_port: echo_addr.port(),
+        enabled: true,
+    };
+    let running_local = client
+        .start_one_forward(&local_rule)
+        .await
+        .expect("start -L");
+    let local_bound = match &running_local {
+        RunningForward::Local(a) => a.bound_addr,
+        _ => panic!("expected local forward"),
+    };
+    {
+        let mut s = TcpStream::connect(local_bound).await.unwrap();
+        s.write_all(b"local-tunnel").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ECHO:local-tunnel");
+    }
+
+    // 2. Dynamic SOCKS5 (-D) forward through SSH direct-tcpip to echo_addr.
+    let socks_rule = PortForward {
+        kind: ForwardKind::Dynamic,
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        target_host: String::new(),
+        target_port: 0,
+        enabled: true,
+    };
+    let running_socks = client
+        .start_one_forward(&socks_rule)
+        .await
+        .expect("start -D SOCKS5");
+    let socks_bound = match &running_socks {
+        RunningForward::Local(a) => a.bound_addr,
+        _ => panic!("expected socks5 forward"),
+    };
+    {
+        let mut s = TcpStream::connect(socks_bound).await.unwrap();
+        // RFC 1928 greeting: VER=5, NMETHODS=1, METHOD=0 (no-auth).
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greet = [0u8; 2];
+        s.read_exact(&mut greet).await.unwrap();
+        assert_eq!(greet, [0x05, 0x00]);
+
+        // CONNECT IPv4 127.0.0.1:echo_addr.port()
+        let p = echo_addr.port().to_be_bytes();
+        s.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, p[0], p[1]])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0], 0x05);
+        assert_eq!(reply[1], 0x00, "SOCKS5 CONNECT failed: {reply:?}");
+
+        s.write_all(b"socks5-tunnel").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ECHO:socks5-tunnel");
+    }
+
+    // 3. Remote (-R) forward from server back through client to echo_addr.
+    let remote_rule = PortForward {
+        kind: ForwardKind::Remote,
+        bind_host: "127.0.0.1".into(),
+        bind_port: 0,
+        target_host: "127.0.0.1".into(),
+        target_port: echo_addr.port(),
+        enabled: true,
+    };
+    let running_remote = client
+        .start_one_forward(&remote_rule)
+        .await
+        .expect("start -R");
+    let remote_port = match &running_remote {
+        RunningForward::Remote { port, .. } => *port as u16,
+        _ => panic!("expected remote forward"),
+    };
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", remote_port))
+            .await
+            .unwrap();
+        s.write_all(b"remote-tunnel").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ECHO:remote-tunnel");
+    }
+
+    client.stop_forward(running_local).await.unwrap();
+    client.stop_forward(running_socks).await.unwrap();
+    client.stop_forward(running_remote).await.unwrap();
+    let _ = client.disconnect().await;
+    server_task.abort();
+    echo_task.abort();
+}

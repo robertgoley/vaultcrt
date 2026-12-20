@@ -40,20 +40,13 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 - [x] **Session Logging** (`02c705c`): `SessionLogConfig` / `SessionLogOverride` with inheritance, `%Y`/`%M`/`%D`/`%h`/`%m`/`%s`/`%H`/`%S`/`%%` path template expansion, non-blocking buffered `SessionLogWriter` / `SessionLogSlot`, `File -> Log Session / Stop Logging` toggle, status-bar `LOG` badge, and Session Edit fields.
 - [x] **ProxyJump & Live Forwarding Manager** (`7c685f9`): Multi-hop ProxyJump resolution from `SessionConfig` and `~/.ssh/config` chained over `direct-tcpip` streams (`russh::client::connect_stream`), Jump Host field in Session Edit, per-forward Start/Stop on `SshClient`, and dockable `Forwarding Manager` panel (`View -> Forwarding Manager`).
 - [x] **Dockable SFTP File-Transfer Panel** (`fcefeac`): Async `russh-sftp` 4.0 panel (`Session -> Open SFTP Panel`, `View -> SFTP Panel`) with path bar, Up/Refresh, sortable Name/Size/Permissions/Modified listing, streaming Upload/Download, Mkdir, Rename, and confirmed Delete.
+- [x] **Automated Real-SSH, SFTP & SOCKS5 Integration Tests** (`crates/net/tests/ssh_e2e.rs`): In-process `russh::server` + `russh_sftp::server` test suite verifying SSH2 auth/TOFU/shell I/O, SFTP list/upload/download/mkdir/rename/delete, and live `-L`, `-R`, and `-D` SOCKS5 TCP tunneling with zero external `sshd` dependency.
 
 ---
 
 ## In Progress
 
-### 1. Automated Real-SSH, SFTP & SOCKS5 Integration Tests
-- **Status:** In progress
-- **Goal:** Exercise `SshClient` end-to-end against an in-process `russh::server` (zero dependency on `/usr/sbin/sshd`) covering SSH2 authentication + interactive shell I/O, SFTP listing/upload/download, and live `-L` Local, `-R` Remote, and `-D` Dynamic SOCKS5 TCP tunneling.
-- **Crates/Files to Touch:** `crates/net/tests/ssh_e2e.rs` (and `crates/net/Cargo.toml` dev-dependencies if needed).
-- **Interfaces/Constraints:** Must bind only to `127.0.0.1:0` ephemeral ports, clean up all spawned tasks, and run deterministically under `cargo test --workspace` on both Linux and Windows.
-- **Acceptance Criteria:**
-  - In-process `russh::server` accepts password/key auth, PTY + shell echo, SFTP subsystem, `direct-tcpip`, and `tcpip_forward`.
-  - Tests verify shell round-trip, SFTP `list`/`upload_file`/`download_file` byte-for-byte match, and real TCP echo traffic flowing through `-L`, `-R`, and `-D` SOCKS5.
-- **How to Verify:** `cargo test -p vaultcrt-net --test ssh_e2e` and full `cargo check`/`clippy`/`test --workspace`.
+_None currently active — pick any item from the backlog below._
 
 ---
 
