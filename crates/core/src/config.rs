@@ -92,6 +92,162 @@ impl PortForward {
     }
 }
 
+/// SecureCRT-style session logging configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionLogConfig {
+    /// Path template supporting %Y, %M, %D, %h, %m, %s, %H (host), %S (session name).
+    pub file_template: Option<String>,
+    /// Start logging automatically when the session opens.
+    pub auto_start: bool,
+    /// Append to an existing log file instead of overwriting it.
+    pub append: bool,
+    /// Prefix each logged line with a local timestamp.
+    pub timestamp_lines: bool,
+}
+
+impl Default for SessionLogConfig {
+    fn default() -> Self {
+        Self {
+            file_template: None,
+            auto_start: false,
+            append: true,
+            timestamp_lines: false,
+        }
+    }
+}
+
+/// Sparse logging override layer for SessionOverride.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionLogOverride {
+    pub file_template: Option<String>,
+    pub auto_start: Option<bool>,
+    pub append: Option<bool>,
+    pub timestamp_lines: Option<bool>,
+}
+
+impl SessionLogOverride {
+    pub fn is_empty(&self) -> bool {
+        self.file_template.is_none()
+            && self.auto_start.is_none()
+            && self.append.is_none()
+            && self.timestamp_lines.is_none()
+    }
+
+    pub fn apply_onto(&self, mut base: SessionLogConfig) -> SessionLogConfig {
+        if let Some(ref v) = self.file_template {
+            base.file_template = Some(v.clone());
+        }
+        if let Some(v) = self.auto_start {
+            base.auto_start = v;
+        }
+        if let Some(v) = self.append {
+            base.append = v;
+        }
+        if let Some(v) = self.timestamp_lines {
+            base.timestamp_lines = v;
+        }
+        base
+    }
+}
+
+fn sanitize_path_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "session".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Expands a SecureCRT-style log path template using the current local time.
+/// Supported tokens: %Y (year), %M (month), %D (day), %h (hour), %m (minute),
+/// %s (second), %H (host), %S (session name), %% (literal %).
+pub fn expand_log_template(template: &str, host: &str, session_name: &str) -> std::path::PathBuf {
+    expand_log_template_at(template, host, session_name, chrono::Local::now())
+}
+
+/// Deterministic version of expand_log_template for unit tests.
+pub fn expand_log_template_at<Tz: chrono::TimeZone>(
+    template: &str,
+    host: &str,
+    session_name: &str,
+    now: chrono::DateTime<Tz>,
+) -> std::path::PathBuf
+where
+    Tz::Offset: std::fmt::Display,
+{
+    use chrono::Datelike as _;
+    use chrono::Timelike as _;
+
+    let host_clean = sanitize_path_token(host);
+    let sess_clean = sanitize_path_token(session_name);
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%'
+            && let Some(&next) = chars.peek()
+        {
+            match next {
+                'Y' => {
+                    chars.next();
+                    out.push_str(&format!("{:04}", now.year()));
+                }
+                'M' => {
+                    chars.next();
+                    out.push_str(&format!("{:02}", now.month()));
+                }
+                'D' => {
+                    chars.next();
+                    out.push_str(&format!("{:02}", now.day()));
+                }
+                'h' => {
+                    chars.next();
+                    out.push_str(&format!("{:02}", now.hour()));
+                }
+                'm' => {
+                    chars.next();
+                    out.push_str(&format!("{:02}", now.minute()));
+                }
+                's' => {
+                    chars.next();
+                    out.push_str(&format!("{:02}", now.second()));
+                }
+                'H' => {
+                    chars.next();
+                    out.push_str(&host_clean);
+                }
+                'S' => {
+                    chars.next();
+                    out.push_str(&sess_clean);
+                }
+                '%' => {
+                    chars.next();
+                    out.push('%');
+                }
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    if let Some(rest) = out.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    std::path::PathBuf::from(out)
+}
+
 /// Concrete, fully resolved session configuration (also used as the root `Default` session).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -111,6 +267,7 @@ pub struct SessionConfig {
     pub credential_ref: Option<String>,
     pub forwards: Vec<PortForward>,
     pub log_file: Option<String>,
+    pub logging: SessionLogConfig,
 }
 
 impl Default for SessionConfig {
@@ -131,6 +288,7 @@ impl Default for SessionConfig {
             credential_ref: None,
             forwards: Vec::new(),
             log_file: None,
+            logging: SessionLogConfig::default(),
         }
     }
 }
@@ -154,6 +312,7 @@ pub struct SessionOverride {
     pub credential_ref: Option<String>,
     pub forwards: Option<Vec<PortForward>>,
     pub log_file: Option<String>,
+    pub logging: Option<SessionLogOverride>,
 }
 
 impl SessionOverride {
@@ -206,6 +365,12 @@ impl SessionOverride {
         }
         if let Some(ref v) = self.log_file {
             base.log_file = Some(v.clone());
+            if base.logging.file_template.is_none() {
+                base.logging.file_template = Some(v.clone());
+            }
+        }
+        if let Some(ref v) = self.logging {
+            base.logging = v.apply_onto(base.logging);
         }
         base
     }
@@ -746,5 +911,66 @@ mod tests {
         let d = default_config_dir();
         let name = d.file_name().unwrap().to_string_lossy().to_lowercase();
         assert_eq!(name, "vaultcrt");
+    }
+
+    #[test]
+    fn log_template_expansion_and_inheritance() {
+        use chrono::TimeZone as _;
+        let dt = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 9, 5, 7).unwrap();
+        let path = expand_log_template_at(
+            "/tmp/logs/%Y-%M-%D/%h%m%s-%H-%S-%%.log",
+            "db:01.prod",
+            "Prod/Core",
+            dt,
+        );
+        assert_eq!(
+            path,
+            std::path::PathBuf::from("/tmp/logs/2026-12-20/090507-db_01.prod-Prod_Core-%.log")
+        );
+
+        let session_id = Uuid::new_v4();
+        let tree = SessionTree {
+            default_session: SessionConfig {
+                logging: SessionLogConfig {
+                    file_template: Some("/var/log/vaultcrt/%S-%Y%M%D.log".into()),
+                    auto_start: true,
+                    append: true,
+                    timestamp_lines: false,
+                },
+                ..Default::default()
+            },
+            roots: vec![SessionNode::Folder {
+                id: Uuid::new_v4(),
+                name: "Prod".into(),
+                defaults: SessionOverride {
+                    logging: Some(SessionLogOverride {
+                        timestamp_lines: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                children: vec![SessionNode::Session {
+                    id: session_id,
+                    name: "web-01".into(),
+                    overrides: SessionOverride {
+                        host: Some("web-01.prod".into()),
+                        logging: Some(SessionLogOverride {
+                            append: Some(false),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                }],
+            }],
+            button_bar: ButtonBarConfig::default(),
+        };
+        let (_, resolved) = tree.resolve_session(session_id).unwrap();
+        assert_eq!(
+            resolved.logging.file_template.as_deref(),
+            Some("/var/log/vaultcrt/%S-%Y%M%D.log")
+        );
+        assert!(resolved.logging.auto_start);
+        assert!(!resolved.logging.append);
+        assert!(resolved.logging.timestamp_lines);
     }
 }

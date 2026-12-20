@@ -12,12 +12,15 @@ use egui_dock::{DockArea, DockState, Style, TabViewer};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use uuid::Uuid;
-use vaultcrt_core::config::{SessionConfig, SessionNode, SessionOverride, SessionTree};
+use vaultcrt_core::config::{
+    SessionConfig, SessionLogConfig, SessionNode, SessionOverride, SessionTree, expand_log_template,
+};
 use vaultcrt_core::secrets::OsKeyringStore;
 use vaultcrt_core::traits::{CredentialStore, Emulation, ProtocolKind, Transport};
 use vaultcrt_mcp::{McpServerHandle, TabHandle, TerminalRegistry};
 use vaultcrt_net::local_pty::LocalPtyTransport;
 use vaultcrt_net::mock::MockTransport;
+use vaultcrt_net::recording::SessionLogSlot;
 use vaultcrt_net::ssh::session::{
     HostKeyChallenge, HostKeyDecision, HostKeyPrompt, SshAuth, SshClient, SshConnectParams,
 };
@@ -39,8 +42,11 @@ use crate::terminal_widget::{self, Action, RepaintThrottler, SplitDir, TermStyle
 
 struct SessionTab {
     title: String,
+    host: String,
     protocol: ProtocolKind,
     emulation: Emulation,
+    log_config: SessionLogConfig,
+    log: Arc<SessionLogSlot>,
     shared: SharedTerm,
     _feeder: Arc<Mutex<Feeder>>,
     transport: Arc<dyn Transport>,
@@ -244,14 +250,16 @@ impl VaultCRTApp {
         (shared, feeder)
     }
 
-    /// Output sink that feeds the terminal and writes terminal replies (DA, DSR, ...) back.
+    /// Output sink that feeds the terminal, writes to any active session log, and sends terminal replies back.
     fn make_sink(
         &self,
         feeder: Arc<Mutex<Feeder>>,
         reply_to: Arc<SwitchableTransport>,
+        log: Arc<SessionLogSlot>,
     ) -> vaultcrt_net::OutputSink {
         let throttler = RepaintThrottler::new(self.ctx.clone(), 16);
         Arc::new(move |bytes| {
+            log.write(bytes);
             let (replies, _) = feeder.lock().feed(bytes);
             if !replies.is_empty() {
                 let _ = reply_to.send_bytes(&replies);
@@ -263,7 +271,8 @@ impl VaultCRTApp {
     fn open_local_shell_tab(&mut self, title: &str) -> anyhow::Result<Uuid> {
         let (shared, feeder) = self.make_terminal();
         let sw = SwitchableTransport::new(ProtocolKind::LocalShell);
-        let sink = self.make_sink(feeder.clone(), sw.clone());
+        let log = Arc::new(SessionLogSlot::new());
+        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone());
         let emulation = Emulation::Xterm256Color;
         let local = Arc::new(LocalPtyTransport::spawn(
             80,
@@ -274,15 +283,20 @@ impl VaultCRTApp {
         )?);
         sw.attach(local);
         let transport: Arc<dyn Transport> = sw.clone();
+        let log_cfg = self.tree.default_session.logging.clone();
         let id = self.insert_tab(
             title,
+            "localhost",
             ProtocolKind::LocalShell,
             emulation,
             shared,
             feeder,
             transport,
             None,
+            log_cfg,
+            log,
         );
+        self.maybe_autostart_log(id);
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.switchable = Some(sw);
             tab.status = "Connected".into();
@@ -293,20 +307,25 @@ impl VaultCRTApp {
     fn open_mock_tab(&mut self, title: &str) -> Uuid {
         let (shared, feeder) = self.make_terminal();
         let sw = SwitchableTransport::new(ProtocolKind::Mock);
-        let sink = self.make_sink(feeder.clone(), sw.clone());
+        let log = Arc::new(SessionLogSlot::new());
+        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone());
         let mock = MockTransport::new(sink, true);
         sw.attach(mock.clone());
         mock.inject_output(
             b"\x1b[1;36mVaultCRT Mock Terminal\x1b[0m (deterministic MCP test transport)\r\nmock> ",
         );
+        let log_cfg = self.tree.default_session.logging.clone();
         let id = self.insert_tab(
             title,
+            "mock",
             ProtocolKind::Mock,
             Emulation::Xterm256Color,
             shared,
             feeder,
             sw.clone(),
             Some(mock.clone()),
+            log_cfg,
+            log,
         );
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.switchable = Some(sw);
@@ -331,12 +350,15 @@ impl VaultCRTApp {
     fn insert_tab(
         &mut self,
         title: &str,
+        host: &str,
         protocol: ProtocolKind,
         emulation: Emulation,
         shared: SharedTerm,
         feeder: Arc<Mutex<Feeder>>,
         transport: Arc<dyn Transport>,
         mock: Option<Arc<MockTransport>>,
+        log_config: SessionLogConfig,
+        log: Arc<SessionLogSlot>,
     ) -> Uuid {
         let id = Uuid::new_v4();
         let view = TermView::new(egui::Id::NULL.with(("vaultcrt-tab", id)));
@@ -352,8 +374,11 @@ impl VaultCRTApp {
             id,
             SessionTab {
                 title: title.to_string(),
+                host: host.to_string(),
                 protocol,
                 emulation,
+                log_config,
+                log,
                 shared,
                 _feeder: feeder,
                 transport,
@@ -393,17 +418,22 @@ impl VaultCRTApp {
 
         let (shared, feeder) = self.make_terminal();
         let sw = SwitchableTransport::new(protocol);
-        let sink = self.make_sink(feeder.clone(), sw.clone());
+        let log = Arc::new(SessionLogSlot::new());
+        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone());
         let transport: Arc<dyn Transport> = sw.clone();
         let id = self.insert_tab(
             &spec.title,
+            &spec.cfg.host,
             protocol,
             spec.cfg.emulation,
             shared,
             feeder,
             transport,
             None,
+            spec.cfg.logging.clone(),
+            log,
         );
+        self.maybe_autostart_log(id);
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.switchable = Some(sw);
             tab.status = format!("Connecting to {}:{}...", spec.cfg.host, spec.cfg.port);
@@ -691,6 +721,66 @@ impl VaultCRTApp {
         }
     }
 
+    fn resolve_log_path(&self, tab: &SessionTab) -> PathBuf {
+        let template = tab
+            .log_config
+            .file_template
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                self.config_dir
+                    .join("logs")
+                    .join("%S-%Y%M%D-%h%m%s.log")
+                    .to_string_lossy()
+                    .to_string()
+            });
+        expand_log_template(&template, &tab.host, &tab.title)
+    }
+
+    fn maybe_autostart_log(&mut self, tab_id: Uuid) {
+        let auto = self
+            .tabs
+            .get(&tab_id)
+            .is_some_and(|t| t.log_config.auto_start);
+        if auto {
+            self.start_tab_logging(tab_id);
+        }
+    }
+
+    fn start_tab_logging(&mut self, tab_id: Uuid) {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        let path = self.resolve_log_path(tab);
+        match tab
+            .log
+            .start(&path, tab.log_config.append, tab.log_config.timestamp_lines)
+        {
+            Ok(p) => self.status_notice = Some(format!("Logging to {}", p.display())),
+            Err(e) => self.status_notice = Some(format!("Could not start log: {e:#}")),
+        }
+    }
+
+    fn stop_tab_logging(&mut self, tab_id: Uuid) {
+        if let Some(tab) = self.tabs.get(&tab_id)
+            && let Some(p) = tab.log.stop()
+        {
+            self.status_notice = Some(format!("Stopped logging {}", p.display()));
+        }
+    }
+
+    fn toggle_active_logging(&mut self) {
+        let Some(id) = self.active_tab else {
+            return;
+        };
+        let active = self.tabs.get(&id).is_some_and(|t| t.log.is_active());
+        if active {
+            self.stop_tab_logging(id);
+        } else {
+            self.start_tab_logging(id);
+        }
+    }
     fn send_to_targets(&self, bytes: &[u8], broadcast: bool) {
         if broadcast {
             for tab in self.tabs.values() {
@@ -721,6 +811,23 @@ impl VaultCRTApp {
                     }
                     if ui.button("New Mock Terminal").clicked() {
                         self.open_mock_tab("Mock Terminal");
+                        ui.close();
+                    }
+                    ui.separator();
+                    let logging_active = self
+                        .active_tab
+                        .and_then(|id| self.tabs.get(&id))
+                        .is_some_and(|t| t.log.is_active());
+                    let log_label = if logging_active {
+                        "Stop Logging"
+                    } else {
+                        "Log Session"
+                    };
+                    if ui
+                        .add_enabled(self.active_tab.is_some(), egui::Button::new(log_label))
+                        .clicked()
+                    {
+                        self.toggle_active_logging();
                         ui.close();
                     }
                     ui.separator();
@@ -813,6 +920,15 @@ impl VaultCRTApp {
                     if let Some(grid) = tab.view.grid {
                         ui.separator();
                         ui.label(format!("{}x{}", grid.cols, grid.rows));
+                    }
+                    if let Some(log_path) = tab.log.active_path() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new("LOG")
+                                .color(Color32::from_rgb(235, 190, 70))
+                                .strong(),
+                        )
+                        .on_hover_text(format!("Logging to {}", log_path.display()));
                     }
                     if !tab.status.is_empty() {
                         ui.separator();
@@ -1185,6 +1301,7 @@ impl eframe::App for VaultCRTApp {
 
         for id in pending_close {
             if let Some(tab) = self.tabs.remove(&id) {
+                tab.log.stop();
                 let _ = tab.transport.close();
             }
             self.registry.unregister(id);

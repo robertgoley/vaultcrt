@@ -2,7 +2,9 @@
 
 use eframe::egui::{self, Color32, RichText};
 use uuid::Uuid;
-use vaultcrt_core::config::{ForwardKind, PortForward, SessionNode, SessionOverride, SessionTree};
+use vaultcrt_core::config::{
+    ForwardKind, PortForward, SessionLogOverride, SessionNode, SessionOverride, SessionTree,
+};
 use vaultcrt_core::traits::{AuthMethod, Emulation, ProtocolKind};
 
 use crate::quick_connect::{AUTH_CHOICES, auth_label};
@@ -29,6 +31,11 @@ pub struct SessionForm {
     pub emulation: Option<Emulation>,
     /// Port forwards (-L / -R / dynamic SOCKS5 -D) configured for this session.
     pub forwards: Vec<ForwardRow>,
+    /// SecureCRT-style log path template (%Y,%M,%D,%h,%m,%s,%H,%S).
+    pub log_file_template: String,
+    pub log_auto_start: Option<bool>,
+    pub log_append: Option<bool>,
+    pub log_timestamp_lines: Option<bool>,
 }
 
 /// Editable row of the session dialog's Port Forwarding list (ports kept as text while typing).
@@ -128,6 +135,10 @@ impl Default for SessionForm {
             credential_ref: String::new(),
             emulation: None,
             forwards: Vec::new(),
+            log_file_template: String::new(),
+            log_auto_start: None,
+            log_append: None,
+            log_timestamp_lines: None,
         }
     }
 }
@@ -150,6 +161,15 @@ impl SessionForm {
                 .flatten()
                 .map(ForwardRow::from_forward)
                 .collect(),
+            log_file_template: o
+                .logging
+                .as_ref()
+                .and_then(|l| l.file_template.clone())
+                .or_else(|| o.log_file.clone())
+                .unwrap_or_default(),
+            log_auto_start: o.logging.as_ref().and_then(|l| l.auto_start),
+            log_append: o.logging.as_ref().and_then(|l| l.append),
+            log_timestamp_lines: o.logging.as_ref().and_then(|l| l.timestamp_lines),
         }
     }
 
@@ -200,6 +220,14 @@ impl SessionForm {
                 o.forwards = Some(forwards);
             }
         }
+        let log_override = SessionLogOverride {
+            file_template: opt(&self.log_file_template),
+            auto_start: self.log_auto_start,
+            append: self.log_append,
+            timestamp_lines: self.log_timestamp_lines,
+        };
+        o.logging = (!log_override.is_empty()).then_some(log_override);
+        o.log_file = opt(&self.log_file_template);
         Ok((name, o))
     }
 }
@@ -329,9 +357,38 @@ fn session_form_ui(ui: &mut egui::Ui, form: &mut SessionForm) {
                     }
                 });
             ui.end_row();
+            ui.label("Log file:");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.log_file_template)
+                    .hint_text("e.g. ~/logs/%S-%Y%M%D-%h%m%s.log")
+                    .desired_width(260.0),
+            );
+            ui.end_row();
+            ui.label("Logging options:");
+            ui.horizontal(|ui| {
+                tristate_bool(ui, "sf_log_auto", "Auto-start", &mut form.log_auto_start);
+                tristate_bool(ui, "sf_log_append", "Append", &mut form.log_append);
+                tristate_bool(ui, "sf_log_ts", "Timestamps", &mut form.log_timestamp_lines);
+            });
+            ui.end_row();
         });
 }
 
+fn tristate_bool(ui: &mut egui::Ui, id: &str, label: &str, val: &mut Option<bool>) {
+    let text = match *val {
+        None => format!("{label}: inherit"),
+        Some(true) => format!("{label}: on"),
+        Some(false) => format!("{label}: off"),
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(text)
+        .width(108.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(val, None, "inherit");
+            ui.selectable_value(val, Some(true), "on");
+            ui.selectable_value(val, Some(false), "off");
+        });
+}
 fn is_descendant_folder(_tree: &SessionTree, _id: Uuid) -> bool {
     false
 }
