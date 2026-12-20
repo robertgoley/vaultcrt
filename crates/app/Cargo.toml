@@ -29,7 +29,9 @@ eframe.workspace = true
 egui.workspace = true
 egui_dock.workspace = true
 egui_inspection = { workspace = true, optional = true, features = ["plugin"] }
+dirs.workspace = true
 parking_lot.workspace = true
+russh-sftp.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -267,6 +267,50 @@ pub async fn remove(sftp: &SftpSession, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Streams a local file to `remote_path` over SFTP, returning the number of bytes transferred.
+pub async fn upload_file(
+    sftp: &SftpSession,
+    local_path: &std::path::Path,
+    remote_path: &str,
+) -> Result<u64, String> {
+    let mut src = tokio::fs::File::open(local_path)
+        .await
+        .map_err(|e| format!("open local {}: {e}", local_path.display()))?;
+    let mut dst = sftp
+        .create(remote_path)
+        .await
+        .map_err(|e| format!("create remote {remote_path}: {}", describe(&e)))?;
+    let n = tokio::io::copy(&mut src, &mut dst)
+        .await
+        .map_err(|e| format!("upload {remote_path}: {e}"))?;
+    Ok(n)
+}
+
+/// Streams a remote file at `remote_path` to `local_path` over SFTP, returning bytes transferred.
+pub async fn download_file(
+    sftp: &SftpSession,
+    remote_path: &str,
+    local_path: &std::path::Path,
+) -> Result<u64, String> {
+    if let Some(parent) = local_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("create local dir {}: {e}", parent.display()))?;
+    }
+    let mut src = sftp
+        .open(remote_path)
+        .await
+        .map_err(|e| format!("open remote {remote_path}: {}", describe(&e)))?;
+    let mut dst = tokio::fs::File::create(local_path)
+        .await
+        .map_err(|e| format!("create local {}: {e}", local_path.display()))?;
+    let n = tokio::io::copy(&mut src, &mut dst)
+        .await
+        .map_err(|e| format!("download {remote_path}: {e}"))?;
+    Ok(n)
+}
 #[cfg(test)]
 mod tests {
     use super::is_safe_entry_name;
