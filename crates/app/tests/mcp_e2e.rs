@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[cfg(not(windows))]
 fn has_working_display() -> bool {
     let Ok(display) = std::env::var("DISPLAY") else {
         return false;
@@ -24,6 +25,7 @@ fn has_working_display() -> bool {
         .unwrap_or(true)
 }
 
+#[cfg(not(windows))]
 fn tool_available(name: &str) -> bool {
     Command::new("sh")
         .arg("-c")
@@ -124,8 +126,16 @@ fn live_gui_mcp_end_to_end() {
     // Prefer a private Xvfb server so the test is independent of any desktop session;
     // VAULTCRT_E2E_NO_XVFB=1 forces the current DISPLAY instead.
     let force_display = std::env::var("VAULTCRT_E2E_NO_XVFB").is_ok_and(|v| v == "1");
+    // Windows has no Xvfb: launch the GUI directly on the runner's desktop session.
+    #[cfg(windows)]
+    let use_xvfb = {
+        let _ = force_display;
+        false
+    };
+    #[cfg(not(windows))]
     let use_xvfb = !force_display && (tool_available("xvfb-run") || !has_working_display());
     let mut cmd = if use_xvfb {
+        #[cfg(not(windows))]
         assert!(
             tool_available("xvfb-run"),
             "no DISPLAY and xvfb-run is not installed"
@@ -138,6 +148,8 @@ fn live_gui_mcp_end_to_end() {
     };
     let mode = if use_xvfb {
         "xvfb-run (software GL)"
+    } else if cfg!(windows) {
+        "Windows desktop"
     } else {
         "existing DISPLAY"
     };

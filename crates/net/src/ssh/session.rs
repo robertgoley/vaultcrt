@@ -292,9 +292,10 @@ async fn authenticate_with_agent(
         let pipe = std::env::var("SSH_AUTH_SOCK")
             .unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".to_string());
         match AgentClient::connect_named_pipe(&pipe).await {
-            Ok(a) => a,
+            Ok(a) => a.dynamic(),
             Err(_) => AgentClient::connect_pageant()
                 .await
+                .map(|a| a.dynamic())
                 .map_err(|e| anyhow!("no SSH agent reachable (named pipe or Pageant): {e}"))?,
         }
     };
