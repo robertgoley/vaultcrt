@@ -165,7 +165,7 @@ pub struct ConnShared {
 
 #[derive(Clone, Debug)]
 pub struct ForwardStatus {
-    pub forward: termbot_core::config::PortForward,
+    pub forward: vaultcrt_core::config::PortForward,
     pub listening: bool,
     /// True while an initial bind / server request or retry is still in flight.
     pub starting: bool,

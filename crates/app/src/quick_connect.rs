@@ -1,9 +1,9 @@
 //! SecureCRT-style Quick Connect dialog (File > Quick Connect, Alt+Q) and its validation.
 
 use eframe::egui::{self, Color32, RichText};
-use termbot_core::config::SessionTree;
-use termbot_core::traits::{AuthMethod, ProtocolKind};
 use uuid::Uuid;
+use vaultcrt_core::config::SessionTree;
+use vaultcrt_core::traits::{AuthMethod, ProtocolKind};
 
 /// Editable state of the Quick Connect dialog.
 #[derive(Clone, Debug)]

@@ -14,7 +14,7 @@ use crate::tools::McpHandler;
 pub fn validate_loopback(addr: SocketAddr) -> Result<SocketAddr> {
     if !addr.ip().is_loopback() {
         bail!(
-            "Refusing to bind TermBot MCP test server to non-loopback address {addr}; use 127.0.0.1:<port> or [::1]:<port>"
+            "Refusing to bind VaultCRT MCP test server to non-loopback address {addr}; use 127.0.0.1:<port> or [::1]:<port>"
         );
     }
     Ok(addr)

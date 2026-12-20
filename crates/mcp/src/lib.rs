@@ -1,7 +1,7 @@
-//! Loopback-only embedded MCP test harness for TermBot.
+//! Loopback-only embedded MCP test harness for VaultCRT.
 //!
 //! Integrates `egui_inspection` / `egui_inspection_tools` (0.38.1 / 0.1.0, behind the
-//! `mcp-test` feature) with custom TermBot MCP tools for inspecting terminal grids, reading
+//! `mcp-test` feature) with custom VaultCRT MCP tools for inspecting terminal grids, reading
 //! scrollback, listing open tabs, sending input, and injecting deterministic byte streams into
 //! `MockTransport` tabs.
 //!

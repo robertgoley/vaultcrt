@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::ssh::{expand_tilde, home_dir};
-use termbot_core::config::{ForwardKind, PortForward as Forward};
+use vaultcrt_core::config::{ForwardKind, PortForward as Forward};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SshConfigHost {

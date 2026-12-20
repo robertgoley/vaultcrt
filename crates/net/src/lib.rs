@@ -1,4 +1,4 @@
-//! Network & session transports for TermBot:
+//! Network & session transports for VaultCRT:
 //! - SSH2 (`russh` 0.66) with host-key verification, key loading, RSA signing, ProxyJump, and port forwarding
 //! - SFTP (`russh-sftp` 4.0) remote file operations
 //! - OpenSSH `~/.ssh/config` parser
@@ -22,5 +22,5 @@ pub mod telnet;
 pub type OutputSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 /// Callback invoked to wake the UI (e.g., `egui::Context::request_repaint`) without coupling
-/// `termbot-net` to `egui`.
+/// `vaultcrt-net` to `egui`.
 pub type RepaintCallback = Arc<dyn Fn() + Send + Sync>;

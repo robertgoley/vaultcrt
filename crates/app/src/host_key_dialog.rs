@@ -1,7 +1,7 @@
 //! Host-key TOFU verification modal and credential prompt modal.
 
 use eframe::egui::{self, Color32, RichText};
-use termbot_net::ssh::session::{HostKeyChallenge, HostKeyDecision, HostKeyIssue};
+use vaultcrt_net::ssh::session::{HostKeyChallenge, HostKeyDecision, HostKeyIssue};
 
 /// One pending host-key challenge plus the reply channel that resumes the SSH handshake.
 pub struct PendingHostKey {

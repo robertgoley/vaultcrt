@@ -6,10 +6,10 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use termbot_core::config::{ForwardKind, PortForward};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use vaultcrt_core::config::{ForwardKind, PortForward};
 
 /// Active port-forward handle; dropping or cancelling stops the listener.
 pub struct ActiveForward {

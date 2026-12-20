@@ -601,30 +601,30 @@ fn remove_from(nodes: &mut Vec<SessionNode>, id: Uuid) -> Option<SessionNode> {
 }
 
 /// Platform default configuration directory:
-/// - Linux: $XDG_CONFIG_HOME/termbot or ~/.config/termbot
-/// - Windows: %APPDATA%\TermBot
-/// - macOS: ~/Library/Application Support/TermBot
+/// - Linux: $XDG_CONFIG_HOME/vaultcrt or ~/.config/vaultcrt
+/// - Windows: %APPDATA%\VaultCRT
+/// - macOS: ~/Library/Application Support/VaultCRT
 pub fn default_config_dir() -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
     {
         dirs::config_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("TermBot")
+            .join("VaultCRT")
     }
     #[cfg(target_os = "macos")]
     {
         dirs::home_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("Library/Application Support/TermBot")
+            .join("Library/Application Support/VaultCRT")
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            return std::path::PathBuf::from(xdg).join("termbot");
+            return std::path::PathBuf::from(xdg).join("vaultcrt");
         }
         dirs::home_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join(".config/termbot")
+            .join(".config/vaultcrt")
     }
 }
 
@@ -745,6 +745,6 @@ mod tests {
     fn default_config_dir_is_named_for_app() {
         let d = default_config_dir();
         let name = d.file_name().unwrap().to_string_lossy().to_lowercase();
-        assert_eq!(name, "termbot");
+        assert_eq!(name, "vaultcrt");
     }
 }

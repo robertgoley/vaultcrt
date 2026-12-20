@@ -1,4 +1,4 @@
-//! Custom TermBot MCP tools and JSON-RPC 2.0 dispatcher.
+//! Custom VaultCRT MCP tools and JSON-RPC 2.0 dispatcher.
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
@@ -18,7 +18,7 @@ pub struct ToolDescriptor {
     pub input_schema: Value,
 }
 
-/// Dispatcher for TermBot MCP requests (both JSON-RPC 2.0 and direct Rust calls).
+/// Dispatcher for VaultCRT MCP requests (both JSON-RPC 2.0 and direct Rust calls).
 #[derive(Clone)]
 pub struct McpHandler {
     registry: TerminalRegistry,
@@ -42,7 +42,7 @@ impl McpHandler {
         self
     }
 
-    /// Lists all custom TermBot tools (plus `egui_inspection_tools` when `mcp-test` is enabled).
+    /// Lists all custom VaultCRT tools (plus `egui_inspection_tools` when `mcp-test` is enabled).
     pub fn list_tools(&self) -> Vec<ToolDescriptor> {
         let mut list = vec![
             ToolDescriptor {
@@ -120,7 +120,7 @@ impl McpHandler {
         list
     }
 
-    /// Invokes a named TermBot tool with JSON arguments.
+    /// Invokes a named VaultCRT tool with JSON arguments.
     pub fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
         let tab_id = parse_optional_uuid(args.get("tab_id"))?;
         match name {
@@ -246,7 +246,7 @@ impl McpHandler {
         let result: Result<Value> = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "termbot-mcp", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "vaultcrt-mcp", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": { "tools": {} }
             })),
             "tools/list" => Ok(json!({ "tools": self.list_tools() })),
@@ -290,12 +290,12 @@ mod tests {
 
     use super::*;
     use crate::registry::TabHandle;
-    use termbot_core::traits::ProtocolKind;
-    use termbot_net::mock::MockTransport;
-    use termbot_term::core::{
+    use vaultcrt_core::traits::ProtocolKind;
+    use vaultcrt_net::mock::MockTransport;
+    use vaultcrt_term::core::{
         CursorPref, Feeder, GridSize, QueryPalette, new_terminal, term_config,
     };
-    use termbot_term::scheme::SCHEMES;
+    use vaultcrt_term::scheme::SCHEMES;
 
     #[test]
     fn mcp_tools_list_inspect_inject_and_send() {

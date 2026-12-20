@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use termbot_core::traits::{CoreResult, ProtocolKind, Transport};
+use vaultcrt_core::traits::{CoreResult, ProtocolKind, Transport};
 
 const MAX_BUFFERED_INPUT: usize = 64 * 1024;
 

@@ -1,11 +1,11 @@
-//! TermBot - Rust SecureCRT-style terminal client (egui 0.38 + russh 0.66).
+//! VaultCRT - Rust SecureCRT-style terminal client (egui 0.38 + russh 0.66).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use termbot_app::app::{AppOptions, TermBotApp};
+use vaultcrt_app::app::{AppOptions, VaultCRTApp};
 
 struct Args {
     start_mock: bool,
@@ -30,7 +30,7 @@ fn parse_args() -> Result<Args> {
                 let parsed: SocketAddr = val
                     .parse()
                     .with_context(|| format!("invalid --mcp-listen address: {val}"))?;
-                termbot_mcp::validate_loopback(parsed)?;
+                vaultcrt_mcp::validate_loopback(parsed)?;
                 out.mcp_addr = Some(parsed);
             }
             "--config-dir" => {
@@ -38,10 +38,10 @@ fn parse_args() -> Result<Args> {
                 out.config_dir = Some(PathBuf::from(val));
             }
             "--help" | "-h" => {
-                println!("termbot [--mock] [--config-dir <path>] [--mcp-listen 127.0.0.1:<port>]");
+                println!("vaultcrt [--mock] [--config-dir <path>] [--mcp-listen 127.0.0.1:<port>]");
                 std::process::exit(0);
             }
-            other => eprintln!("termbot: ignoring unknown argument {other}"),
+            other => eprintln!("vaultcrt: ignoring unknown argument {other}"),
         }
     }
     Ok(out)
@@ -59,7 +59,7 @@ fn main() -> Result<()> {
     let args = parse_args()?;
     let config_dir = args
         .config_dir
-        .unwrap_or_else(termbot_core::config::default_config_dir);
+        .unwrap_or_else(vaultcrt_core::config::default_config_dir);
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -69,7 +69,7 @@ fn main() -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("TermBot")
+            .with_title("VaultCRT")
             .with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
@@ -82,9 +82,9 @@ fn main() -> Result<()> {
     };
 
     eframe::run_native(
-        "TermBot",
+        "VaultCRT",
         native_options,
-        Box::new(move |cc| Ok(Box::new(TermBotApp::new(cc, opts)))),
+        Box::new(move |cc| Ok(Box::new(VaultCRTApp::new(cc, opts)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
 }

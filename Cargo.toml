@@ -15,10 +15,10 @@ license = "MIT"
 rust-version = "1.100.1"
 
 [workspace.dependencies]
-termbot-core = { path = "crates/core" }
-termbot-term = { path = "crates/term" }
-termbot-net = { path = "crates/net" }
-termbot-mcp = { path = "crates/mcp" }
+vaultcrt-core = { path = "crates/core" }
+vaultcrt-term = { path = "crates/term" }
+vaultcrt-net = { path = "crates/net" }
+vaultcrt-mcp = { path = "crates/mcp" }
 
 alacritty_terminal = "0.26.0"
 anyhow = "1.0.104"

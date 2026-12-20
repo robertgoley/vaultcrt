@@ -16,8 +16,8 @@ use russh::client::{self, Handle, Handler};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect};
 use russh_sftp::client::SftpSession;
-use termbot_core::traits::{CoreError, CoreResult, ProtocolKind, Transport};
 use tokio::sync::mpsc;
+use vaultcrt_core::traits::{CoreError, CoreResult, ProtocolKind, Transport};
 
 use crate::OutputSink;
 use crate::ssh::keys;
@@ -489,8 +489,8 @@ impl SshClient {
     /// Starts every enabled port forward configured for this session:
     /// local (-L), dynamic SOCKS5 (-D) and remote (-R).
     /// Individual failures are reported per rule instead of failing the session.
-    pub async fn start_forwards(&self, rules: &[termbot_core::config::PortForward]) -> ForwardSet {
-        use termbot_core::config::ForwardKind;
+    pub async fn start_forwards(&self, rules: &[vaultcrt_core::config::PortForward]) -> ForwardSet {
+        use vaultcrt_core::config::ForwardKind;
         let mut set = ForwardSet::default();
         for rule in rules.iter().filter(|r| r.enabled) {
             match rule.kind {
@@ -570,7 +570,7 @@ impl SshClient {
     }
 }
 
-/// Interactive SSH2 shell implementing `termbot_core::traits::Transport`.
+/// Interactive SSH2 shell implementing `vaultcrt_core::traits::Transport`.
 pub struct SshShellTransport {
     tx: mpsc::UnboundedSender<ShellCmd>,
     connected: Arc<AtomicBool>,

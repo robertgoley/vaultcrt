@@ -1,7 +1,7 @@
 //! SecureCRT-style Button Bar: clickable quick commands organized into named groups.
 
 use eframe::egui::{self, Ui};
-use termbot_core::config::ButtonBarConfig;
+use vaultcrt_core::config::ButtonBarConfig;
 
 /// Command emitted when the user clicks a button on the Button Bar.
 #[derive(Clone, Debug)]

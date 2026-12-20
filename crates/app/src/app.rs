@@ -10,22 +10,22 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use eframe::egui::{self, Color32, RichText};
 use egui_dock::{DockArea, DockState, Style, TabViewer};
 use parking_lot::Mutex;
-use termbot_core::config::{SessionConfig, SessionNode, SessionOverride, SessionTree};
-use termbot_core::secrets::OsKeyringStore;
-use termbot_core::traits::{CredentialStore, Emulation, ProtocolKind, Transport};
-use termbot_mcp::{McpServerHandle, TabHandle, TerminalRegistry};
-use termbot_net::local_pty::LocalPtyTransport;
-use termbot_net::mock::MockTransport;
-use termbot_net::ssh::session::{
-    HostKeyChallenge, HostKeyDecision, HostKeyPrompt, SshAuth, SshClient, SshConnectParams,
-};
-use termbot_net::switchable::SwitchableTransport;
-use termbot_term::core::{
-    CursorPref, Feeder, GridSize, QueryPalette, SharedTerm, new_terminal, term_config,
-};
-use termbot_term::scheme::SCHEMES;
 use tokio::sync::oneshot;
 use uuid::Uuid;
+use vaultcrt_core::config::{SessionConfig, SessionNode, SessionOverride, SessionTree};
+use vaultcrt_core::secrets::OsKeyringStore;
+use vaultcrt_core::traits::{CredentialStore, Emulation, ProtocolKind, Transport};
+use vaultcrt_mcp::{McpServerHandle, TabHandle, TerminalRegistry};
+use vaultcrt_net::local_pty::LocalPtyTransport;
+use vaultcrt_net::mock::MockTransport;
+use vaultcrt_net::ssh::session::{
+    HostKeyChallenge, HostKeyDecision, HostKeyPrompt, SshAuth, SshClient, SshConnectParams,
+};
+use vaultcrt_net::switchable::SwitchableTransport;
+use vaultcrt_term::core::{
+    CursorPref, Feeder, GridSize, QueryPalette, SharedTerm, new_terminal, term_config,
+};
+use vaultcrt_term::scheme::SCHEMES;
 
 use crate::button_bar::show_button_bar;
 use crate::command_window::CommandWindowState;
@@ -92,7 +92,7 @@ pub struct AppOptions {
     pub config_dir: PathBuf,
 }
 
-pub struct TermBotApp {
+pub struct VaultCRTApp {
     ctx: egui::Context,
     tree: SessionTree,
     config_path: PathBuf,
@@ -126,7 +126,7 @@ fn known_hosts_path(config_dir: &std::path::Path) -> PathBuf {
     config_dir.join("known_hosts")
 }
 
-impl TermBotApp {
+impl VaultCRTApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: AppOptions) -> Self {
         let ctx = cc.egui_ctx.clone();
         let registry = TerminalRegistry::new();
@@ -151,22 +151,22 @@ impl TermBotApp {
         // Start loopback-only MCP server if explicitly opted in at runtime.
         let (mcp_server, mcp_bound_addr, mcp_notice) = if let Some(addr) = opts.mcp_addr {
             #[allow(unused_mut)]
-            let mut handler = termbot_mcp::McpHandler::new(registry.clone());
+            let mut handler = vaultcrt_mcp::McpHandler::new(registry.clone());
             #[cfg(feature = "mcp-test")]
             {
                 cc.egui_ctx
                     .add_plugin(egui_inspection::InspectionPlugin::new(Some(
-                        "TermBot".into(),
+                        "VaultCRT".into(),
                     )));
                 handler = handler.with_ui(ctx.clone());
             }
             match opts
                 .runtime
-                .block_on(termbot_mcp::server::serve_loopback(addr, handler))
+                .block_on(vaultcrt_mcp::server::serve_loopback(addr, handler))
             {
                 Ok(handle) => {
                     let bound = handle.local_addr;
-                    let line = format!("TERMBOT_MCP_READY={bound}");
+                    let line = format!("VAULTCRT_MCP_READY={bound}");
                     println!("{line}");
                     std::io::stdout().flush().ok();
                     eprintln!("{line}");
@@ -249,7 +249,7 @@ impl TermBotApp {
         &self,
         feeder: Arc<Mutex<Feeder>>,
         reply_to: Arc<SwitchableTransport>,
-    ) -> termbot_net::OutputSink {
+    ) -> vaultcrt_net::OutputSink {
         let throttler = RepaintThrottler::new(self.ctx.clone(), 16);
         Arc::new(move |bytes| {
             let (replies, _) = feeder.lock().feed(bytes);
@@ -297,7 +297,7 @@ impl TermBotApp {
         let mock = MockTransport::new(sink, true);
         sw.attach(mock.clone());
         mock.inject_output(
-            b"\x1b[1;36mTermBot Mock Terminal\x1b[0m (deterministic MCP test transport)\r\nmock> ",
+            b"\x1b[1;36mVaultCRT Mock Terminal\x1b[0m (deterministic MCP test transport)\r\nmock> ",
         );
         let id = self.insert_tab(
             title,
@@ -339,7 +339,7 @@ impl TermBotApp {
         mock: Option<Arc<MockTransport>>,
     ) -> Uuid {
         let id = Uuid::new_v4();
-        let view = TermView::new(egui::Id::NULL.with(("termbot-tab", id)));
+        let view = TermView::new(egui::Id::NULL.with(("vaultcrt-tab", id)));
         self.registry.register(TabHandle {
             id,
             title: title.to_string(),
@@ -385,7 +385,7 @@ impl TermBotApp {
             }
             ProtocolKind::Serial => {
                 self.status_notice =
-                    Some("Serial transport is deferred (stubbed in termbot-core)".into());
+                    Some("Serial transport is deferred (stubbed in vaultcrt-core)".into());
                 return;
             }
             _ => {}
@@ -778,9 +778,9 @@ impl TermBotApp {
                 });
 
                 ui.menu_button("Help", |ui| {
-                    if ui.button("About TermBot").clicked() {
+                    if ui.button("About VaultCRT").clicked() {
                         self.status_notice = Some(
-                            "TermBot v0.1.0 - Rust egui 0.38 + russh 0.66 SecureCRT-style client (MIT)"
+                            "VaultCRT v0.1.0 - Rust egui 0.38 + russh 0.66 SecureCRT-style client (MIT)"
                                 .into(),
                         );
                         ui.close();
@@ -879,7 +879,7 @@ async fn ask_credential(
 async fn connect_in_background(
     tab_id: Uuid,
     spec: ConnectSpec,
-    sink: termbot_net::OutputSink,
+    sink: vaultcrt_net::OutputSink,
     tx: &Sender<ConnEvent>,
     ctx: &egui::Context,
     config_dir: &std::path::Path,
@@ -888,7 +888,7 @@ async fn connect_in_background(
     let cfg = &spec.cfg;
     match cfg.protocol {
         ProtocolKind::Telnet => {
-            let t = termbot_net::telnet::TelnetTransport::connect(
+            let t = vaultcrt_net::telnet::TelnetTransport::connect(
                 &cfg.host,
                 cfg.port,
                 80,
@@ -899,22 +899,22 @@ async fn connect_in_background(
             Ok(Arc::new(t))
         }
         ProtocolKind::Raw => {
-            let t = termbot_net::telnet::RawTcpTransport::connect(&cfg.host, cfg.port, sink)?;
+            let t = vaultcrt_net::telnet::RawTcpTransport::connect(&cfg.host, cfg.port, sink)?;
             Ok(Arc::new(t))
         }
         ProtocolKind::Ssh2 => {
-            use termbot_core::traits::AuthMethod;
+            use vaultcrt_core::traits::AuthMethod;
             let auth = match cfg.auth_method {
                 AuthMethod::PublicKey => {
                     let path = cfg
                         .identity_file
                         .clone()
                         .ok_or_else(|| anyhow::anyhow!("no key file configured"))?;
-                    let path = termbot_net::ssh::expand_tilde_pub(&path);
+                    let path = vaultcrt_net::ssh::expand_tilde_pub(&path);
                     let mut passphrase = spec.passphrase.clone();
                     if passphrase.is_none()
-                        && let Ok(text) = termbot_net::ssh::keys::read_key_file(&path)
-                        && termbot_net::ssh::keys::is_encrypted(&text)
+                        && let Ok(text) = vaultcrt_net::ssh::keys::read_key_file(&path)
+                        && vaultcrt_net::ssh::keys::is_encrypted(&text)
                     {
                         passphrase =
                             Some(ask_credential(tab_id, PromptKind::KeyPassphrase, tx, ctx).await?);
@@ -958,7 +958,7 @@ async fn connect_in_background(
                 })
             });
 
-            let user_known_hosts = termbot_net::ssh::home_dir_pub().join(".ssh/known_hosts");
+            let user_known_hosts = vaultcrt_net::ssh::home_dir_pub().join(".ssh/known_hosts");
             let params = SshConnectParams {
                 host: cfg.host.clone(),
                 port: cfg.port,
@@ -972,7 +972,7 @@ async fn connect_in_background(
                 cols: 80,
                 rows: 24,
                 keepalive_secs: cfg.keepalive_secs,
-                host_key_policy: termbot_net::ssh::session::HostKeyPolicy::Strict,
+                host_key_policy: vaultcrt_net::ssh::session::HostKeyPolicy::Strict,
                 known_hosts_path: Some(known_hosts_path(config_dir)),
                 user_known_hosts: Some(user_known_hosts),
                 host_key_prompt: Some(prompt),
@@ -1003,22 +1003,22 @@ async fn connect_in_background(
 
 /// Keeps the SSH client handle alive while its shell channel is open.
 struct SshShellWithClient {
-    shell: termbot_net::ssh::session::SshShellTransport,
+    shell: vaultcrt_net::ssh::session::SshShellTransport,
     _client: SshClient,
-    _forwards: termbot_net::ssh::session::ForwardSet,
+    _forwards: vaultcrt_net::ssh::session::ForwardSet,
 }
 
 impl Transport for SshShellWithClient {
     fn protocol(&self) -> ProtocolKind {
         ProtocolKind::Ssh2
     }
-    fn send_bytes(&self, data: &[u8]) -> termbot_core::traits::CoreResult<()> {
+    fn send_bytes(&self, data: &[u8]) -> vaultcrt_core::traits::CoreResult<()> {
         self.shell.send_bytes(data)
     }
-    fn resize(&self, cols: u16, rows: u16) -> termbot_core::traits::CoreResult<()> {
+    fn resize(&self, cols: u16, rows: u16) -> vaultcrt_core::traits::CoreResult<()> {
         self.shell.resize(cols, rows)
     }
-    fn close(&self) -> termbot_core::traits::CoreResult<()> {
+    fn close(&self) -> vaultcrt_core::traits::CoreResult<()> {
         self.shell.close()
     }
     fn is_connected(&self) -> bool {
@@ -1115,7 +1115,7 @@ impl TabViewer for TermTabViewer<'_> {
     }
 }
 
-impl eframe::App for TermBotApp {
+impl eframe::App for VaultCRTApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events();
 

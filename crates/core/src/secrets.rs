@@ -1,7 +1,7 @@
 //! OS keychain & in-memory secret storage.
 //!
 //! Adapted from TernaryShell (`src/secrets.rs`, commit `ca1c818`, MIT) and decoupled from
-//! TernaryShell's bookmark/i18n modules so it implements `termbot_core::traits::CredentialStore`.
+//! TernaryShell's bookmark/i18n modules so it implements `vaultcrt_core::traits::CredentialStore`.
 
 use std::collections::BTreeMap;
 
@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::traits::{CoreError, CoreResult, CredentialStore};
 
-pub const SERVICE_NAME: &str = "termbot";
+pub const SERVICE_NAME: &str = "vaultcrt";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SecretKind {

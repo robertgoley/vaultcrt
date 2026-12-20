@@ -1,7 +1,7 @@
 //! Headless terminal engine, grid snapshot, and scripted `--replay` assertion helper.
 //!
 //! Adapted from NeoTerm (`src/term.rs`, commit `6aab820`, MIT). Used both in unit tests and
-//! by `termbot-mcp` to inspect terminal grid state, scrollback, cursor position, and alt-screen.
+//! by `vaultcrt-mcp` to inspect terminal grid state, scrollback, cursor position, and alt-screen.
 
 use std::sync::{Arc, Mutex};
 

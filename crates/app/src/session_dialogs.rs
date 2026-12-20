@@ -1,9 +1,9 @@
 //! Session Manager CRUD dialogs: New Folder, New/Edit Session, Delete confirmation.
 
 use eframe::egui::{self, Color32, RichText};
-use termbot_core::config::{ForwardKind, PortForward, SessionNode, SessionOverride, SessionTree};
-use termbot_core::traits::{AuthMethod, Emulation, ProtocolKind};
 use uuid::Uuid;
+use vaultcrt_core::config::{ForwardKind, PortForward, SessionNode, SessionOverride, SessionTree};
+use vaultcrt_core::traits::{AuthMethod, Emulation, ProtocolKind};
 
 use crate::quick_connect::{AUTH_CHOICES, auth_label};
 

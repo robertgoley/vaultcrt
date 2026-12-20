@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
-use termbot_core::traits::{CoreError, CoreResult, ProtocolKind, Transport};
+use vaultcrt_core::traits::{CoreError, CoreResult, ProtocolKind, Transport};
 
 use crate::OutputSink;
 
@@ -159,7 +159,7 @@ fn negotiate(
     }
 }
 
-/// Live Telnet transport implementing `termbot_core::traits::Transport`.
+/// Live Telnet transport implementing `vaultcrt_core::traits::Transport`.
 pub struct TelnetTransport {
     writer: Arc<Mutex<TcpStream>>,
     connected: Arc<AtomicBool>,
@@ -188,7 +188,7 @@ impl TelnetTransport {
         let term = term_env.into();
 
         std::thread::Builder::new()
-            .name("termbot-telnet-reader".into())
+            .name("vaultcrt-telnet-reader".into())
             .spawn(move || {
                 let mut codec = TelnetCodec::default();
                 let mut buf = [0u8; 8192];
@@ -249,7 +249,7 @@ impl Transport for TelnetTransport {
     }
 }
 
-/// Raw TCP socket transport (no IAC negotiation) implementing `termbot_core::traits::Transport`.
+/// Raw TCP socket transport (no IAC negotiation) implementing `vaultcrt_core::traits::Transport`.
 pub struct RawTcpTransport {
     writer: Arc<Mutex<TcpStream>>,
     connected: Arc<AtomicBool>,
@@ -265,7 +265,7 @@ impl RawTcpTransport {
         let connected_flag = connected.clone();
 
         std::thread::Builder::new()
-            .name("termbot-raw-reader".into())
+            .name("vaultcrt-raw-reader".into())
             .spawn(move || {
                 let mut buf = [0u8; 8192];
                 loop {

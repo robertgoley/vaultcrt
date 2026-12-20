@@ -1,11 +1,11 @@
-//! Dockable SecureCRT-style Session Manager panel backed by termbot_core::config::SessionTree.
+//! Dockable SecureCRT-style Session Manager panel backed by vaultcrt_core::config::SessionTree.
 //!
 //! Visually inspired by TernaryShell's clean sidebar layout (src/ui/sidebar.rs, MIT).
 
 use eframe::egui::{self, RichText, Ui};
-use termbot_core::config::{SessionNode, SessionTree};
-use termbot_core::traits::ProtocolKind;
 use uuid::Uuid;
+use vaultcrt_core::config::{SessionNode, SessionTree};
+use vaultcrt_core::traits::ProtocolKind;
 
 /// Action emitted by the Session Manager panel.
 #[derive(Clone, Debug)]

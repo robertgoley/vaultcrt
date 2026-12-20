@@ -1,12 +1,12 @@
 [package]
-name = "termbot-net"
+name = "vaultcrt-net"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-termbot-core.workspace = true
+vaultcrt-core.workspace = true
 
 anyhow.workspace = true
 base64.workspace = true

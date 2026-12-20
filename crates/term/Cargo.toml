@@ -1,5 +1,5 @@
 [package]
-name = "termbot-term"
+name = "vaultcrt-term"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

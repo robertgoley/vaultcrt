@@ -1,4 +1,4 @@
-//! TermBot application library: SecureCRT-style egui shell, dialogs, and connection management.
+//! VaultCRT application library: SecureCRT-style egui shell, dialogs, and connection management.
 
 pub mod app;
 pub mod button_bar;

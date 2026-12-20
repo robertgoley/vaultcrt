@@ -417,7 +417,7 @@ impl CredentialStore for EncryptedFileCredentialStore {
     }
 }
 
-/// Pluggable in-band file transfer protocol trait (Zmodem / Kermit deferred; SFTP lives in `termbot-net`).
+/// Pluggable in-band file transfer protocol trait (Zmodem / Kermit deferred; SFTP lives in `vaultcrt-net`).
 pub trait TransferProtocol: Send + Sync {
     fn name(&self) -> &'static str;
     fn send_file(&self, local_path: &Path) -> CoreResult<()>;

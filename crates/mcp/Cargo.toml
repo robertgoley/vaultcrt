@@ -1,5 +1,5 @@
 [package]
-name = "termbot-mcp"
+name = "vaultcrt-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,9 +10,9 @@ default = []
 mcp-test = ["dep:egui", "dep:egui_inspection", "dep:egui_inspection_tools"]
 
 [dependencies]
-termbot-core.workspace = true
-termbot-net.workspace = true
-termbot-term.workspace = true
+vaultcrt-core.workspace = true
+vaultcrt-net.workspace = true
+vaultcrt-term.workspace = true
 
 anyhow.workspace = true
 base64.workspace = true

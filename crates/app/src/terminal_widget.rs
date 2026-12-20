@@ -80,10 +80,10 @@ use eframe::egui::{
     MouseWheelUnit, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
-use termbot_term::core::{self as tcore, GridSize, TermShared};
-use termbot_term::highlight;
-use termbot_term::input::{self, KeyModes, Mods, MouseAction, MouseButton};
-use termbot_term::scheme::{Scheme, xterm_256};
+use vaultcrt_term::core::{self as tcore, GridSize, TermShared};
+use vaultcrt_term::highlight;
+use vaultcrt_term::input::{self, KeyModes, Mods, MouseAction, MouseButton};
+use vaultcrt_term::scheme::{Scheme, xterm_256};
 
 pub const TERM_FILTER: EventFilter = EventFilter {
     tab: true,

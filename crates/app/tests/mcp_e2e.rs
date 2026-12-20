@@ -1,4 +1,4 @@
-//! Live end-to-end MCP test: launches the real termbot GUI binary (under Xvfb when
+//! Live end-to-end MCP test: launches the real vaultcrt GUI binary (under Xvfb when
 //! no display is usable), drives it over the loopback MCP JSON-RPC server.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -119,11 +119,11 @@ fn grid_text(grid: &Value) -> String {
 
 #[test]
 fn live_gui_mcp_end_to_end() {
-    let bin = env!("CARGO_BIN_EXE_termbot");
+    let bin = env!("CARGO_BIN_EXE_vaultcrt");
     let cfg = tempfile::tempdir().unwrap();
     // Prefer a private Xvfb server so the test is independent of any desktop session;
-    // TERMBOT_E2E_NO_XVFB=1 forces the current DISPLAY instead.
-    let force_display = std::env::var("TERMBOT_E2E_NO_XVFB").is_ok_and(|v| v == "1");
+    // VAULTCRT_E2E_NO_XVFB=1 forces the current DISPLAY instead.
+    let force_display = std::env::var("VAULTCRT_E2E_NO_XVFB").is_ok_and(|v| v == "1");
     let use_xvfb = !force_display && (tool_available("xvfb-run") || !has_working_display());
     let mut cmd = if use_xvfb {
         assert!(
@@ -147,7 +147,7 @@ fn live_gui_mcp_end_to_end() {
         .env("WINIT_UNIX_BACKEND", "x11")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn termbot");
+    let mut child = cmd.spawn().expect("spawn vaultcrt");
     let logs = Arc::new(Mutex::new(String::new()));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<String>();
     for pipe in [
@@ -158,7 +158,7 @@ fn live_gui_mcp_end_to_end() {
         let tx = ready_tx.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                if let Some(rest) = line.trim().strip_prefix("TERMBOT_MCP_READY=") {
+                if let Some(rest) = line.trim().strip_prefix("VAULTCRT_MCP_READY=") {
                     let _ = tx.send(rest.to_string());
                 }
                 logs.lock().unwrap().push_str(&line);
@@ -176,7 +176,7 @@ fn live_gui_mcp_end_to_end() {
         Err(e) => {
             let status = app.child.try_wait().ok().flatten();
             panic!(
-                "no TERMBOT_MCP_READY line ({e}); mode={}; exit={status:?}\n{}",
+                "no VAULTCRT_MCP_READY line ({e}); mode={}; exit={status:?}\n{}",
                 app.mode,
                 logs.lock().unwrap()
             )
@@ -185,11 +185,11 @@ fn live_gui_mcp_end_to_end() {
     let addr: SocketAddr = addr.parse().expect("ready address");
     assert!(addr.ip().is_loopback());
     assert_ne!(addr.port(), 0, "ephemeral port must be resolved");
-    eprintln!("termbot MCP ready on {addr} via {}", app.mode);
+    eprintln!("vaultcrt MCP ready on {addr} via {}", app.mode);
 
     let mut mcp = Mcp::connect(addr);
     let init = mcp.request("initialize", json!({}));
-    assert_eq!(init["serverInfo"]["name"], "termbot-mcp");
+    assert_eq!(init["serverInfo"]["name"], "vaultcrt-mcp");
 
     let tools = mcp.request("tools/list", json!({}));
     let names: Vec<String> = tools["tools"]
@@ -233,7 +233,7 @@ fn live_gui_mcp_end_to_end() {
     std::thread::sleep(Duration::from_millis(500));
     let before = grid_text(&mcp.call_term("term_get_grid", json!({})));
     assert!(
-        before.contains("TermBot Mock Terminal"),
+        before.contains("VaultCRT Mock Terminal"),
         "initial grid: {before}"
     );
 
@@ -286,5 +286,5 @@ fn live_gui_mcp_end_to_end() {
         app.child.kill().unwrap();
         app.child.wait().unwrap();
     }
-    eprintln!("termbot exited cleanly: {exited}; mode {}", app.mode);
+    eprintln!("vaultcrt exited cleanly: {exited}; mode {}", app.mode);
 }

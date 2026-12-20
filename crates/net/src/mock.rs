@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
-use termbot_core::traits::{CoreError, CoreResult, ProtocolKind, Transport};
+use vaultcrt_core::traits::{CoreError, CoreResult, ProtocolKind, Transport};
 
 use crate::OutputSink;
 

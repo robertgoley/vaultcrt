@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use termbot_core::traits::{ProtocolKind, Transport};
-use termbot_net::mock::MockTransport;
-use termbot_term::Terminal;
-use termbot_term::replay::{GridSnapshot, read_scrollback, snapshot_terminal};
 use uuid::Uuid;
+use vaultcrt_core::traits::{ProtocolKind, Transport};
+use vaultcrt_net::mock::MockTransport;
+use vaultcrt_term::Terminal;
+use vaultcrt_term::replay::{GridSnapshot, read_scrollback, snapshot_terminal};
 
 /// Live handle to one open terminal tab.
 #[derive(Clone)]

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, MasterPty, NativePtySystem, PtySize, PtySystem};
-use termbot_core::traits::{CoreError, CoreResult, ProtocolKind, Transport};
+use vaultcrt_core::traits::{CoreError, CoreResult, ProtocolKind, Transport};
 
 use crate::OutputSink;
 
@@ -59,7 +59,7 @@ impl LocalPtyTransport {
         let connected_flag = connected.clone();
 
         std::thread::Builder::new()
-            .name("termbot-pty-reader".into())
+            .name("vaultcrt-pty-reader".into())
             .spawn(move || {
                 let mut buf = [0u8; 8192];
                 loop {

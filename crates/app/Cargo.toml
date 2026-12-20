@@ -1,27 +1,27 @@
 [package]
-name = "termbot-app"
+name = "vaultcrt-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [lib]
-name = "termbot_app"
+name = "vaultcrt_app"
 path = "src/lib.rs"
 
 [[bin]]
-name = "termbot"
+name = "vaultcrt"
 path = "src/main.rs"
 
 [features]
 default = ["mcp-test"]
-mcp-test = ["termbot-mcp/mcp-test", "dep:egui_inspection"]
+mcp-test = ["vaultcrt-mcp/mcp-test", "dep:egui_inspection"]
 
 [dependencies]
-termbot-core.workspace = true
-termbot-term.workspace = true
-termbot-net.workspace = true
-termbot-mcp.workspace = true
+vaultcrt-core.workspace = true
+vaultcrt-term.workspace = true
+vaultcrt-net.workspace = true
+vaultcrt-mcp.workspace = true
 
 alacritty_terminal.workspace = true
 anyhow.workspace = true

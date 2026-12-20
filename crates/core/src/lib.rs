@@ -1,5 +1,5 @@
 //! Core domain model, extension-point traits, configuration tree, and credential storage
-//! for TermBot (SecureCRT-style terminal client).
+//! for VaultCRT (SecureCRT-style terminal client).
 
 pub mod config;
 pub mod crypto;
