@@ -9,6 +9,7 @@ pub mod highlight;
 pub mod input;
 pub mod replay;
 pub mod scheme;
+pub mod search;
 
 pub use core::{CursorPref, GridSize, TermShared};
 pub type Terminal = TermShared;

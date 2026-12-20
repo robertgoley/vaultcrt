@@ -120,6 +120,8 @@ pub struct TermView {
     was_focused: bool,
     /// The context menu is open (it must keep being shown even in mouse-reporting mode).
     menu_open: bool,
+    /// Pointer offset within the scrollbar thumb while dragging it.
+    scrollbar_drag: Option<f32>,
 }
 
 impl TermView {
@@ -502,6 +504,7 @@ pub fn show(
     active: bool,
     input_enabled: bool,
     alive: bool,
+    find: Option<&FindHighlights>,
 ) -> TermResponse {
     let mut out = TermResponse::default();
     let id = *view.id.get_or_insert_with(|| {
@@ -566,6 +569,8 @@ pub fn show(
         view.preedit.clear();
     }
 
+    // Scrollback length read before locking the terminal below (scroll_metrics locks it).
+    let scrollbar_visible = vaultcrt_term::search::scroll_metrics(shared).0 > 0;
     let mut term = shared.term.lock();
     let mode = *term.mode();
     term.is_focused = focused && window_focused;
@@ -764,8 +769,14 @@ pub fn show(
         view.reported_button = None;
         view.last_report_cell = None;
         if input_enabled {
+            // Drags that start on the scrollback scrollbar scroll instead of selecting.
+            let scrollbar_press = scrollbar_visible
+                && ui
+                    .input(|i| i.pointer.press_origin())
+                    .is_some_and(|p| p.x >= rect.right() - SCROLLBAR_W);
             let press_origin = ui.input(|i| i.pointer.press_origin());
             if response.drag_started_by(PointerButton::Primary)
+                && !scrollbar_press
                 && let Some(p) = press_origin
             {
                 let (col, row, side) = cell_at(p, origin, cell, size);
@@ -777,6 +788,7 @@ pub fn show(
                 term.selection = Some(Selection::new(ty, grid_point(offset, col, row), side));
             }
             if response.dragged_by(PointerButton::Primary)
+                && !scrollbar_press
                 && let Some(p) = response.interact_pointer_pos()
             {
                 // Auto-scroll while dragging past the edges.
@@ -813,7 +825,7 @@ pub fn show(
                         grid_point(offset, col, row),
                         side,
                     ));
-                } else if response.clicked_by(PointerButton::Primary) {
+                } else if response.clicked_by(PointerButton::Primary) && !scrollbar_press {
                     term.selection = None;
                 }
                 if (response.double_clicked() || response.triple_clicked())
@@ -880,6 +892,13 @@ pub fn show(
     // ----- render ------------------------------------------------------------------------
     let painter = ui.painter_at(rect);
     let scheme = style.scheme;
+    let find_history = find.map(|_| shared_history(shared));
+    let find = find.map(|f| FindHighlightsRef {
+        matches: &f.matches,
+        active: f.active,
+        history: find_history.unwrap_or(0),
+    });
+
     // Client-side smart highlighting for plain unstyled terminal lines (skipped in full-screen
     // TUI apps such as vim, htop, or tmux).
     let row_highlights: Vec<Option<Vec<Option<Color32>>>> = if !mode.contains(TermMode::ALT_SCREEN)
@@ -974,6 +993,20 @@ pub fn show(
             let new_fg = bg.unwrap_or(default_bg);
             bg = Some(fg);
             fg = new_fg;
+        }
+        if let Some(f) = find {
+            let grid_line = (indexed.point.line.0 + f.history as i32).max(0) as usize;
+            match f.hit(grid_line, col) {
+                Some(true) => {
+                    bg = Some(FIND_ACTIVE_BG);
+                    fg = Color32::BLACK;
+                }
+                Some(false) => {
+                    bg = Some(FIND_MATCH_BG);
+                    fg = Color32::BLACK;
+                }
+                None => {}
+            }
         }
         let selected = selection.is_some_and(|s| s.contains(indexed.point));
         if selected {
@@ -1278,6 +1311,9 @@ pub fn show(
     if mouse_mode && !shift_held && !view.menu_open {
         return out;
     }
+    // ----- scrollbar ---------------------------------------------------------------------
+    draw_scrollbar(ui, rect, view, shared, &response);
+
     let menu = response.context_menu(|ui| {
         ui.set_min_width(180.0);
         let has_sel = shared
@@ -1395,4 +1431,138 @@ mod path_tests {
         assert!(!super::looks_like_path("/a\nb"));
         assert!(!super::looks_like_path(""));
     }
+}
+
+/// Background for non-active Find matches.
+const FIND_MATCH_BG: Color32 = Color32::from_rgb(196, 160, 48);
+/// Background for the active Find match.
+const FIND_ACTIVE_BG: Color32 = Color32::from_rgb(255, 140, 32);
+
+#[derive(Clone, Copy)]
+struct FindHighlightsRef<'a> {
+    matches: &'a [vaultcrt_term::search::SearchMatch],
+    active: Option<usize>,
+    history: usize,
+}
+
+impl FindHighlightsRef<'_> {
+    fn hit(&self, grid_line: usize, col: usize) -> Option<bool> {
+        let start = self.matches.partition_point(|m| m.grid_line < grid_line);
+        let mut found = None;
+        for (i, m) in self.matches.iter().enumerate().skip(start) {
+            if m.grid_line != grid_line {
+                break;
+            }
+            if col >= m.start_col && col < m.end_col {
+                if self.active == Some(i) {
+                    return Some(true);
+                }
+                found = Some(false);
+            }
+        }
+        found
+    }
+}
+
+fn shared_history(shared: &TermShared) -> usize {
+    vaultcrt_term::search::scroll_metrics(shared).0
+}
+
+/// Find matches to highlight in one terminal pane.
+pub struct FindHighlights {
+    /// Matches sorted by (grid_line, start_col).
+    pub matches: Vec<vaultcrt_term::search::SearchMatch>,
+    /// Index of the active match, if any.
+    pub active: Option<usize>,
+}
+
+const SCROLLBAR_W: f32 = 10.0;
+
+/// Draws and handles the vertical scrollback scrollbar on the right edge.
+fn draw_scrollbar(
+    ui: &mut Ui,
+    rect: Rect,
+    view: &mut TermView,
+    shared: &TermShared,
+    _response: &egui::Response,
+) {
+    use alacritty_terminal::grid::Scroll;
+    let (history, rows, offset) = vaultcrt_term::search::scroll_metrics(shared);
+    if history == 0 {
+        view.scrollbar_drag = None;
+        return;
+    }
+    let track = Rect::from_min_max(
+        pos2(rect.right() - SCROLLBAR_W, rect.top() + 1.0),
+        pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+    );
+    let id = ui.scope_id().with(("term-scrollbar", view.id));
+    let resp = ui.interact(track, id, egui::Sense::click_and_drag());
+    let total = (history + rows) as f32;
+    let track_h = track.height().max(1.0);
+    let thumb_h = (track_h * rows as f32 / total).max(18.0).min(track_h);
+    let travel = (track_h - thumb_h).max(0.0);
+    // offset == history -> top; offset == 0 -> bottom.
+    let frac_from_top = (history - offset) as f32 / history as f32;
+    let thumb_top = track.top() + frac_from_top * travel;
+    let thumb = Rect::from_min_max(
+        pos2(track.left() + 2.0, thumb_top),
+        pos2(track.right() - 1.0, thumb_top + thumb_h),
+    );
+
+    let offset_for_thumb_top = |top: f32| -> usize {
+        if travel <= 0.0 {
+            return offset;
+        }
+        let f = ((top - track.top()) / travel).clamp(0.0, 1.0);
+        history - (f * history as f32).round() as usize
+    };
+
+    if resp.drag_started()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        if thumb.contains(p) {
+            view.scrollbar_drag = Some(p.y - thumb.top());
+        } else {
+            // Jump so the thumb centers on the click, then drag from its middle.
+            view.scrollbar_drag = Some(thumb_h / 2.0);
+            vaultcrt_term::search::set_display_offset(
+                shared,
+                offset_for_thumb_top(p.y - thumb_h / 2.0),
+            );
+        }
+    }
+    if resp.dragged()
+        && let (Some(grab), Some(p)) = (view.scrollbar_drag, resp.interact_pointer_pos())
+    {
+        vaultcrt_term::search::set_display_offset(shared, offset_for_thumb_top(p.y - grab));
+    }
+    if resp.drag_stopped() {
+        view.scrollbar_drag = None;
+    }
+    if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+        && !thumb.contains(p)
+    {
+        // Click on the track pages up or down.
+        let mut term = shared.term.lock();
+        if p.y < thumb.top() {
+            term.scroll_display(Scroll::PageUp);
+        } else {
+            term.scroll_display(Scroll::PageDown);
+        }
+    }
+
+    let painter = ui.painter_at(track);
+    let hovered = resp.hovered() || view.scrollbar_drag.is_some();
+    painter.rect_filled(
+        track,
+        CornerRadius::same(3),
+        Color32::from_black_alpha(if hovered { 60 } else { 25 }),
+    );
+    painter.rect_filled(
+        thumb,
+        CornerRadius::same(3),
+        Color32::from_white_alpha(if hovered { 170 } else { 90 }),
+    );
 }

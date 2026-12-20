@@ -34,6 +34,7 @@ use vaultcrt_term::scheme::SCHEMES;
 
 use crate::button_bar::show_button_bar;
 use crate::command_window::CommandWindowState;
+use crate::find_bar::FindBarState;
 use crate::forwarding_manager::{ForwardAction, ForwardState, ForwardingManagerState};
 use crate::host_key_dialog::{
     PendingCredential, PendingHostKey, PromptKind, show_credential_modal, show_host_key_modal,
@@ -149,6 +150,7 @@ pub struct VaultCRTApp {
     show_command_window: bool,
     show_forwarding_manager: bool,
     show_sftp_panel: bool,
+    find_bar: FindBarState,
     sftp_panel: SftpPanelState,
     forwarding_manager: ForwardingManagerState,
     running_forwards: HashMap<Uuid, RunningForward>,
@@ -244,6 +246,7 @@ impl VaultCRTApp {
             show_command_window: true,
             show_forwarding_manager: false,
             show_sftp_panel: false,
+            find_bar: FindBarState::default(),
             sftp_panel: SftpPanelState::default(),
             forwarding_manager: ForwardingManagerState::default(),
             running_forwards: HashMap::new(),
@@ -1174,6 +1177,10 @@ impl VaultCRTApp {
                         }
                         ui.close();
                     }
+                    if ui.button("Find...\tCtrl+Shift+F").clicked() {
+                        self.find_bar.open_bar();
+                        ui.close();
+                    }
                     if ui.button("Clear Scrollback").clicked() {
                         if let Some(id) = self.active_tab
                             && let Some(tab) = self.tabs.get(&id)
@@ -1503,6 +1510,7 @@ struct TermTabViewer<'a> {
     pending_close: Vec<Uuid>,
     pending_split: Option<(Uuid, SplitDir)>,
     pending_new_tab: bool,
+    find_bar: &'a FindBarState,
 }
 
 impl TabViewer for TermTabViewer<'_> {
@@ -1540,6 +1548,7 @@ impl TabViewer for TermTabViewer<'_> {
 
         let rect = ui.available_rect_before_wrap();
         let alive = tab.transport.is_connected() || tab.status.starts_with("Connecting");
+        let find = self.find_bar.highlights_for(*tab_id);
         let resp = terminal_widget::show(
             ui,
             rect,
@@ -1549,6 +1558,7 @@ impl TabViewer for TermTabViewer<'_> {
             is_active,
             true,
             alive,
+            find.as_ref(),
         );
 
         if resp.activated {
@@ -1586,6 +1596,14 @@ impl TabViewer for TermTabViewer<'_> {
 impl eframe::App for VaultCRTApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events();
+
+        let find_mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        if ui.input_mut(|i| {
+            i.consume_key(find_mods, egui::Key::F)
+                || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::F)
+        }) {
+            self.find_bar.open_bar();
+        }
 
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Q)) {
             self.quick_connect.open_dialog();
@@ -1650,6 +1668,15 @@ impl eframe::App for VaultCRTApp {
                 });
         }
 
+        if self.find_bar.open {
+            let target = self
+                .active_tab
+                .and_then(|id| self.tabs.get(&id).map(|t| (id, t.shared.clone())));
+            egui::Panel::top("find_bar").show(ui, |ui| {
+                self.find_bar.show(ui, target);
+            });
+        }
+
         let mut pending_close = Vec::new();
         let mut pending_new_tab = false;
         let mut pending_split = None;
@@ -1666,6 +1693,7 @@ impl eframe::App for VaultCRTApp {
                     pending_close: Vec::new(),
                     pending_split: None,
                     pending_new_tab: false,
+                    find_bar: &self.find_bar,
                 };
                 DockArea::new(&mut self.dock_state)
                     .style(Style::from_egui(ui.style().as_ref()))

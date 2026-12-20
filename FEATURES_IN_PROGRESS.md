@@ -42,6 +42,8 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 - [x] **Dockable SFTP File-Transfer Panel** (`fcefeac`): Async `russh-sftp` 4.0 panel (`Session -> Open SFTP Panel`, `View -> SFTP Panel`) with path bar, Up/Refresh, sortable Name/Size/Permissions/Modified listing, streaming Upload/Download, Mkdir, Rename, and confirmed Delete.
 - [x] **Automated Real-SSH, SFTP & SOCKS5 Integration Tests** (`crates/net/tests/ssh_e2e.rs`): In-process `russh::server` + `russh_sftp::server` test suite verifying SSH2 auth/TOFU/shell I/O, SFTP list/upload/download/mkdir/rename/delete, and live `-L`, `-R`, and `-D` SOCKS5 TCP tunneling with zero external `sshd` dependency.
 
+- [x] **Scrollback Find Bar & Terminal Scrollbar**: `vaultcrt_term::search` (`crates/term/src/search.rs`) searches every grid line from the top of scrollback to the bottom visible row and returns `(grid_line, start_col, end_col)` spans (wide-char aware). Plain search is case-insensitive by default, with `Aa` case-sensitive and `.*` regex toggles; invalid regexes return an inline `Invalid regex: ...` error. `Ctrl+Shift+F` / `Edit -> Find...` opens the incremental Find bar (`crates/app/src/find_bar.rs`) with query, toggles, match count (`3 / 17`, `0 matches`), Prev (`Shift+Enter`), Next (`Enter`), and Close (`Escape` / `x`). Matches are highlighted in the pane (orange active match, softer gold for others) and the viewport scrolls to the active match. A vertical scrollbar on the right edge of `TermView` reflects `display_offset` / `history_size`, supports thumb drag, track click paging, and hides when there is no scrollback; drags on it never start a text selection. Unit tests cover plain, case-insensitive, case-sensitive, literal metacharacters, regex, invalid regex, and scrollback-offset matching.
+
 ---
 
 ## In Progress
@@ -51,15 +53,6 @@ _None currently active — pick any item from the backlog below._
 ---
 
 ## Ready for Agent Pickup (Backlog)
-
-### 2. Scrollback Find Bar & Terminal Scrollbar
-- **Goal:** Add a SecureCRT-style incremental Find bar (`Ctrl+Shift+F` / `Edit -> Find`) that searches the terminal grid + scrollback buffer with case-sensitivity and regex toggles, match count, next/previous navigation, and highlight rendering, plus a clickable/draggable vertical scrollbar on `TermView`.
-- **Crates/Files to Touch:** `crates/term/src/core.rs` (scrollback search helper), `crates/app/src/terminal_widget.rs` (scrollbar + match highlights), `crates/app/src/app.rs` (Find bar UI & shortcut).
-- **Interfaces/Constraints:** Must not allocate per frame when Find is closed; must preserve 0% idle repaint and 60 Hz output throttling.
-- **Acceptance Criteria:**
-  - `Ctrl+Shift+F` opens Find bar, highlights matches in visible rows, scrolls viewport to active match on Enter / Shift+Enter, closes on Escape.
-  - Vertical scrollbar reflects `display_offset` / `history_size` and supports mouse drag.
-- **How to Verify:** Unit tests for scrollback search (plain, case-insensitive, regex) in `vaultcrt-term`; live MCP e2e test or manual check; `cargo check`/`clippy`/`test --workspace`.
 
 ### 3. Keyword Highlighting UI Editor
 - **Goal:** Expose `vaultcrt-term::highlight` rules in the UI so users can create, edit, enable/disable, and assign named keyword highlight sets per session (with `Default` inheritance).

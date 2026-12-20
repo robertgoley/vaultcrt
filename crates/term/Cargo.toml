@@ -9,4 +9,5 @@ rust-version.workspace = true
 alacritty_terminal.workspace = true
 egui.workspace = true
 parking_lot.workspace = true
+regex = "1"
 serde.workspace = true
