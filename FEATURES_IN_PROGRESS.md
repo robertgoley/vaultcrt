@@ -9,6 +9,7 @@ This document tracks locked-in design parameters, completed milestones, active w
 Every contributor and coding agent must adhere to these locked-in constraints:
 
 - **Target Platforms:** Linux and Windows (cross-platform). Do not introduce Linux-only or Windows-only hard dependencies; isolate platform-specific code behind `#[cfg(unix)]` / `#[cfg(windows)]`.
+- **Linux Binary Compatibility:** The Linux `x86_64` release executable must run on Ubuntu 22.04-26.04, RHEL 9.x, and similar distros. The Linux release job in `.github/workflows/release.yml` builds inside an AlmaLinux 9 container (EL9 / glibc 2.34 baseline) and fails if the binary requires any `GLIBC_*` symbol version newer than 2.34; it also prints `ldd` / `DT_NEEDED` so linked sonames stay limited to libraries common to RHEL 9 and Ubuntu 22.04-26.04.
 - **Rust Toolchain & Stack:** Rust `1.100.1` (pinned in `rust-toolchain.toml`), edition `2024`.
   - GUI: `egui` `0.38.1` + `eframe` `0.38.1` (reactive `glow` 2D rendering on Linux; `glow` + Windows DX12 `wgpu` fallback on Windows; no 3D requirement; 0% idle repaint; 60 Hz output repaint throttling; AccessKit enabled).
   - Layout: `egui_dock` `0.23.0` for dockable tabs and split panes.

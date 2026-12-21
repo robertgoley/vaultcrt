@@ -18,23 +18,55 @@ env:
 
 jobs:
   linux:
-    name: Linux release (x86_64-unknown-linux-gnu)
+    name: Linux release (x86_64-unknown-linux-gnu, EL9 / glibc 2.34 baseline)
     runs-on: ubuntu-latest
+    # Build inside AlmaLinux 9 (RHEL 9 binary-compatible, glibc 2.34) so the
+    # release binary runs on RHEL 9.x, Ubuntu 22.04-26.04, and similar distros.
+    container:
+      image: almalinux:9
     steps:
-      - uses: actions/checkout@v5
-
       - name: Install system packages
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
-            libgtk-3-dev libdbus-1-dev pkg-config
+          dnf -y install --allowerasing \
+            gcc gcc-c++ make pkgconf-pkg-config \
+            libxkbcommon-devel wayland-devel libX11-devel libxcb-devel dbus-devel \
+            tar gzip xz binutils file findutils git curl ca-certificates
+          dnf -y install glibc glibc-devel || true
+          echo "Build environment glibc:"
+          ldd --version | head -1
+
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
         run: cargo build --release --locked -p vaultcrt-app --target x86_64-unknown-linux-gnu
+
+      - name: Verify glibc baseline and shared library dependencies
+        run: |
+          set -euo pipefail
+          BIN=target/x86_64-unknown-linux-gnu/release/vaultcrt
+          MAX_GLIBC=2.34
+          file "$BIN"
+          echo "=== ldd $BIN ==="
+          ldd "$BIN" || true
+          echo "=== DT_NEEDED shared libraries ==="
+          readelf -d "$BIN" | grep NEEDED || true
+          echo "=== glibc symbol versions required ==="
+          VERSIONS=$(readelf --version-info "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | uniq || true)
+          echo "$VERSIONS"
+          HIGHEST=$(echo "$VERSIONS" | sed 's/^GLIBC_//' | sort -V | tail -1)
+          if [ -z "$HIGHEST" ]; then
+            echo "::error::Could not determine required GLIBC versions for $BIN"
+            exit 1
+          fi
+          echo "Highest required GLIBC version: GLIBC_${HIGHEST} (maximum allowed: GLIBC_${MAX_GLIBC})"
+          if [ "$(printf '%s\n%s\n' "$HIGHEST" "$MAX_GLIBC" | sort -V | tail -1)" != "$MAX_GLIBC" ]; then
+            echo "::error::$BIN requires GLIBC_${HIGHEST}, which is newer than the GLIBC_${MAX_GLIBC} baseline (RHEL 9.x / Ubuntu 22.04)"
+            exit 1
+          fi
+          echo "GLIBC baseline check passed."
 
       - name: Package
         run: |
