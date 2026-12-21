@@ -139,6 +139,7 @@ fn env_string(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+#[cfg(target_os = "linux")]
 fn env_non_empty(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
