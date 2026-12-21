@@ -7,6 +7,7 @@ pub mod find_bar;
 pub mod forwarding_manager;
 pub mod host_key_dialog;
 pub mod quick_connect;
+pub mod scale;
 pub mod session_dialogs;
 pub mod session_manager;
 pub mod sftp_panel;

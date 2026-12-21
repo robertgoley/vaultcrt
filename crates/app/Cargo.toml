@@ -38,6 +38,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13.2", default-features = false, features = ["resource_manager"] }
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "accesskit", "default_fonts"] }
 
 [target.'cfg(windows)'.dependencies]

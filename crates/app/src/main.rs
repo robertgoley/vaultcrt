@@ -11,6 +11,7 @@ struct Args {
     start_mock: bool,
     mcp_addr: Option<SocketAddr>,
     config_dir: Option<PathBuf>,
+    scale: Option<f64>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -18,6 +19,7 @@ fn parse_args() -> Result<Args> {
         start_mock: false,
         mcp_addr: None,
         config_dir: None,
+        scale: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -37,8 +39,22 @@ fn parse_args() -> Result<Args> {
                 let val = args.next().context("--config-dir requires a path")?;
                 out.config_dir = Some(PathBuf::from(val));
             }
+            "--scale" => {
+                let val = args
+                    .next()
+                    .context("--scale requires a factor like 1, 1.25, or 2")?;
+                out.scale =
+                    Some(vaultcrt_app::scale::parse_scale_arg(&val).map_err(anyhow::Error::msg)?);
+            }
+            other if other.starts_with("--scale=") => {
+                let val = &other["--scale=".len()..];
+                out.scale =
+                    Some(vaultcrt_app::scale::parse_scale_arg(val).map_err(anyhow::Error::msg)?);
+            }
             "--help" | "-h" => {
-                println!("vaultcrt [--mock] [--config-dir <path>] [--mcp-listen 127.0.0.1:<port>]");
+                println!(
+                    "vaultcrt [--mock] [--config-dir <path>] [--mcp-listen 127.0.0.1:<port>] [--scale <factor>]"
+                );
                 std::process::exit(0);
             }
             other => eprintln!("vaultcrt: ignoring unknown argument {other}"),
@@ -48,6 +64,10 @@ fn parse_args() -> Result<Args> {
 }
 
 fn main() -> Result<()> {
+    // Must run before any thread starts and before winit reads WINIT_X11_SCALE_FACTOR.
+    let cli_scale = parse_args().ok().and_then(|a| a.scale);
+    let scale_decision = vaultcrt_app::scale::apply_scale_policy(cli_scale);
+
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -57,6 +77,15 @@ fn main() -> Result<()> {
         .init();
 
     let args = parse_args()?;
+    tracing::info!(
+        "UI scale policy: {}{}",
+        scale_decision.reason,
+        scale_decision
+            .set_env
+            .as_deref()
+            .map(|v| format!(" (WINIT_X11_SCALE_FACTOR={v})"))
+            .unwrap_or_default()
+    );
     let config_dir = args
         .config_dir
         .unwrap_or_else(vaultcrt_core::config::default_config_dir);
@@ -70,7 +99,10 @@ fn main() -> Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("VaultCRT")
-            .with_inner_size([1280.0, 800.0]),
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([640.0, 400.0]),
+        // Never restore a previously saved window geometry (persistence is not enabled anyway).
+        persist_window: false,
         ..Default::default()
     };
 

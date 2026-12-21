@@ -124,17 +124,16 @@ impl SessionManagerState {
                     return None;
                 }
                 let mut action = None;
-                let header =
-                    egui::CollapsingHeader::new(RichText::new(format!("📁 {name}")).strong())
-                        .id_salt(*id)
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            for child in children {
-                                if let Some(a) = self.show_node(ui, child, filter) {
-                                    action = Some(a);
-                                }
+                let header = egui::CollapsingHeader::new(RichText::new(name.clone()).strong())
+                    .id_salt(*id)
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for child in children {
+                            if let Some(a) = self.show_node(ui, child, filter) {
+                                action = Some(a);
                             }
-                        });
+                        }
+                    });
                 let selected = self.selected == Some(*id);
                 if header.header_response.clicked() {
                     self.selected = Some(*id);

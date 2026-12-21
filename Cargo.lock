@@ -5040,6 +5040,7 @@ dependencies = [
  "vaultcrt-mcp",
  "vaultcrt-net",
  "vaultcrt-term",
+ "x11rb",
 ]
 
 [[package]]
