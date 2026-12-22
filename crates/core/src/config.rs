@@ -759,6 +759,130 @@ impl SessionTree {
         }
         walk(&self.roots, id, None)
     }
+
+    /// Returns all descendant session IDs inside a folder, depth-first.
+    pub fn sessions_in_folder(&self, folder_id: Uuid) -> Vec<Uuid> {
+        fn collect(nodes: &[SessionNode], out: &mut Vec<Uuid>) {
+            for n in nodes {
+                match n {
+                    SessionNode::Session { id, .. } => out.push(*id),
+                    SessionNode::Folder { children, .. } => collect(children, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(SessionNode::Folder { children, .. }) = self.find_node(folder_id) {
+            collect(children, &mut out);
+        }
+        out
+    }
+
+    /// Returns `(session_count, subfolder_count)` inside `folder_id`.
+    pub fn folder_descendant_counts(&self, folder_id: Uuid) -> (usize, usize) {
+        fn count(nodes: &[SessionNode]) -> (usize, usize) {
+            let mut sessions = 0;
+            let mut folders = 0;
+            for n in nodes {
+                match n {
+                    SessionNode::Session { .. } => sessions += 1,
+                    SessionNode::Folder { children, .. } => {
+                        folders += 1;
+                        let (cs, cf) = count(children);
+                        sessions += cs;
+                        folders += cf;
+                    }
+                }
+            }
+            (sessions, folders)
+        }
+        match self.find_node(folder_id) {
+            Some(SessionNode::Folder { children, .. }) => count(children),
+            _ => (0, 0),
+        }
+    }
+
+    /// Returns the display path of a node, e.g. `"Production/web-01"` or `"Local Shell"`.
+    pub fn node_path(&self, target_id: Uuid) -> Option<String> {
+        fn walk(nodes: &[SessionNode], target_id: Uuid, prefix: &str) -> Option<String> {
+            for n in nodes {
+                let label = if prefix.is_empty() {
+                    n.name().to_string()
+                } else {
+                    format!("{prefix}/{}", n.name())
+                };
+                if n.id() == target_id {
+                    return Some(label);
+                }
+                if let SessionNode::Folder { children, .. } = n
+                    && let Some(found) = walk(children, target_id, &label)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&self.roots, target_id, "")
+    }
+
+    /// Renames a folder or session in place. Returns false if the node wasn't found or name is empty.
+    pub fn rename_node(&mut self, id: Uuid, new_name: String) -> bool {
+        let trimmed = new_name.trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        match self.find_node_mut(id) {
+            Some(SessionNode::Folder { name, .. }) | Some(SessionNode::Session { name, .. }) => {
+                *name = trimmed;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Duplicates a session into the same parent folder with a `"<name> (Copy)"` suffix.
+    pub fn duplicate_session(&mut self, session_id: Uuid) -> Option<(Uuid, String)> {
+        let parent = self.parent_of(session_id)?;
+        let (orig_name, overrides) = match self.find_node(session_id)? {
+            SessionNode::Session {
+                name, overrides, ..
+            } => (name.clone(), overrides.clone()),
+            SessionNode::Folder { .. } => return None,
+        };
+        let copy_name = format!("{orig_name} (Copy)");
+        let new_id = Uuid::new_v4();
+        let node = SessionNode::Session {
+            id: new_id,
+            name: copy_name.clone(),
+            overrides,
+        };
+        self.insert_node(parent, node);
+        Some((new_id, copy_name))
+    }
+
+    /// Moves a session or folder under `new_parent` (None = root), preventing folder cycles.
+    pub fn move_node(&mut self, id: Uuid, new_parent: Option<Uuid>) -> bool {
+        let Some(current_parent) = self.parent_of(id) else {
+            return false;
+        };
+        if current_parent == new_parent {
+            return false;
+        }
+        if let Some(target) = new_parent {
+            let mut cur = Some(target);
+            while let Some(c) = cur {
+                if c == id {
+                    return false;
+                }
+                cur = self.parent_of(c).flatten();
+            }
+        }
+        if let Some(node) = self.remove_node(id) {
+            self.insert_node(new_parent, node);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn insert_into(nodes: &mut [SessionNode], parent: Uuid, node: &SessionNode) -> bool {
@@ -1057,5 +1181,79 @@ mod tests {
         let (_, reloaded) = loaded.resolve_session(s_custom).unwrap();
         assert_eq!(reloaded.font_family.as_deref(), Some("JetBrains Mono"));
         assert_eq!(reloaded.font_size, MAX_FONT_SIZE);
+    }
+
+    #[test]
+    fn folder_create_rename_duplicate_move_and_delete_work() {
+        let mut tree = SessionTree::default();
+        let prod_id = Uuid::new_v4();
+        let sub_id = Uuid::new_v4();
+        let web_id = Uuid::new_v4();
+        tree.insert_node(
+            None,
+            SessionNode::Folder {
+                id: prod_id,
+                name: "Prod".into(),
+                defaults: SessionOverride::default(),
+                children: vec![SessionNode::Folder {
+                    id: sub_id,
+                    name: "EU".into(),
+                    defaults: SessionOverride::default(),
+                    children: vec![SessionNode::Session {
+                        id: web_id,
+                        name: "web-01".into(),
+                        overrides: SessionOverride {
+                            host: Some("10.1.0.10".into()),
+                            ..Default::default()
+                        },
+                    }],
+                }],
+            },
+        );
+
+        // Empty folder persists
+        let empty_id = Uuid::new_v4();
+        tree.insert_node(
+            None,
+            SessionNode::Folder {
+                id: empty_id,
+                name: "Empty".into(),
+                defaults: SessionOverride::default(),
+                children: Vec::new(),
+            },
+        );
+        assert_eq!(tree.folder_descendant_counts(empty_id), (0, 0));
+        assert_eq!(tree.folder_descendant_counts(prod_id), (1, 1));
+        assert_eq!(tree.sessions_in_folder(prod_id), vec![web_id]);
+        assert_eq!(tree.node_path(web_id).as_deref(), Some("Prod/EU/web-01"));
+
+        // Renaming ancestor folder updates descendant paths automatically
+        assert!(tree.rename_node(prod_id, "Production".into()));
+        assert_eq!(
+            tree.node_path(web_id).as_deref(),
+            Some("Production/EU/web-01")
+        );
+
+        // Duplicate session keeps same parent folder
+        let (copy_id, copy_name) = tree.duplicate_session(web_id).unwrap();
+        assert_eq!(copy_name, "web-01 (Copy)");
+        assert_eq!(tree.parent_of(copy_id), Some(Some(sub_id)));
+        assert_eq!(tree.folder_descendant_counts(prod_id), (2, 1));
+
+        // Move session to another folder, and prevent folder cycle
+        assert!(tree.move_node(copy_id, Some(empty_id)));
+        assert_eq!(tree.parent_of(copy_id), Some(Some(empty_id)));
+        assert_eq!(
+            tree.node_path(copy_id).as_deref(),
+            Some("Empty/web-01 (Copy)")
+        );
+        assert!(!tree.move_node(prod_id, Some(sub_id)));
+
+        // Delete folder removes subtree
+        tree.remove_node(prod_id);
+        assert!(tree.find_node(prod_id).is_none());
+        assert!(tree.find_node(sub_id).is_none());
+        assert!(tree.find_node(web_id).is_none());
+        assert!(tree.find_node(copy_id).is_some());
     }
 }

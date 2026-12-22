@@ -156,6 +156,7 @@ pub struct VaultCRTApp {
     show_sftp_panel: bool,
     find_bar: FindBarState,
     sftp_panel: SftpPanelState,
+    pending_sftp_tab: Option<Uuid>,
     forwarding_manager: ForwardingManagerState,
     running_forwards: HashMap<Uuid, RunningForward>,
     allow_mock: bool,
@@ -259,6 +260,7 @@ impl VaultCRTApp {
             show_sftp_panel: false,
             find_bar: FindBarState::default(),
             sftp_panel: SftpPanelState::default(),
+            pending_sftp_tab: None,
             forwarding_manager: ForwardingManagerState::default(),
             running_forwards: HashMap::new(),
             allow_mock: opts.start_mock,
@@ -456,23 +458,23 @@ impl VaultCRTApp {
     }
 
     /// Opens a tab immediately (status "Connecting...") and starts the transport in the background.
-    fn start_connection(&mut self, spec: ConnectSpec) {
+    fn start_connection(&mut self, spec: ConnectSpec) -> Option<Uuid> {
         let protocol = spec.cfg.protocol;
         match protocol {
-            ProtocolKind::LocalShell => {
-                if let Err(e) = self.open_local_shell_tab(&spec.title) {
+            ProtocolKind::LocalShell => match self.open_local_shell_tab(&spec.title) {
+                Ok(id) => return Some(id),
+                Err(e) => {
                     self.status_notice = Some(format!("Failed to open {}: {e}", spec.title));
+                    return None;
                 }
-                return;
-            }
+            },
             ProtocolKind::Mock => {
-                self.open_mock_tab(&spec.title);
-                return;
+                return Some(self.open_mock_tab(&spec.title));
             }
             ProtocolKind::Serial => {
                 self.status_notice =
                     Some("Serial transport is deferred (stubbed in vaultcrt-core)".into());
-                return;
+                return None;
             }
             _ => {}
         }
@@ -536,12 +538,11 @@ impl VaultCRTApp {
                 }),
             }
         });
+        Some(id)
     }
 
-    fn open_configured_session(&mut self, session_id: Uuid) {
-        let Some((name, cfg)) = self.tree.resolve_session(session_id) else {
-            return;
-        };
+    fn open_configured_session(&mut self, session_id: Uuid) -> Option<Uuid> {
+        let (name, cfg) = self.tree.resolve_session(session_id)?;
         // Resolve stored credential reference, if any.
         let mut password = None;
         if let Some(r) = &cfg.credential_ref {
@@ -560,7 +561,7 @@ impl VaultCRTApp {
             cfg,
             password,
             passphrase: None,
-        });
+        })
     }
 
     fn handle_quick_connect(&mut self, req: ConnectRequest) {
@@ -688,14 +689,19 @@ impl VaultCRTApp {
                     for fid in to_start {
                         self.start_managed_forward(fid);
                     }
-                    if self.show_sftp_panel
-                        && self.sftp_panel.session.is_none()
-                        && !self.sftp_panel.busy
+                    let wants_sftp = self.pending_sftp_tab == Some(tab_id)
+                        || (self.show_sftp_panel
+                            && self.sftp_panel.session.is_none()
+                            && !self.sftp_panel.busy);
+                    if wants_sftp
                         && self
                             .tabs
                             .get(&tab_id)
                             .is_some_and(|t| t.ssh_client.is_some())
                     {
+                        if self.pending_sftp_tab == Some(tab_id) {
+                            self.pending_sftp_tab = None;
+                        }
                         self.open_sftp_for_tab(tab_id);
                     }
                 }
@@ -1024,7 +1030,26 @@ impl VaultCRTApp {
     fn handle_session_manager_action(&mut self, act: SessionManagerAction) {
         match act {
             SessionManagerAction::OpenSession(id) | SessionManagerAction::Connect(id) => {
-                self.open_configured_session(id);
+                let _ = self.open_configured_session(id);
+            }
+            SessionManagerAction::ConnectAllInFolder(folder_id) => {
+                let session_ids = self.tree.sessions_in_folder(folder_id);
+                let count = session_ids.len();
+                for sid in session_ids {
+                    let _ = self.open_configured_session(sid);
+                }
+                if count > 0 {
+                    self.status_notice = Some(format!("Connecting {count} session(s) in folder"));
+                }
+            }
+            SessionManagerAction::OpenSftp(id) => {
+                self.show_sftp_panel = true;
+                if let Some(tab_id) = self.open_configured_session(id) {
+                    self.pending_sftp_tab = Some(tab_id);
+                }
+            }
+            SessionManagerAction::QuickConnect => {
+                self.quick_connect.open_dialog();
             }
             SessionManagerAction::NewLocalShell => {
                 let _ = self.open_local_shell_tab("Local Shell");
@@ -1045,6 +1070,34 @@ impl VaultCRTApp {
                     form: Box::new(SessionForm::default()),
                     error: None,
                 });
+            }
+            SessionManagerAction::Duplicate(id) => {
+                if let Some((new_id, copy_name)) = self.tree.duplicate_session(id) {
+                    self.session_manager.selected = Some(new_id);
+                    self.persist(format!("Duplicated session as {copy_name}"));
+                }
+            }
+            SessionManagerAction::Rename(id) => match self.tree.find_node(id) {
+                Some(SessionNode::Folder { name, .. }) => {
+                    self.dialog = Some(SessionDialog::EditFolder {
+                        id,
+                        name: name.clone(),
+                        error: None,
+                    });
+                }
+                Some(SessionNode::Session { name, .. }) => {
+                    self.dialog = Some(SessionDialog::RenameSession {
+                        id,
+                        name: name.clone(),
+                        error: None,
+                    });
+                }
+                None => {}
+            },
+            SessionManagerAction::MoveToFolder { id, target_folder } => {
+                if self.tree.move_node(id, target_folder) {
+                    self.persist("Moved session".into());
+                }
             }
             SessionManagerAction::Edit(id) => match self.tree.find_node(id) {
                 Some(SessionNode::Folder { name, .. }) => {

@@ -271,6 +271,11 @@ pub enum SessionDialog {
         name: String,
         error: Option<String>,
     },
+    RenameSession {
+        id: Uuid,
+        name: String,
+        error: Option<String>,
+    },
     NewSession {
         parent: Option<Uuid>,
         form: Box<SessionForm>,
@@ -541,6 +546,50 @@ pub fn show_dialog(
     if is_session {
         return show_session_dialog(ctx, dialog, tree, fonts);
     }
+    if let SessionDialog::RenameSession { id, name, error } = dialog {
+        let id = *id;
+        let mut save = false;
+        let mut cancel = false;
+        let resp = egui::Modal::new(egui::Id::NULL.with("rename_session_dialog")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.heading("Rename Session");
+            ui.horizontal(|ui| {
+                ui.label("Name:");
+                let edit = ui.add(egui::TextEdit::singleline(name).desired_width(240.0));
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    save = true;
+                }
+            });
+            if let Some(err) = error.as_deref() {
+                ui.colored_label(Color32::from_rgb(220, 90, 90), err);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Rename").clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            cancel = true;
+        }
+        if save {
+            let trimmed = name.trim().to_string();
+            if trimmed.is_empty() {
+                *error = Some("Session name cannot be empty".into());
+                return DialogOutcome::None;
+            }
+            if tree.rename_node(id, trimmed.clone()) {
+                return DialogOutcome::Changed(format!("Renamed session to {trimmed}"));
+            }
+            return DialogOutcome::Closed;
+        } else if cancel {
+            return DialogOutcome::Closed;
+        }
+        return DialogOutcome::None;
+    }
     if let SessionDialog::ConfirmDelete { id } = dialog {
         let id = *id;
         let name = tree
@@ -548,17 +597,28 @@ pub fn show_dialog(
             .map(|n| n.name().to_string())
             .unwrap_or_default();
         let is_folder = matches!(tree.find_node(id), Some(SessionNode::Folder { .. }));
+        let (sub_sessions, sub_folders) = if is_folder {
+            tree.folder_descendant_counts(id)
+        } else {
+            (0, 0)
+        };
         let mut yes = false;
         let mut no = false;
         let resp = egui::Modal::new(egui::Id::NULL.with("delete_dialog")).show(ctx, |ui| {
-            ui.set_width(360.0);
+            ui.set_width(380.0);
             ui.heading(if is_folder {
                 "Delete Folder"
             } else {
                 "Delete Session"
             });
             ui.label(if is_folder {
-                format!("Delete folder \"{name}\" and all sessions inside it?")
+                if sub_sessions == 0 && sub_folders == 0 {
+                    format!("Delete empty folder \"{name}\"?")
+                } else {
+                    format!(
+                        "Delete folder \"{name}\" containing {sub_sessions} session(s) and {sub_folders} subfolder(s)?"
+                    )
+                }
             } else {
                 format!("Delete session \"{name}\"?")
             });
