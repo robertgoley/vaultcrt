@@ -92,6 +92,74 @@ impl PortForward {
     }
 }
 
+/// One entry in a session's ordered JumpHost chain (outermost hop first).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JumpHostEntry {
+    /// Reference to an existing saved SSH2 session by its stable UUID.
+    Session { session_id: Uuid },
+    /// Raw OpenSSH ProxyJump destination (`[user@]host[:port]` or `~/.ssh/config` alias).
+    Spec { spec: String },
+}
+
+/// One resolved hop produced by `SessionTree::resolve_jump_chain`, in connection order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedJumpStep {
+    /// Concrete SSH hop resolved from a saved VaultCRT session.
+    SessionHop {
+        session_id: Uuid,
+        label: String,
+        host: String,
+        port: u16,
+        username: Option<String>,
+        identity_file: Option<String>,
+    },
+    /// Raw OpenSSH ProxyJump spec to be expanded against `~/.ssh/config` by `vaultcrt-net`.
+    RawSpec(String),
+}
+
+/// Error returned when resolving a session's JumpHost chain fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JumpHostError {
+    Cycle {
+        chain: Vec<String>,
+    },
+    MissingSession {
+        session_id: Uuid,
+    },
+    NonSshSession {
+        label: String,
+        protocol: ProtocolKind,
+    },
+    EmptyHost {
+        label: String,
+    },
+}
+
+impl std::fmt::Display for JumpHostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cycle { chain } => write!(f, "JumpHost cycle detected: {}", chain.join(" -> ")),
+            Self::MissingSession { session_id } => {
+                write!(
+                    f,
+                    "Referenced JumpHost session ({session_id}) no longer exists"
+                )
+            }
+            Self::NonSshSession { label, protocol } => write!(
+                f,
+                "JumpHost \"{label}\" uses {} instead of SSH2",
+                protocol.label()
+            ),
+            Self::EmptyHost { label } => {
+                write!(f, "JumpHost \"{label}\" has no hostname configured")
+            }
+        }
+    }
+}
+
+impl std::error::Error for JumpHostError {}
+
 /// SecureCRT-style session logging configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -282,6 +350,8 @@ pub struct SessionConfig {
     pub auth_method: AuthMethod,
     pub identity_file: Option<String>,
     pub proxy_jump: Option<String>,
+    #[serde(default)]
+    pub jump_hosts: Vec<JumpHostEntry>,
     pub keepalive_secs: u64,
     pub credential_ref: Option<String>,
     pub forwards: Vec<PortForward>,
@@ -304,6 +374,7 @@ impl Default for SessionConfig {
             auth_method: AuthMethod::Auto,
             identity_file: None,
             proxy_jump: None,
+            jump_hosts: Vec::new(),
             keepalive_secs: 30,
             credential_ref: None,
             forwards: Vec::new(),
@@ -329,6 +400,7 @@ pub struct SessionOverride {
     pub auth_method: Option<AuthMethod>,
     pub identity_file: Option<String>,
     pub proxy_jump: Option<String>,
+    pub jump_hosts: Option<Vec<JumpHostEntry>>,
     pub keepalive_secs: Option<u64>,
     pub credential_ref: Option<String>,
     pub forwards: Option<Vec<PortForward>>,
@@ -378,6 +450,9 @@ impl SessionOverride {
         }
         if let Some(ref v) = self.proxy_jump {
             base.proxy_jump = Some(v.clone());
+        }
+        if let Some(ref v) = self.jump_hosts {
+            base.jump_hosts = v.clone();
         }
         if let Some(v) = self.keepalive_secs {
             base.keepalive_secs = v;
@@ -883,6 +958,176 @@ impl SessionTree {
             false
         }
     }
+
+    /// Lists every saved SSH2 session as `(id, "Folder/Name", "user@host:port")` for JumpHost pickers.
+    pub fn ssh_session_choices(&self) -> Vec<(Uuid, String, String)> {
+        fn walk(
+            tree: &SessionTree,
+            nodes: &[SessionNode],
+            prefix: &str,
+            out: &mut Vec<(Uuid, String, String)>,
+        ) {
+            for n in nodes {
+                let path = if prefix.is_empty() {
+                    n.name().to_string()
+                } else {
+                    format!("{prefix}/{}", n.name())
+                };
+                match n {
+                    SessionNode::Session { id, .. } => {
+                        if let Some((_, cfg)) = tree.resolve_session(*id)
+                            && cfg.protocol == ProtocolKind::Ssh2
+                        {
+                            let summary = if cfg.host.trim().is_empty() {
+                                "(no host)".to_string()
+                            } else if cfg.username.trim().is_empty() {
+                                format!("{}:{}", cfg.host.trim(), cfg.port)
+                            } else {
+                                format!("{}@{}:{}", cfg.username.trim(), cfg.host.trim(), cfg.port)
+                            };
+                            out.push((*id, path, summary));
+                        }
+                    }
+                    SessionNode::Folder { children, .. } => {
+                        walk(tree, children, &path, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &self.roots, "", &mut out);
+        out
+    }
+
+    /// Returns effective JumpHost entries for `cfg`, falling back to legacy `proxy_jump`
+    /// comma-separated tokens when `jump_hosts` is empty.
+    pub fn effective_jump_entries(cfg: &SessionConfig) -> Vec<JumpHostEntry> {
+        if !cfg.jump_hosts.is_empty() {
+            return cfg.jump_hosts.clone();
+        }
+        let Some(raw) = cfg.proxy_jump.as_deref() else {
+            return Vec::new();
+        };
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            .map(|s| JumpHostEntry::Spec {
+                spec: s.to_string(),
+            })
+            .collect()
+    }
+
+    /// Resolves a session's JumpHost chain recursively into connection order (outermost hop first),
+    /// enforcing cycle detection and missing-session checks.
+    pub fn resolve_jump_chain(
+        &self,
+        target_session_id: Option<Uuid>,
+        cfg: &SessionConfig,
+    ) -> Result<Vec<ResolvedJumpStep>, JumpHostError> {
+        let mut visiting = Vec::new();
+        let mut labels = Vec::new();
+        if let Some(tid) = target_session_id {
+            visiting.push(tid);
+            labels.push(self.node_path(tid).unwrap_or_else(|| tid.to_string()));
+        }
+        let mut out = Vec::new();
+        self.resolve_jump_entries(
+            &Self::effective_jump_entries(cfg),
+            &mut visiting,
+            &mut labels,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    fn resolve_jump_entries(
+        &self,
+        entries: &[JumpHostEntry],
+        visiting: &mut Vec<Uuid>,
+        labels: &mut Vec<String>,
+        out: &mut Vec<ResolvedJumpStep>,
+    ) -> Result<(), JumpHostError> {
+        for entry in entries {
+            match entry {
+                JumpHostEntry::Spec { spec } => {
+                    let trimmed = spec.trim();
+                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                        out.push(ResolvedJumpStep::RawSpec(trimmed.to_string()));
+                    }
+                }
+                JumpHostEntry::Session { session_id } => {
+                    let hop_label = self
+                        .node_path(*session_id)
+                        .unwrap_or_else(|| session_id.to_string());
+                    if visiting.contains(session_id) {
+                        let mut chain = labels.clone();
+                        chain.push(hop_label);
+                        return Err(JumpHostError::Cycle { chain });
+                    }
+                    let Some((_, hop_cfg)) = self.resolve_session(*session_id) else {
+                        return Err(JumpHostError::MissingSession {
+                            session_id: *session_id,
+                        });
+                    };
+                    if hop_cfg.protocol != ProtocolKind::Ssh2 {
+                        return Err(JumpHostError::NonSshSession {
+                            label: hop_label,
+                            protocol: hop_cfg.protocol,
+                        });
+                    }
+                    if hop_cfg.host.trim().is_empty() {
+                        return Err(JumpHostError::EmptyHost { label: hop_label });
+                    }
+                    visiting.push(*session_id);
+                    labels.push(hop_label.clone());
+                    let nested = Self::effective_jump_entries(&hop_cfg);
+                    self.resolve_jump_entries(&nested, visiting, labels, out)?;
+                    labels.pop();
+                    visiting.pop();
+
+                    out.push(ResolvedJumpStep::SessionHop {
+                        session_id: *session_id,
+                        label: hop_label,
+                        host: hop_cfg.host.trim().to_string(),
+                        port: hop_cfg.port,
+                        username: (!hop_cfg.username.trim().is_empty())
+                            .then(|| hop_cfg.username.trim().to_string()),
+                        identity_file: hop_cfg
+                            .identity_file
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns true if adding `candidate_id` as a JumpHost of `editing_id` would create a cycle.
+    pub fn would_create_jump_cycle(&self, editing_id: Option<Uuid>, candidate_id: Uuid) -> bool {
+        let Some(target) = editing_id else {
+            return false;
+        };
+        if target == candidate_id {
+            return true;
+        }
+        let Some((_, cfg)) = self.resolve_session(candidate_id) else {
+            return false;
+        };
+        let mut test_cfg = cfg;
+        // Resolve candidate starting with `target` already on the visiting stack.
+        let mut visiting = vec![target, candidate_id];
+        let mut labels = vec![target.to_string(), candidate_id.to_string()];
+        let mut out = Vec::new();
+        let entries = Self::effective_jump_entries(&test_cfg);
+        test_cfg.jump_hosts.clear();
+        matches!(
+            self.resolve_jump_entries(&entries, &mut visiting, &mut labels, &mut out),
+            Err(JumpHostError::Cycle { .. })
+        )
+    }
 }
 
 fn insert_into(nodes: &mut [SessionNode], parent: Uuid, node: &SessionNode) -> bool {
@@ -1255,5 +1500,197 @@ mod tests {
         assert!(tree.find_node(sub_id).is_none());
         assert!(tree.find_node(web_id).is_none());
         assert!(tree.find_node(copy_id).is_some());
+    }
+
+    #[test]
+    fn session_jump_host_single_chained_mixed_cycles_missing_and_toml_compat() {
+        let mut tree = SessionTree::default();
+        tree.default_session.username = "defaultuser".into();
+
+        let jump1_id = Uuid::new_v4();
+        let jump2_id = Uuid::new_v4();
+        let target_id = Uuid::new_v4();
+        let mixed_id = Uuid::new_v4();
+        let legacy_id = Uuid::new_v4();
+
+        tree.insert_node(
+            None,
+            SessionNode::Session {
+                id: jump1_id,
+                name: "bastion-outer".into(),
+                overrides: SessionOverride {
+                    protocol: Some(ProtocolKind::Ssh2),
+                    host: Some("203.0.113.10".into()),
+                    port: Some(2222),
+                    username: Some("ops".into()),
+                    identity_file: Some("~/.ssh/id_bastion".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        tree.insert_node(
+            None,
+            SessionNode::Session {
+                id: jump2_id,
+                name: "bastion-inner".into(),
+                overrides: SessionOverride {
+                    protocol: Some(ProtocolKind::Ssh2),
+                    host: Some("10.0.1.5".into()),
+                    jump_hosts: Some(vec![JumpHostEntry::Session {
+                        session_id: jump1_id,
+                    }]),
+                    ..Default::default()
+                },
+            },
+        );
+        tree.insert_node(
+            None,
+            SessionNode::Session {
+                id: target_id,
+                name: "prod-db".into(),
+                overrides: SessionOverride {
+                    protocol: Some(ProtocolKind::Ssh2),
+                    host: Some("10.0.2.20".into()),
+                    jump_hosts: Some(vec![JumpHostEntry::Session {
+                        session_id: jump2_id,
+                    }]),
+                    ..Default::default()
+                },
+            },
+        );
+        tree.insert_node(
+            None,
+            SessionNode::Session {
+                id: mixed_id,
+                name: "mixed-target".into(),
+                overrides: SessionOverride {
+                    protocol: Some(ProtocolKind::Ssh2),
+                    host: Some("10.0.9.9".into()),
+                    jump_hosts: Some(vec![
+                        JumpHostEntry::Session {
+                            session_id: jump1_id,
+                        },
+                        JumpHostEntry::Spec {
+                            spec: "relay@10.0.5.5:2200".into(),
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            },
+        );
+        tree.insert_node(
+            None,
+            SessionNode::Session {
+                id: legacy_id,
+                name: "legacy-target".into(),
+                overrides: SessionOverride {
+                    protocol: Some(ProtocolKind::Ssh2),
+                    host: Some("10.0.8.8".into()),
+                    proxy_jump: Some("alice@198.51.100.1:22, bob@10.0.0.2".into()),
+                    ..Default::default()
+                },
+            },
+        );
+
+        // 1. Single hop inherits host, port, user, key
+        let (_, j2_cfg) = tree.resolve_session(jump2_id).unwrap();
+        let single = tree.resolve_jump_chain(Some(jump2_id), &j2_cfg).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            single[0],
+            ResolvedJumpStep::SessionHop {
+                session_id: jump1_id,
+                label: "bastion-outer".into(),
+                host: "203.0.113.10".into(),
+                port: 2222,
+                username: Some("ops".into()),
+                identity_file: Some("~/.ssh/id_bastion".into()),
+            }
+        );
+
+        // 2. Chained hops: target -> jump2 -> jump1 resolves in connection order [jump1, jump2]
+        let (_, target_cfg) = tree.resolve_session(target_id).unwrap();
+        let chained = tree
+            .resolve_jump_chain(Some(target_id), &target_cfg)
+            .unwrap();
+        assert_eq!(chained.len(), 2);
+        match (&chained[0], &chained[1]) {
+            (
+                ResolvedJumpStep::SessionHop { host: h1, .. },
+                ResolvedJumpStep::SessionHop {
+                    host: h2,
+                    username: u2,
+                    ..
+                },
+            ) => {
+                assert_eq!(h1, "203.0.113.10");
+                assert_eq!(h2, "10.0.1.5");
+                assert_eq!(u2.as_deref(), Some("defaultuser"));
+            }
+            other => panic!("unexpected chain: {other:?}"),
+        }
+
+        // 3. Mixed session-ref + raw spec
+        let (_, mixed_cfg) = tree.resolve_session(mixed_id).unwrap();
+        let mixed = tree.resolve_jump_chain(Some(mixed_id), &mixed_cfg).unwrap();
+        assert_eq!(mixed.len(), 2);
+        assert!(matches!(mixed[0], ResolvedJumpStep::SessionHop { .. }));
+        assert_eq!(
+            mixed[1],
+            ResolvedJumpStep::RawSpec("relay@10.0.5.5:2200".into())
+        );
+
+        // 4. Legacy proxy_jump string backwards compatibility
+        let (_, legacy_cfg) = tree.resolve_session(legacy_id).unwrap();
+        let legacy = tree
+            .resolve_jump_chain(Some(legacy_id), &legacy_cfg)
+            .unwrap();
+        assert_eq!(
+            legacy,
+            vec![
+                ResolvedJumpStep::RawSpec("alice@198.51.100.1:22".into()),
+                ResolvedJumpStep::RawSpec("bob@10.0.0.2".into()),
+            ]
+        );
+
+        // 5. TOML round-trip
+        let toml_str = tree.to_toml_string().unwrap();
+        let reloaded = SessionTree::from_toml_str(&toml_str).unwrap();
+        let (_, reloaded_target) = reloaded.resolve_session(target_id).unwrap();
+        assert_eq!(
+            reloaded
+                .resolve_jump_chain(Some(target_id), &reloaded_target)
+                .unwrap(),
+            chained
+        );
+
+        // 6. Cycle detection: self-ref and indirect A -> B -> A
+        assert!(tree.would_create_jump_cycle(Some(jump1_id), jump1_id));
+        assert!(tree.would_create_jump_cycle(Some(jump1_id), target_id));
+        assert!(!tree.would_create_jump_cycle(Some(target_id), jump1_id));
+
+        if let Some(SessionNode::Session { overrides, .. }) = tree.find_node_mut(jump1_id) {
+            overrides.jump_hosts = Some(vec![JumpHostEntry::Session {
+                session_id: target_id,
+            }]);
+        }
+        let (_, cyc_cfg) = tree.resolve_session(target_id).unwrap();
+        assert!(matches!(
+            tree.resolve_jump_chain(Some(target_id), &cyc_cfg),
+            Err(JumpHostError::Cycle { .. })
+        ));
+
+        // 7. Missing/deleted session reference error
+        let missing_id = Uuid::new_v4();
+        let mut missing_cfg = SessionConfig::default();
+        missing_cfg.jump_hosts.push(JumpHostEntry::Session {
+            session_id: missing_id,
+        });
+        assert_eq!(
+            tree.resolve_jump_chain(None, &missing_cfg),
+            Err(JumpHostError::MissingSession {
+                session_id: missing_id
+            })
+        );
     }
 }

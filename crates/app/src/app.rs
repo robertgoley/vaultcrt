@@ -13,8 +13,8 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 use vaultcrt_core::config::{
-    MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward, SessionConfig, SessionLogConfig, SessionNode,
-    SessionOverride, SessionTree, clamp_font_size, expand_log_template,
+    MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward, ResolvedJumpStep, SessionConfig, SessionLogConfig,
+    SessionNode, SessionOverride, SessionTree, clamp_font_size, expand_log_template,
 };
 use vaultcrt_core::secrets::OsKeyringStore;
 use vaultcrt_core::traits::{CredentialStore, Emulation, ProtocolKind, Transport};
@@ -70,6 +70,7 @@ struct SessionTab {
 pub struct ConnectSpec {
     pub title: String,
     pub cfg: SessionConfig,
+    pub resolved_jumps: Vec<ResolvedJumpStep>,
     pub password: Option<String>,
     pub passphrase: Option<String>,
 }
@@ -543,6 +544,13 @@ impl VaultCRTApp {
 
     fn open_configured_session(&mut self, session_id: Uuid) -> Option<Uuid> {
         let (name, cfg) = self.tree.resolve_session(session_id)?;
+        let resolved_jumps = match self.tree.resolve_jump_chain(Some(session_id), &cfg) {
+            Ok(steps) => steps,
+            Err(e) => {
+                self.status_notice = Some(format!("Cannot connect {name}: {e}"));
+                return None;
+            }
+        };
         // Resolve stored credential reference, if any.
         let mut password = None;
         if let Some(r) = &cfg.credential_ref {
@@ -559,6 +567,7 @@ impl VaultCRTApp {
         self.start_connection(ConnectSpec {
             title: name,
             cfg,
+            resolved_jumps,
             password,
             passphrase: None,
         })
@@ -620,9 +629,11 @@ impl VaultCRTApp {
             self.persist(format!("Saved session {name}"));
         }
 
+        let resolved_jumps = self.tree.resolve_jump_chain(None, &cfg).unwrap_or_default();
         self.start_connection(ConnectSpec {
             title,
             cfg,
+            resolved_jumps,
             password,
             passphrase: req.passphrase,
         });
@@ -1834,11 +1845,43 @@ async fn connect_in_background(
             let user_known_hosts = home.join(".ssh/known_hosts");
             let ssh_cfg_hosts =
                 vaultcrt_net::ssh_config::parse_file(&home.join(".ssh/config")).unwrap_or_default();
-            let jump_hops = vaultcrt_net::ssh_config::resolve_proxy_jumps(
-                &cfg.host,
-                cfg.proxy_jump.as_deref(),
-                &ssh_cfg_hosts,
-            );
+            let jump_hops = if spec.resolved_jumps.is_empty() {
+                vaultcrt_net::ssh_config::resolve_proxy_jumps(
+                    &cfg.host,
+                    cfg.proxy_jump.as_deref(),
+                    &ssh_cfg_hosts,
+                )
+            } else {
+                let mut hops = Vec::new();
+                for step in &spec.resolved_jumps {
+                    match step {
+                        ResolvedJumpStep::SessionHop {
+                            host,
+                            port,
+                            username,
+                            identity_file,
+                            ..
+                        } => {
+                            hops.push(vaultcrt_net::ssh_config::JumpHop {
+                                host: host.clone(),
+                                port: *port,
+                                username: username.clone(),
+                                identity_file: identity_file
+                                    .as_deref()
+                                    .map(vaultcrt_net::ssh::expand_tilde_pub),
+                            });
+                        }
+                        ResolvedJumpStep::RawSpec(raw) => {
+                            hops.extend(vaultcrt_net::ssh_config::resolve_proxy_jumps(
+                                &cfg.host,
+                                Some(raw.as_str()),
+                                &ssh_cfg_hosts,
+                            ));
+                        }
+                    }
+                }
+                hops
+            };
             let params = SshConnectParams {
                 host: cfg.host.clone(),
                 port: cfg.port,

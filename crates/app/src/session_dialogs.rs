@@ -3,8 +3,8 @@
 use eframe::egui::{self, Color32, RichText};
 use uuid::Uuid;
 use vaultcrt_core::config::{
-    DEFAULT_FONT_SIZE, ForwardKind, MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward, SessionLogOverride,
-    SessionNode, SessionOverride, SessionTree,
+    DEFAULT_FONT_SIZE, ForwardKind, JumpHostEntry, MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward,
+    ResolvedJumpStep, SessionConfig, SessionLogOverride, SessionNode, SessionOverride, SessionTree,
 };
 
 use crate::fonts::{BUILTIN_FONT_LABEL, DiscoveredFont};
@@ -31,6 +31,10 @@ pub struct SessionForm {
     pub auth_method: Option<AuthMethod>,
     pub identity_file: String,
     pub proxy_jump: String,
+    pub jump_hosts: Vec<JumpHostEntry>,
+    pub raw_jump_input: String,
+    pub browse_jumps_open: bool,
+    pub browse_jumps_filter: String,
     pub credential_ref: String,
     pub emulation: Option<Emulation>,
     pub font_family: String,
@@ -139,6 +143,10 @@ impl Default for SessionForm {
             auth_method: None,
             identity_file: String::new(),
             proxy_jump: String::new(),
+            jump_hosts: Vec::new(),
+            raw_jump_input: String::new(),
+            browse_jumps_open: false,
+            browse_jumps_filter: String::new(),
             credential_ref: String::new(),
             emulation: None,
             font_family: String::new(),
@@ -163,6 +171,24 @@ impl SessionForm {
             auth_method: o.auth_method,
             identity_file: o.identity_file.clone().unwrap_or_default(),
             proxy_jump: o.proxy_jump.clone().unwrap_or_default(),
+            jump_hosts: {
+                if let Some(ref jh) = o.jump_hosts {
+                    jh.clone()
+                } else if let Some(ref pj) = o.proxy_jump {
+                    pj.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                        .map(|s| JumpHostEntry::Spec {
+                            spec: s.to_string(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            },
+            raw_jump_input: String::new(),
+            browse_jumps_open: false,
+            browse_jumps_filter: String::new(),
             credential_ref: o.credential_ref.clone().unwrap_or_default(),
             emulation: o.emulation,
             font_family: o.font_family.clone().unwrap_or_default(),
@@ -220,7 +246,13 @@ impl SessionForm {
         o.username = opt(&self.username);
         o.auth_method = self.auth_method;
         o.identity_file = opt(&self.identity_file);
-        o.proxy_jump = opt(&self.proxy_jump);
+        if !self.jump_hosts.is_empty() || base.jump_hosts.is_some() {
+            o.jump_hosts = Some(self.jump_hosts.clone());
+            // Keep legacy proxy_jump cleared when structured jump_hosts is authoritative.
+            o.proxy_jump = None;
+        } else {
+            o.proxy_jump = opt(&self.proxy_jump);
+        }
         o.credential_ref = opt(&self.credential_ref);
         o.emulation = self.emulation;
         o.font_family = opt(&self.font_family);
@@ -382,13 +414,6 @@ fn session_form_ui(ui: &mut egui::Ui, form: &mut SessionForm, fonts: &[Discovere
             ui.end_row();
             ui.label("Key file:");
             ui.add(egui::TextEdit::singleline(&mut form.identity_file).desired_width(260.0));
-            ui.end_row();
-            ui.label("Jump host:");
-            ui.add(
-                egui::TextEdit::singleline(&mut form.proxy_jump)
-                    .hint_text("e.g. user@bastion:22 or ssh_config alias")
-                    .desired_width(260.0),
-            );
             ui.end_row();
             ui.label("Credential ref:");
             ui.add(egui::TextEdit::singleline(&mut form.credential_ref).desired_width(260.0));
@@ -757,17 +782,23 @@ fn show_session_dialog(
     let mut submit = false;
     let mut cancel = false;
     let resp = egui::Modal::new(egui::Id::NULL.with("session_dialog")).show(ctx, |ui| {
-        ui.set_width(440.0);
+        ui.set_width(490.0);
         ui.heading(if editing {
             "Edit Session"
         } else {
             "New Session"
         });
-        session_form_ui(ui, form, fonts);
-        if form.protocol == ProtocolKind::Ssh2 {
-            forwards_ui(ui, &mut form.forwards);
-        }
-        folder_picker(ui, tree, &mut parent_edit, "session_parent");
+        egui::ScrollArea::vertical()
+            .max_height(540.0)
+            .show(ui, |ui| {
+                session_form_ui(ui, form, fonts);
+                if form.protocol == ProtocolKind::Ssh2 {
+                    jump_hosts_ui(ui, form, tree, editing_id);
+                    forwards_ui(ui, &mut form.forwards);
+                }
+                ui.separator();
+                folder_picker(ui, tree, &mut parent_edit, "session_parent");
+            });
         if let Some(e) = error.as_ref() {
             ui.colored_label(Color32::from_rgb(220, 80, 80), e);
         }
@@ -820,6 +851,231 @@ fn show_session_dialog(
         DialogOutcome::Closed
     } else {
         DialogOutcome::None
+    }
+}
+
+fn jump_hosts_ui(
+    ui: &mut egui::Ui,
+    form: &mut SessionForm,
+    tree: &SessionTree,
+    editing_id: Option<Uuid>,
+) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("JumpHosts (ProxyJump)").strong());
+        let browse_label = if form.browse_jumps_open {
+            "Hide Session Browser"
+        } else {
+            "Browse Sessions..."
+        };
+        if ui.button(browse_label).clicked() {
+            form.browse_jumps_open = !form.browse_jumps_open;
+        }
+    });
+
+    if form.jump_hosts.is_empty() {
+        ui.label(
+            RichText::new("Direct connection (no JumpHosts configured)")
+                .small()
+                .weak(),
+        );
+    } else {
+        let mut move_up: Option<usize> = None;
+        let mut move_down: Option<usize> = None;
+        let mut remove_idx: Option<usize> = None;
+        let len = form.jump_hosts.len();
+
+        for (i, entry) in form.jump_hosts.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{}.", i + 1));
+                match entry {
+                    JumpHostEntry::Session { session_id } => {
+                        if let Some(path) = tree.node_path(*session_id) {
+                            let summary = tree
+                                .resolve_session(*session_id)
+                                .map(|(_, cfg)| {
+                                    if cfg.username.trim().is_empty() {
+                                        format!("{}:{}", cfg.host.trim(), cfg.port)
+                                    } else {
+                                        format!(
+                                            "{}@{}:{}",
+                                            cfg.username.trim(),
+                                            cfg.host.trim(),
+                                            cfg.port
+                                        )
+                                    }
+                                })
+                                .unwrap_or_default();
+                            ui.label(format!("[Session] {path} ({summary})"));
+                        } else {
+                            ui.colored_label(
+                                Color32::from_rgb(220, 90, 90),
+                                format!("[Missing Session {session_id}]"),
+                            );
+                        }
+                    }
+                    JumpHostEntry::Spec { spec } => {
+                        ui.label(format!("[Spec] {spec}"));
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("X").on_hover_text("Remove hop").clicked() {
+                        remove_idx = Some(i);
+                    }
+                    if ui
+                        .add_enabled(i + 1 < len, egui::Button::new("Down").small())
+                        .clicked()
+                    {
+                        move_down = Some(i);
+                    }
+                    if ui
+                        .add_enabled(i > 0, egui::Button::new("Up").small())
+                        .clicked()
+                    {
+                        move_up = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove_idx {
+            form.jump_hosts.remove(i);
+        } else if let Some(i) = move_up
+            && i > 0
+        {
+            form.jump_hosts.swap(i - 1, i);
+        } else if let Some(i) = move_down
+            && i + 1 < form.jump_hosts.len()
+        {
+            form.jump_hosts.swap(i, i + 1);
+        }
+    }
+
+    // Add raw OpenSSH spec row
+    ui.horizontal(|ui| {
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut form.raw_jump_input)
+                .hint_text("user@host:port or ssh_config alias")
+                .desired_width(270.0),
+        );
+        let add_clicked = ui
+            .add_enabled(
+                !form.raw_jump_input.trim().is_empty(),
+                egui::Button::new("+ Add Spec"),
+            )
+            .clicked()
+            || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+        if add_clicked {
+            let trimmed = form.raw_jump_input.trim();
+            if !trimmed.is_empty() {
+                for tok in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    form.jump_hosts.push(JumpHostEntry::Spec {
+                        spec: tok.to_string(),
+                    });
+                }
+                form.raw_jump_input.clear();
+            }
+        }
+    });
+
+    // Inline Session Browser for picking existing SSH2 sessions as JumpHosts
+    if form.browse_jumps_open {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Select Saved SSH Session:").strong());
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.browse_jumps_filter)
+                        .hint_text("Filter sessions...")
+                        .desired_width(180.0),
+                );
+            });
+            let filter_lower = form.browse_jumps_filter.trim().to_lowercase();
+            let candidates: Vec<(Uuid, String, String)> = tree
+                .ssh_session_choices()
+                .into_iter()
+                .filter(|(cid, path, summary)| {
+                    if editing_id == Some(*cid) {
+                        return false;
+                    }
+                    if tree.would_create_jump_cycle(editing_id, *cid) {
+                        return false;
+                    }
+                    if filter_lower.is_empty() {
+                        return true;
+                    }
+                    path.to_lowercase().contains(&filter_lower)
+                        || summary.to_lowercase().contains(&filter_lower)
+                })
+                .collect();
+
+            if candidates.is_empty() {
+                ui.label(
+                    RichText::new("No eligible saved SSH2 sessions available.")
+                        .small()
+                        .weak(),
+                );
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("jump_session_browser_scroll")
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        for (cid, path, summary) in candidates {
+                            let label = format!("{path}  ({summary})");
+                            if ui.selectable_label(false, label).clicked() {
+                                form.jump_hosts
+                                    .push(JumpHostEntry::Session { session_id: cid });
+                            }
+                        }
+                    });
+            }
+        });
+    }
+
+    // Live chain preview
+    if !form.jump_hosts.is_empty() {
+        let preview_cfg = SessionConfig {
+            jump_hosts: form.jump_hosts.clone(),
+            ..SessionConfig::default()
+        };
+        match tree.resolve_jump_chain(editing_id, &preview_cfg) {
+            Ok(steps) => {
+                let mut parts: Vec<String> = steps
+                    .into_iter()
+                    .map(|s| match s {
+                        ResolvedJumpStep::SessionHop {
+                            label,
+                            host,
+                            port,
+                            username,
+                            ..
+                        } => {
+                            if let Some(u) = username {
+                                format!("{label} ({u}@{host}:{port})")
+                            } else {
+                                format!("{label} ({host}:{port})")
+                            }
+                        }
+                        ResolvedJumpStep::RawSpec(spec) => spec,
+                    })
+                    .collect();
+                let target_label = if form.name.trim().is_empty() {
+                    "target".to_string()
+                } else {
+                    form.name.trim().to_string()
+                };
+                parts.push(target_label);
+                ui.label(
+                    RichText::new(format!("Chain: {}", parts.join(" -> ")))
+                        .small()
+                        .color(Color32::from_rgb(120, 200, 140)),
+                );
+            }
+            Err(e) => {
+                ui.colored_label(
+                    Color32::from_rgb(220, 90, 90),
+                    format!("JumpHost error: {e}"),
+                );
+            }
+        }
     }
 }
 
