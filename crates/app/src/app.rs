@@ -16,6 +16,21 @@ use vaultcrt_core::config::{
     MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward, ResolvedJumpStep, SessionConfig, SessionLogConfig,
     SessionNode, SessionOverride, SessionTree, clamp_font_size, expand_log_template,
 };
+
+/// Decides whether an `egui_dock` tab close request should actually close the tab.
+///
+/// `egui_dock` 0.23 has no option to disable its built-in middle-click-to-close
+/// behaviour, but both the middle-click path and the tab `x` button / tab context-menu
+/// "Close" path funnel through [`TabViewer::on_close`]. `on_tab_button` runs just before
+/// the middle-click check for the same tab, so we record there whether *this* tab title
+/// received a middle click this frame and consult that record in `on_close`.
+///
+/// A middle click on the tab closes it only when the user opted in via
+/// `preferences.middle_click_close_tab`; any other close (the `x` button, the tab
+/// context menu) always proceeds.
+pub fn dock_tab_close_allowed(middle_click_close_tab: bool, closed_by_middle_click: bool) -> bool {
+    !closed_by_middle_click || middle_click_close_tab
+}
 use vaultcrt_core::secrets::OsKeyringStore;
 use vaultcrt_core::traits::{CredentialStore, Emulation, ProtocolKind, Transport};
 use vaultcrt_mcp::{McpServerHandle, TabHandle, TerminalRegistry};
@@ -168,6 +183,7 @@ pub struct VaultCRTApp {
     show_font_dialog: bool,
     font_dialog_family: String,
     font_dialog_size: f32,
+    show_global_settings: bool,
     status_notice: Option<String>,
     events_tx: Sender<ConnEvent>,
     events_rx: Receiver<ConnEvent>,
@@ -272,6 +288,7 @@ impl VaultCRTApp {
             show_font_dialog: false,
             font_dialog_family: default_font_family.unwrap_or_default(),
             font_dialog_size: default_font_size,
+            show_global_settings: false,
             status_notice: mcp_notice.or(load_notice),
             events_tx,
             events_rx,
@@ -830,6 +847,61 @@ impl VaultCRTApp {
         }
         if self.show_font_dialog {
             self.show_terminal_font_modal(ctx);
+        }
+        if self.show_global_settings {
+            self.show_global_settings_dialog(ctx);
+        }
+    }
+
+    /// `Options -> Global Settings...`: application-wide UI preferences, saved immediately.
+    fn show_global_settings_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut changed = None;
+        egui::Window::new("Global Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.heading("Tabs");
+                let mut middle_close = self.tree.preferences.middle_click_close_tab;
+                if ui
+                    .checkbox(
+                        &mut middle_close,
+                        "Close tab on middle-click (scroll wheel)",
+                    )
+                    .on_hover_text(
+                        "When off (default), middle-clicking a tab title never closes the tab. \
+                         The tab's x button, the tab context menu, and Close Tab still work.",
+                    )
+                    .changed()
+                {
+                    changed = Some(middle_close);
+                }
+                ui.label(
+                    RichText::new(
+                        "Off by default so an accidental scroll-wheel click cannot close a session.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if let Some(value) = changed {
+            self.tree.preferences.middle_click_close_tab = value;
+            self.persist(format!(
+                "Middle-click tab close {}",
+                if value { "enabled" } else { "disabled" }
+            ));
+        }
+        if !open || close_clicked {
+            self.show_global_settings = false;
         }
     }
 
@@ -1615,6 +1687,11 @@ impl VaultCRTApp {
                         self.open_font_dialog();
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button("Global Settings...").clicked() {
+                        self.show_global_settings = true;
+                        ui.close();
+                    }
                 });
 
                 ui.menu_button("Session", |ui| {
@@ -1950,6 +2027,8 @@ struct TermTabViewer<'a> {
     pending_split: Option<(Uuid, SplitDir)>,
     pending_new_tab: bool,
     find_bar: &'a FindBarState,
+    middle_click_close_tab: bool,
+    middle_clicked_tabs: Vec<Uuid>,
 }
 
 impl TabViewer for TermTabViewer<'_> {
@@ -2027,7 +2106,17 @@ impl TabViewer for TermTabViewer<'_> {
         }
     }
 
+    fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &egui::Response) {
+        if response.middle_clicked() && !self.middle_clicked_tabs.contains(tab) {
+            self.middle_clicked_tabs.push(*tab);
+        }
+    }
+
     fn on_close(&mut self, tab: &mut Self::Tab) -> egui_dock::tab_viewer::OnCloseResponse {
+        let closed_by_middle_click = self.middle_clicked_tabs.contains(tab);
+        if !dock_tab_close_allowed(self.middle_click_close_tab, closed_by_middle_click) {
+            return egui_dock::tab_viewer::OnCloseResponse::Ignore;
+        }
         self.pending_close.push(*tab);
         egui_dock::tab_viewer::OnCloseResponse::Close
     }
@@ -2140,6 +2229,8 @@ impl eframe::App for VaultCRTApp {
                     pending_split: None,
                     pending_new_tab: false,
                     find_bar: &self.find_bar,
+                    middle_click_close_tab: self.tree.preferences.middle_click_close_tab,
+                    middle_clicked_tabs: Vec::new(),
                 };
                 DockArea::new(&mut self.dock_state)
                     .style(Style::from_egui(ui.style().as_ref()))
@@ -2180,5 +2271,240 @@ impl eframe::App for VaultCRTApp {
 
         let ctx = ui.ctx().clone();
         self.show_modals(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod middle_click_close_tests {
+    use super::*;
+    use egui_dock::tab_viewer::OnCloseResponse;
+
+    #[test]
+    fn decision_logic_respects_setting_and_close_source() {
+        // Middle click with the setting off (default): do not close.
+        assert!(!dock_tab_close_allowed(false, true));
+        // Middle click with the setting on: close.
+        assert!(dock_tab_close_allowed(true, true));
+        // Normal close (x button / tab context menu) always closes.
+        assert!(dock_tab_close_allowed(false, false));
+        assert!(dock_tab_close_allowed(true, false));
+    }
+
+    fn with_viewer<R>(
+        middle_click_close_tab: bool,
+        f: impl FnOnce(&mut TermTabViewer<'_>) -> R,
+    ) -> R {
+        let mut tabs: HashMap<Uuid, SessionTab> = HashMap::new();
+        let mut active_tab = None;
+        let registry = TerminalRegistry::new();
+        let mut font_manager = FontManager::new();
+        let find_bar = FindBarState::default();
+        let mut viewer = TermTabViewer {
+            tabs: &mut tabs,
+            active_tab: &mut active_tab,
+            registry: &registry,
+            scheme_index: 0,
+            font_manager: &mut font_manager,
+            pending_close: Vec::new(),
+            pending_split: None,
+            pending_new_tab: false,
+            find_bar: &find_bar,
+            middle_click_close_tab,
+            middle_clicked_tabs: Vec::new(),
+        };
+        f(&mut viewer)
+    }
+
+    #[test]
+    fn on_close_ignores_middle_click_when_disabled_but_honours_button_close() {
+        with_viewer(false, |viewer| {
+            let middle_tab = Uuid::new_v4();
+            let button_tab = Uuid::new_v4();
+            viewer.middle_clicked_tabs.push(middle_tab);
+
+            assert!(matches!(
+                viewer.on_close(&mut middle_tab.clone()),
+                OnCloseResponse::Ignore
+            ));
+            assert!(viewer.pending_close.is_empty());
+
+            assert!(matches!(
+                viewer.on_close(&mut button_tab.clone()),
+                OnCloseResponse::Close
+            ));
+            assert_eq!(viewer.pending_close, vec![button_tab]);
+        });
+    }
+
+    #[test]
+    fn on_close_allows_middle_click_when_enabled() {
+        with_viewer(true, |viewer| {
+            let tab = Uuid::new_v4();
+            viewer.middle_clicked_tabs.push(tab);
+            assert!(matches!(
+                viewer.on_close(&mut tab.clone()),
+                OnCloseResponse::Close
+            ));
+            assert_eq!(viewer.pending_close, vec![tab]);
+        });
+    }
+
+    /// End-to-end through a real `egui_dock::DockArea` rendered in a headless egui context:
+    /// synthesizes pointer events on the tab title and checks whether the tab survives.
+    struct DockHarness {
+        ctx: egui::Context,
+        dock: DockState<Uuid>,
+        tabs: HashMap<Uuid, SessionTab>,
+        active: Option<Uuid>,
+        registry: TerminalRegistry,
+        fonts: FontManager,
+        find: FindBarState,
+        tab: Uuid,
+        middle_click_close_tab: bool,
+        time: f64,
+    }
+
+    impl DockHarness {
+        fn new(middle_click_close_tab: bool) -> Self {
+            let tab = Uuid::new_v4();
+            Self {
+                ctx: egui::Context::default(),
+                dock: DockState::new(vec![tab, Uuid::new_v4()]),
+                tabs: HashMap::new(),
+                active: Some(tab),
+                registry: TerminalRegistry::new(),
+                fonts: FontManager::new(),
+                find: FindBarState::default(),
+                tab,
+                middle_click_close_tab,
+                time: 0.0,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let Self {
+                ctx,
+                dock,
+                tabs,
+                active,
+                registry,
+                fonts,
+                find,
+                middle_click_close_tab,
+                ..
+            } = self;
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut viewer = TermTabViewer {
+                    tabs,
+                    active_tab: active,
+                    registry,
+                    scheme_index: 0,
+                    font_manager: fonts,
+                    pending_close: Vec::new(),
+                    pending_split: None,
+                    pending_new_tab: false,
+                    find_bar: find,
+                    middle_click_close_tab: *middle_click_close_tab,
+                    middle_clicked_tabs: Vec::new(),
+                };
+                DockArea::new(dock)
+                    .style(Style::from_egui(ui.style().as_ref()))
+                    .show_add_buttons(true)
+                    .show_inside(ui, &mut viewer);
+            });
+            out.textures_delta.clear();
+            out
+        }
+
+        fn tab_count(&self) -> usize {
+            self.dock.iter_all_tabs().count()
+        }
+
+        /// Finds the painted text shape for the first tab's title ("Terminal").
+        fn first_tab_title_center(&mut self) -> egui::Pos2 {
+            let mut found = None;
+            for _ in 0..3 {
+                let out = self.frame(vec![]);
+                for cs in &out.shapes {
+                    if let egui::Shape::Text(t) = &cs.shape
+                        && t.galley.text() == "Terminal"
+                        && found.is_none()
+                    {
+                        found = Some(t.pos + t.galley.size() / 2.0);
+                    }
+                }
+            }
+            found.expect("tab title text painted")
+        }
+
+        fn click(&mut self, pos: egui::Pos2, button: egui::PointerButton) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn dock_middle_click_does_not_close_tab_by_default() {
+        let mut h = DockHarness::new(false);
+        let pos = h.first_tab_title_center();
+        assert_eq!(h.tab_count(), 2);
+        h.click(pos, egui::PointerButton::Middle);
+        assert_eq!(h.tab_count(), 2, "middle click must not close the tab");
+        assert!(h.dock.iter_all_tabs().any(|(_, t)| *t == h.tab));
+    }
+
+    #[test]
+    fn dock_middle_click_closes_tab_when_enabled() {
+        let mut h = DockHarness::new(true);
+        let pos = h.first_tab_title_center();
+        h.click(pos, egui::PointerButton::Middle);
+        assert_eq!(h.tab_count(), 1, "middle click closes when enabled");
+        assert!(!h.dock.iter_all_tabs().any(|(_, t)| *t == h.tab));
+    }
+
+    #[test]
+    fn dock_primary_click_on_close_button_still_closes_when_middle_click_disabled() {
+        let mut h = DockHarness::new(false);
+        let title = h.first_tab_title_center();
+        // The x button sits just to the right of the title; scan rightwards for a spot
+        // where a primary click removes the tab.
+        let before = h.tab_count();
+        let mut closed = false;
+        let mut dx = 4.0;
+        while dx < 80.0 {
+            let pos = title + egui::vec2(dx, 0.0);
+            h.click(pos, egui::PointerButton::Primary);
+            if h.tab_count() < before {
+                closed = true;
+                break;
+            }
+            dx += 2.0;
+        }
+        assert!(
+            closed,
+            "primary click on the tab x button must still close the tab"
+        );
     }
 }

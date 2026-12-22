@@ -573,6 +573,16 @@ impl Default for ButtonBarConfig {
     }
 }
 
+/// Application-wide UI preferences persisted in `sessions.toml` under `[preferences]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppPreferences {
+    /// When `true`, middle-clicking (scroll-wheel button) a tab title closes that tab.
+    /// Defaults to `false` so accidental middle-clicks (common on Linux, where the
+    /// middle button is also used for primary-selection paste) never close a tab.
+    pub middle_click_close_tab: bool,
+}
+
 /// Root persisted configuration file (`sessions.toml`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -580,6 +590,7 @@ pub struct SessionTree {
     pub default_session: SessionConfig,
     pub roots: Vec<SessionNode>,
     pub button_bar: ButtonBarConfig,
+    pub preferences: AppPreferences,
 }
 
 impl SessionTree {
@@ -641,6 +652,7 @@ impl SessionTree {
                 },
             ],
             button_bar: ButtonBarConfig::default(),
+            preferences: AppPreferences::default(),
         }
     }
 
@@ -1221,6 +1233,7 @@ mod tests {
                 }],
             }],
             button_bar: ButtonBarConfig::default(),
+            ..Default::default()
         };
 
         let (name, resolved) = tree.resolve_session(session_id).unwrap();
@@ -1357,6 +1370,7 @@ mod tests {
                 }],
             }],
             button_bar: ButtonBarConfig::default(),
+            ..Default::default()
         };
         let (_, resolved) = tree.resolve_session(session_id).unwrap();
         assert_eq!(
@@ -1692,5 +1706,63 @@ mod tests {
                 session_id: missing_id
             })
         );
+    }
+
+    #[test]
+    fn middle_click_close_tab_defaults_to_false() {
+        assert!(!AppPreferences::default().middle_click_close_tab);
+        assert!(!SessionTree::default().preferences.middle_click_close_tab);
+        assert!(!SessionTree::sample().preferences.middle_click_close_tab);
+    }
+
+    #[test]
+    fn legacy_config_without_preferences_loads_middle_click_close_disabled() {
+        // Config written before the preference existed: no [preferences] table at all.
+        let legacy = r#"
+[default_session]
+protocol = "ssh2"
+host = "example.com"
+port = 22
+username = "admin"
+"#;
+        let tree = SessionTree::from_toml_str(legacy).unwrap();
+        assert!(!tree.preferences.middle_click_close_tab);
+        assert_eq!(tree.default_session.host, "example.com");
+
+        // Empty [preferences] table also falls back to the default.
+        let empty_prefs = SessionTree::from_toml_str("[preferences]\n").unwrap();
+        assert!(!empty_prefs.preferences.middle_click_close_tab);
+
+        // Completely empty file.
+        let empty = SessionTree::from_toml_str("").unwrap();
+        assert!(!empty.preferences.middle_click_close_tab);
+    }
+
+    #[test]
+    fn middle_click_close_tab_round_trips_through_toml() {
+        for value in [true, false] {
+            let mut tree = SessionTree::sample();
+            tree.preferences.middle_click_close_tab = value;
+            let text = tree.to_toml_string().unwrap();
+            assert!(text.contains("[preferences]"), "{text}");
+            assert!(
+                text.contains(&format!("middle_click_close_tab = {value}")),
+                "{text}"
+            );
+            let loaded = SessionTree::from_toml_str(&text).unwrap();
+            assert_eq!(loaded.preferences.middle_click_close_tab, value);
+            assert_eq!(loaded, tree);
+        }
+    }
+
+    #[test]
+    fn middle_click_close_tab_survives_atomic_file_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.toml");
+        let mut tree = SessionTree::sample();
+        tree.preferences.middle_click_close_tab = true;
+        tree.save_to_toml_atomic(&path).unwrap();
+        let loaded = SessionTree::load_from_toml(&path).unwrap();
+        assert!(loaded.preferences.middle_click_close_tab);
     }
 }
