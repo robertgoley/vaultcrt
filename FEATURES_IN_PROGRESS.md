@@ -52,6 +52,8 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 
 ---
 
+- [x] **SFTP Panel Width Creep Fix**: The right-docked SFTP panel (`crates/app/src/sftp_panel.rs`) no longer grows on every repaint. Root cause: the Download row sized its text field as `available_width - 80`, which was ~3 px less than the Download button plus spacing needed, so the row overflowed the panel; a resizable `egui::Panel` stores the size its contents ended up with, so each repaint (e.g. while scrolling) widened the panel by ~3 px until it filled the window. The panel contents are now drawn in a child `Ui` pinned and clipped to the space the panel allotted, so content can never change the panel width; only dragging the edge does. The SSH tab, path, Upload, and Download rows lay out their trailing button right-to-left so they fit exactly at any width, and the listing uses `ScrollArea::both` so long names scroll horizontally instead of widening the panel. Headless multi-frame regression tests render the connected panel with wheel events and check that the width stays put, and that an edge drag still resizes it.
+
 ## In Progress
 
 _None currently active — pick any item from the backlog below._

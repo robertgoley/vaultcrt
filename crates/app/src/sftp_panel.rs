@@ -205,6 +205,28 @@ impl SftpPanelState {
         ssh_tabs: &[(Uuid, String)],
         active_tab: Option<Uuid>,
     ) -> Option<SftpAction> {
+        // Draw into a child `Ui` pinned to the space the panel allotted us, and reserve
+        // exactly that space in the parent. A resizable `egui::Panel` stores the size its
+        // contents ended up with, so any row that is a few pixels too wide would otherwise
+        // widen the panel a little on every repaint (e.g. while scrolling) until it swallowed
+        // the window. Overflowing content is clipped instead.
+        let allotted = ui.available_rect_before_wrap();
+        ui.allocate_rect(allotted, egui::Sense::hover());
+        let mut content_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(allotted)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        content_ui.set_clip_rect(allotted.intersect(ui.clip_rect()));
+        self.show_contents(&mut content_ui, ssh_tabs, active_tab)
+    }
+
+    fn show_contents(
+        &mut self,
+        ui: &mut Ui,
+        ssh_tabs: &[(Uuid, String)],
+        active_tab: Option<Uuid>,
+    ) -> Option<SftpAction> {
         let mut action = None;
         let connected = self.session.is_some();
 
@@ -246,30 +268,39 @@ impl SftpPanelState {
                     .and_then(|id| ssh_tabs.iter().find(|(tid, _)| *tid == id))
                     .map(|(_, t)| t.as_str())
                     .unwrap_or("(select tab)");
-                egui::ComboBox::from_id_salt("sftp_ssh_tab_picker")
-                    .selected_text(current_label)
-                    .width((ui.available_width() - 95.0).max(120.0))
-                    .show_ui(ui, |ui| {
-                        for (tid, title) in ssh_tabs {
-                            ui.selectable_value(&mut self.selected_connect_tab, Some(*tid), title);
-                        }
-                    });
                 let target_tab = self.selected_connect_tab;
-                let btn_label = if connected && self.tab_id == target_tab {
-                    "Reconnect"
-                } else {
-                    "Connect"
-                };
-                if ui
-                    .add_enabled(
-                        !self.busy && target_tab.is_some(),
-                        egui::Button::new(btn_label),
-                    )
-                    .clicked()
-                    && let Some(tid) = target_tab
-                {
-                    action = Some(SftpAction::ConnectTab(tid));
-                }
+                // Trailing controls are laid out right-to-left so the row fits the panel width
+                // exactly instead of relying on guessed pixel reservations.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_label = if connected && self.tab_id == target_tab {
+                        "Reconnect"
+                    } else {
+                        "Connect"
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.busy && target_tab.is_some(),
+                            egui::Button::new(btn_label),
+                        )
+                        .clicked()
+                        && let Some(tid) = target_tab
+                    {
+                        action = Some(SftpAction::ConnectTab(tid));
+                    }
+                    let combo_width = ui.available_width();
+                    egui::ComboBox::from_id_salt("sftp_ssh_tab_picker")
+                        .selected_text(current_label)
+                        .width(combo_width)
+                        .show_ui(ui, |ui| {
+                            for (tid, title) in ssh_tabs {
+                                ui.selectable_value(
+                                    &mut self.selected_connect_tab,
+                                    Some(*tid),
+                                    title,
+                                );
+                            }
+                        });
+                });
             }
         });
         ui.separator();
@@ -295,14 +326,20 @@ impl SftpPanelState {
             {
                 action = Some(SftpAction::Refresh);
             }
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.path_input)
-                    .desired_width((ui.available_width() - 42.0).max(100.0)),
-            );
-            let go = ui
-                .add_enabled(connected && !self.busy, egui::Button::new("Go"))
-                .clicked()
-                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            let (resp, go_clicked) = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let go_clicked = ui
+                        .add_enabled(connected && !self.busy, egui::Button::new("Go"))
+                        .clicked();
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.path_input)
+                            .desired_width(ui.available_width()),
+                    );
+                    (resp, go_clicked)
+                })
+                .inner;
+            let go =
+                go_clicked || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if go && connected && !self.busy {
                 let target = self.path_input.trim().to_string();
                 if !target.is_empty() {
@@ -314,19 +351,23 @@ impl SftpPanelState {
         // Upload row (fits comfortably at default 460px panel width)
         ui.horizontal(|ui| {
             ui.label("Upload file:");
-            let w = (ui.available_width() - 68.0).max(100.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.upload_local_input)
-                    .hint_text("/local/path/to/file")
-                    .desired_width(w),
-            );
-            if ui
-                .add_enabled(
-                    connected && !self.busy && !self.upload_local_input.trim().is_empty(),
-                    egui::Button::new("Upload"),
-                )
-                .clicked()
-            {
+            let upload_clicked = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let clicked = ui
+                        .add_enabled(
+                            connected && !self.busy && !self.upload_local_input.trim().is_empty(),
+                            egui::Button::new("Upload"),
+                        )
+                        .clicked();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.upload_local_input)
+                            .hint_text("/local/path/to/file")
+                            .desired_width(ui.available_width()),
+                    );
+                    clicked
+                })
+                .inner;
+            if upload_clicked {
                 let local = expand_local_path(&self.upload_local_input);
                 if let Some(fname) = local.file_name().map(|n| n.to_string_lossy().to_string()) {
                     let remote = remote_join(&self.current_path, &fname);
@@ -341,24 +382,27 @@ impl SftpPanelState {
         // Download row
         ui.horizontal(|ui| {
             ui.label("Download to:");
-            let w = (ui.available_width() - 80.0).max(100.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.download_local_input)
-                    .hint_text("/local/download/dir")
-                    .desired_width(w),
-            );
             let selected_file = self
                 .selected_entry()
                 .filter(|e| !e.is_dir)
                 .map(|e| e.name.clone());
-            if ui
-                .add_enabled(
-                    connected && !self.busy && selected_file.is_some(),
-                    egui::Button::new("Download"),
-                )
-                .clicked()
-                && let Some(fname) = selected_file
-            {
+            let download_clicked = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let clicked = ui
+                        .add_enabled(
+                            connected && !self.busy && selected_file.is_some(),
+                            egui::Button::new("Download"),
+                        )
+                        .clicked();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.download_local_input)
+                            .hint_text("/local/download/dir")
+                            .desired_width(ui.available_width()),
+                    );
+                    clicked
+                })
+                .inner;
+            if download_clicked && let Some(fname) = selected_file {
                 let remote = remote_join(&self.current_path, &fname);
                 let local = expand_local_path(&self.download_local_input).join(&fname);
                 action = Some(SftpAction::Download {
@@ -455,107 +499,111 @@ impl SftpPanelState {
         let mut ctx_delete: Option<String> = None;
         let can_go_up = connected && self.current_path != "/";
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("sftp_entries_grid")
-                .num_columns(4)
-                .spacing([14.0, 4.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    if ui
-                        .button(self.header_label("Name", SortKey::Name))
-                        .clicked()
-                    {
-                        sort_click = Some(SortKey::Name);
-                    }
-                    if ui
-                        .button(self.header_label("Size", SortKey::Size))
-                        .clicked()
-                    {
-                        sort_click = Some(SortKey::Size);
-                    }
-                    ui.label(RichText::new("Permissions").strong());
-                    if ui
-                        .button(self.header_label("Modified", SortKey::Modified))
-                        .clicked()
-                    {
-                        sort_click = Some(SortKey::Modified);
-                    }
-                    ui.end_row();
-
-                    if can_go_up {
-                        let up_resp = ui.selectable_label(false, "../");
-                        if up_resp.double_clicked() && !self.busy {
-                            nav_dir = Some(remote_parent(&self.current_path));
+        // `both` lets long file names scroll horizontally inside the listing rather than
+        // widening it past the panel.
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("sftp_entries_grid")
+                    .num_columns(4)
+                    .spacing([14.0, 4.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        if ui
+                            .button(self.header_label("Name", SortKey::Name))
+                            .clicked()
+                        {
+                            sort_click = Some(SortKey::Name);
                         }
-                        ui.label("-");
-                        ui.monospace("d--------");
-                        ui.label("");
+                        if ui
+                            .button(self.header_label("Size", SortKey::Size))
+                            .clicked()
+                        {
+                            sort_click = Some(SortKey::Size);
+                        }
+                        ui.label(RichText::new("Permissions").strong());
+                        if ui
+                            .button(self.header_label("Modified", SortKey::Modified))
+                            .clicked()
+                        {
+                            sort_click = Some(SortKey::Modified);
+                        }
                         ui.end_row();
-                    }
 
-                    for entry in &self.entries {
-                        if !self.show_hidden && entry.is_hidden() {
-                            continue;
+                        if can_go_up {
+                            let up_resp = ui.selectable_label(false, "../");
+                            if up_resp.double_clicked() && !self.busy {
+                                nav_dir = Some(remote_parent(&self.current_path));
+                            }
+                            ui.label("-");
+                            ui.monospace("d--------");
+                            ui.label("");
+                            ui.end_row();
                         }
-                        let is_selected = self.selected.as_deref() == Some(entry.name.as_str());
-                        let display = if entry.is_dir {
-                            format!("{}/", entry.name)
-                        } else {
-                            entry.name.clone()
-                        };
-                        let resp = ui.selectable_label(is_selected, display);
-                        if resp.clicked() {
-                            select_name = Some(entry.name.clone());
-                        }
-                        if resp.double_clicked() && entry.is_dir && connected && !self.busy {
-                            nav_dir = Some(remote_join(&self.current_path, &entry.name));
-                        }
-                        let entry_name = entry.name.clone();
-                        let entry_is_dir = entry.is_dir;
-                        let current_path = self.current_path.clone();
-                        let download_dir = self.download_local_input.clone();
-                        resp.context_menu(|ui| {
-                            if entry_is_dir {
-                                if ui.button("Open Folder").clicked() {
-                                    nav_dir = Some(remote_join(&current_path, &entry_name));
+
+                        for entry in &self.entries {
+                            if !self.show_hidden && entry.is_hidden() {
+                                continue;
+                            }
+                            let is_selected = self.selected.as_deref() == Some(entry.name.as_str());
+                            let display = if entry.is_dir {
+                                format!("{}/", entry.name)
+                            } else {
+                                entry.name.clone()
+                            };
+                            let resp = ui.selectable_label(is_selected, display);
+                            if resp.clicked() {
+                                select_name = Some(entry.name.clone());
+                            }
+                            if resp.double_clicked() && entry.is_dir && connected && !self.busy {
+                                nav_dir = Some(remote_join(&self.current_path, &entry.name));
+                            }
+                            let entry_name = entry.name.clone();
+                            let entry_is_dir = entry.is_dir;
+                            let current_path = self.current_path.clone();
+                            let download_dir = self.download_local_input.clone();
+                            resp.context_menu(|ui| {
+                                if entry_is_dir {
+                                    if ui.button("Open Folder").clicked() {
+                                        nav_dir = Some(remote_join(&current_path, &entry_name));
+                                        ui.close();
+                                    }
+                                } else if ui.button("Download").clicked() {
+                                    let remote = remote_join(&current_path, &entry_name);
+                                    let local = expand_local_path(&download_dir).join(&entry_name);
+                                    ctx_action = Some(SftpAction::Download {
+                                        remote_path: remote,
+                                        local_path: local,
+                                    });
                                     ui.close();
                                 }
-                            } else if ui.button("Download").clicked() {
-                                let remote = remote_join(&current_path, &entry_name);
-                                let local = expand_local_path(&download_dir).join(&entry_name);
-                                ctx_action = Some(SftpAction::Download {
-                                    remote_path: remote,
-                                    local_path: local,
-                                });
-                                ui.close();
-                            }
-                            if ui.button("Select for Rename").clicked() {
-                                select_name = Some(entry_name.clone());
-                                ui.close();
-                            }
-                            if ui.button("Delete...").clicked() {
-                                select_name = Some(entry_name.clone());
-                                ctx_delete = Some(entry_name.clone());
-                                ui.close();
-                            }
-                        });
+                                if ui.button("Select for Rename").clicked() {
+                                    select_name = Some(entry_name.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Delete...").clicked() {
+                                    select_name = Some(entry_name.clone());
+                                    ctx_delete = Some(entry_name.clone());
+                                    ui.close();
+                                }
+                            });
 
-                        ui.label(if entry.is_dir {
-                            "-".to_string()
-                        } else {
-                            human_size(entry.size)
-                        });
-                        ui.monospace(
-                            entry
-                                .mode
-                                .map(mode_string)
-                                .unwrap_or_else(|| "---------".into()),
-                        );
-                        ui.label(entry.modified.map(format_time).unwrap_or_default());
-                        ui.end_row();
-                    }
-                });
-        });
+                            ui.label(if entry.is_dir {
+                                "-".to_string()
+                            } else {
+                                human_size(entry.size)
+                            });
+                            ui.monospace(
+                                entry
+                                    .mode
+                                    .map(mode_string)
+                                    .unwrap_or_else(|| "---------".into()),
+                            );
+                            ui.label(entry.modified.map(format_time).unwrap_or_default());
+                            ui.end_row();
+                        }
+                    });
+            });
 
         if let Some(k) = sort_click {
             self.toggle_sort(k);
@@ -677,5 +725,182 @@ mod tests {
             expand_local_path("/tmp/foo.txt"),
             PathBuf::from("/tmp/foo.txt")
         );
+    }
+
+    /// Minimal in-memory SFTP server so the panel can be rendered in its connected state.
+    async fn dummy_session() -> Arc<SftpSession> {
+        struct H;
+        impl russh_sftp::server::Handler for H {
+            type Error = russh_sftp::protocol::StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                russh_sftp::protocol::StatusCode::OpUnsupported
+            }
+        }
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(russh_sftp::server::run(server, H));
+        Arc::new(SftpSession::new(client).await.unwrap())
+    }
+
+    const SCREEN: egui::Vec2 = egui::Vec2::new(1400.0, 800.0);
+
+    /// Headless harness rendering the SFTP panel in a right `egui::Panel`, exactly as `app.rs` does.
+    struct PanelHarness {
+        ctx: egui::Context,
+        state: SftpPanelState,
+        tabs: Vec<(Uuid, String)>,
+        tab: Uuid,
+        time: f64,
+        panel_rect: egui::Rect,
+    }
+
+    impl PanelHarness {
+        async fn connected() -> Self {
+            let mut state = SftpPanelState::default();
+            let tab = Uuid::new_v4();
+            state.tab_id = Some(tab);
+            state.tab_title = "prod".into();
+            state.session = Some(dummy_session().await);
+            let entries: Vec<FileEntry> = (0..80)
+                .map(|i| FileEntry {
+                    name: if i == 3 {
+                        format!("a-very-long-file-name-that-is-wider-than-the-panel-{i:03}.txt")
+                    } else {
+                        format!("file-number-{i:03}.txt")
+                    },
+                    is_dir: i % 10 == 0,
+                    is_symlink: false,
+                    size: 1234,
+                    modified: Some(1_700_000_000),
+                    mode: Some(0o644),
+                    link_target: None,
+                })
+                .collect();
+            state.set_listing("/home/robert/some/longish/path".into(), entries);
+            Self {
+                ctx: egui::Context::default(),
+                state,
+                tabs: vec![(tab, "prod".to_string())],
+                tab,
+                time: 0.0,
+                panel_rect: egui::Rect::NOTHING,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> f32 {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let Self {
+                ctx,
+                state,
+                tabs,
+                tab,
+                panel_rect,
+                ..
+            } = self;
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = egui::Panel::right("sftp_panel")
+                    .default_size(460.0)
+                    .resizable(true)
+                    .show(ui, |ui| {
+                        state.show(ui, tabs, Some(*tab));
+                    });
+                *panel_rect = r.response.rect;
+                egui::CentralPanel::default().show(ui, |_| {});
+            });
+            out.textures_delta.clear();
+            self.panel_rect.width()
+        }
+
+        fn wheel(&mut self, pointer: egui::Pos2) -> f32 {
+            self.frame(vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -1.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ])
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_panel_width_stays_stable_while_scrolling() {
+        let mut h = PanelHarness::connected().await;
+        for _ in 0..5 {
+            h.frame(vec![]);
+        }
+        let initial = h.panel_rect.width();
+        assert!(
+            (initial - 460.0).abs() < 1.0,
+            "unexpected initial width {initial}"
+        );
+
+        // Scroll repeatedly over the file listing and over the toolbar rows.
+        let listing = egui::pos2(SCREEN.x - 200.0, 500.0);
+        let toolbar = egui::pos2(SCREEN.x - 200.0, 110.0);
+        let mut widths = Vec::new();
+        for i in 0..300 {
+            let p = if i % 2 == 0 { listing } else { toolbar };
+            widths.push(h.wheel(p));
+        }
+        for _ in 0..20 {
+            widths.push(h.frame(vec![]));
+        }
+        for (i, w) in widths.iter().enumerate() {
+            assert!(
+                (w - initial).abs() < 0.5,
+                "panel width changed without a resize drag: frame {i} width {w}, initial {initial}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_panel_width_follows_edge_drag_and_then_stays_put() {
+        let mut h = PanelHarness::connected().await;
+        for _ in 0..5 {
+            h.frame(vec![]);
+        }
+        let initial = h.panel_rect.width();
+        let edge_x = h.panel_rect.left();
+        let y = 400.0;
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(edge_x, y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(egui::pos2(edge_x, y))]);
+        h.frame(vec![button(true)]);
+        for step in 1..=10 {
+            h.frame(vec![egui::Event::PointerMoved(egui::pos2(
+                edge_x - 8.0 * step as f32,
+                y,
+            ))]);
+        }
+        h.frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(edge_x - 80.0, y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let dragged = h.frame(vec![]);
+        assert!(
+            dragged > initial + 60.0,
+            "dragging the edge left should widen the panel: {initial} -> {dragged}"
+        );
+        for _ in 0..100 {
+            let w = h.wheel(egui::pos2(SCREEN.x - 200.0, 500.0));
+            assert!(
+                (w - dragged).abs() < 0.5,
+                "panel drifted after drag: {dragged} -> {w}"
+            );
+        }
     }
 }
