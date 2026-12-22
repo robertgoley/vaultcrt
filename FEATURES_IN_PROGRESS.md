@@ -96,16 +96,32 @@ _None currently active — pick any item from the backlog below._
   - Keymap overrides persist and dispatch correctly in `TermView`.
 - **How to Verify:** Unit tests for `Default` save/reload and keymap dispatch; `cargo check`/`clippy`/`test --workspace`.
 
-### 7. SecureCRT `.ini` Session Importer
-- **Goal:** Import existing SecureCRT session `.ini` files and folder trees into VaultCRT's `SessionTree` (mapping Protocol, Hostname, Port, Username, Emulation, Identity file, Port Forwards, and Log Filename).
-- **Crates/Files to Touch:** `crates/core/src/` (new `import_securecrt.rs`), `crates/app/src/app.rs` (`File -> Import SecureCRT Sessions...`).
-- **Interfaces/Constraints:** Read-only on source `.ini` files; handle UTF-8 BOM and Windows CRLF cleanly; never import plaintext passwords silently (warn/skip or map to `CredentialStore`).
+### 7. Extensible Profile Import (`File -> Import Profiles...`)
+- **Goal:** Provide a unified, extensible profile import framework behind a `ProfileImporter` trait so multiple external terminal/SSH profile formats plug in cleanly with a shared preview/dry-run report, target subfolder picker, and non-destructive merge into `SessionTree`.
+- **Import Types (Phase 1):**
+  - **Type 1 — SecureCRT Profiles:** Import SecureCRT's `Config/Sessions/` `.ini` folder tree + `Global.ini` (and optional single-file `.xml` export). Parses `S:` / `D:` / `Z:` typed INI lines (handling UTF-8 BOM, CRLF, and ignoring `__FolderData__.ini`), preserves nested folders and `Default.ini` inheritance, maps SSH2/Telnet/Raw, hostname, port, username, identity key paths, `Firewall Name` / `Session:` dependent-session JumpHosts into VaultCRT's `JumpHostEntry::Session` references, `-L`/`-R`/`-D` port forwards, terminal emulation, font/scrollback, and log templates. Skips proprietary encrypted `Password V2` blobs with explicit warnings in the import report.
+  - **Type 2 — OpenSSH `ssh_config` (`~/.ssh/config` + `Include`):** Import concrete `Host` aliases as native saved VaultCRT SSH2 sessions, preserving `HostName`, `Port`, `User`, `IdentityFile`, `LocalForward`, `RemoteForward`, and `DynamicForward`, and converting `ProxyJump` references to other imported aliases into native `JumpHostEntry::Session` references (leaving external specs as `JumpHostEntry::Spec`).
+  - **Future Extensibility:** Trait-based registry designed so PuTTY, MobaXterm, Tabby, etc. can be added as new `ProfileImporter` implementations without changing the import modal.
+- **Crates/Files to Touch:** `crates/core/src/import/` (`mod.rs` with `ProfileImporter` trait & `ImportReport`, `securecrt.rs`, `ssh_config.rs`), `crates/net/src/ssh_config.rs` (reuse/share parser as needed), `crates/app/src/import_dialog.rs`, `crates/app/src/app.rs` (`File -> Import Profiles...`).
+- **Interfaces/Constraints:** Strictly read-only on source files; never decrypt proprietary password blobs or silently overwrite existing sessions; pure Rust (no extra C/system library dependencies).
 - **Acceptance Criteria:**
-  - Parses SecureCRT `S:` / `D:` / `Z:` typed INI lines and directory hierarchy into `SessionNode::Folder` / `SessionNode::Session`.
-  - Merges imported folder under root without clobbering existing sessions.
-- **How to Verify:** Unit tests with realistic fixture `.ini` files covering SSH2, Telnet, port forwards, and log templates; `cargo check`/`clippy`/`test --workspace`.
+  - `File -> Import Profiles...` opens a modal where the user selects an import type (SecureCRT or OpenSSH `ssh_config`), picks a source path and optional target subfolder, reviews a dry-run preview (imported count, resolved session JumpHosts, skipped items, warnings), and confirms non-destructive merge.
+  - Both SecureCRT `.ini` trees and OpenSSH `ssh_config` files (including `ProxyJump` alias chaining) round-trip cleanly into `sessions.toml`.
+- **How to Verify:** Fixture-based unit tests for both SecureCRT (`.ini` + `Global.ini` + `Password V2` warning + `Session:` JumpHost) and OpenSSH `ssh_config` (`Include`, `ProxyJump` -> `JumpHostEntry::Session`, `-L`/`-R`/`-D` forwards); `cargo check`/`clippy`/`test --workspace`.
 
-### 8. OpenBao `CredentialStore` Backend (Tiers 1–3)
+### 8. Extensible Profile Export (`File -> Export Profiles...`)
+- **Goal:** Provide a unified, extensible profile export framework behind a `ProfileExporter` trait allowing users to export all sessions, a specific folder, or selected sessions with a dry-run preview and conflict-safe file output.
+- **Export Types (Phase 1):**
+  - **Type 1 — OpenSSH `ssh_config` format:** Export SSH2 sessions as clean, idiomatic OpenSSH `Host` blocks (`HostName`, `Port`, `User`, `IdentityFile`, `LocalForward`, `RemoteForward`, `DynamicForward`, and `ProxyJump` mapping VaultCRT's `JumpHostEntry::Session` references to their exported `Host` aliases while preserving `JumpHostEntry::Spec` entries). Non-SSH sessions (Telnet/Raw/Local) are cleanly skipped and listed in the export summary.
+  - **Future Extensibility:** Trait-based registry allowing future exporters (e.g., VaultCRT portable bundle, JSON/CSV inventory) without changing the export modal.
+- **Crates/Files to Touch:** `crates/core/src/export/` (`mod.rs` with `ProfileExporter` trait & `ExportReport`, `ssh_config.rs`), `crates/app/src/export_dialog.rs`, `crates/app/src/app.rs` (`File -> Export Profiles...`, plus optional Session Manager folder/session right-click `Export...`).
+- **Interfaces/Constraints:** Never export secrets/passwords into `ssh_config`; sanitize duplicate/unsafe `Host` alias names deterministically; write output atomically (or preview/copy to clipboard) without clobbering existing files unless confirmed.
+- **Acceptance Criteria:**
+  - `File -> Export Profiles...` lets the user pick scope (All / Folder / Selected), format (OpenSSH `ssh_config`), inspect the generated preview and warnings, and write atomically to a destination file.
+  - Exported `ssh_config` parses back cleanly through VaultCRT's `ssh_config` parser and preserves multi-hop `ProxyJump` chains and port forwards.
+- **How to Verify:** Unit tests exporting nested folders with session-referenced JumpHosts + `-L`/`-R`/`-D` forwards and re-parsing the output with `vaultcrt_net::ssh_config`; `cargo check`/`clippy`/`test --workspace`.
+
+### 9. OpenBao `CredentialStore` Backend (Tiers 1–3)
 - **Goal:** Implement the optional OpenBao credential backend behind `vaultcrt_core::traits::CredentialStore` for `openbao://mount/path#field` references.
 - **Crates/Files to Touch:** `crates/core/src/traits.rs` (already defines `OpenBaoRef` & `CredentialStore`), new `crates/net/src/openbao.rs` (or `crates/core/src/openbao.rs` behind an optional feature), `crates/app/src/app.rs` (settings & token auth).
 - **Interfaces/Constraints:** Tier 1: KV v2 static secret read with Token/AppRole auth; Tier 2: OIDC/LDAP interactive login & token renewal; Tier 3: SSH secrets engine (signed client certificates / OTP). Never log tokens or fetched secrets; zeroize in memory.
