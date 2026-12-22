@@ -574,13 +574,28 @@ impl Default for ButtonBarConfig {
 }
 
 /// Application-wide UI preferences persisted in `sessions.toml` under `[preferences]`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
     /// When `true`, middle-clicking (scroll-wheel button) a tab title closes that tab.
     /// Defaults to `false` so accidental middle-clicks (common on Linux, where the
     /// middle button is also used for primary-selection paste) never close a tab.
     pub middle_click_close_tab: bool,
+    /// When `true` (default), closing the whole VaultCRT application (window close
+    /// button, `File -> Quit`, or the `Ctrl+Q` quit shortcut) first asks for
+    /// confirmation. Set to `false` via the prompt's "Don't ask again" checkbox or
+    /// `Options -> Global Settings...` to close immediately.
+    #[serde(default = "default_true")]
+    pub confirm_app_close: bool,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            middle_click_close_tab: false,
+            confirm_app_close: true,
+        }
+    }
 }
 
 /// Root persisted configuration file (`sessions.toml`).
@@ -1764,5 +1779,67 @@ username = "admin"
         tree.save_to_toml_atomic(&path).unwrap();
         let loaded = SessionTree::load_from_toml(&path).unwrap();
         assert!(loaded.preferences.middle_click_close_tab);
+    }
+}
+
+#[cfg(test)]
+mod confirm_app_close_tests {
+    use super::*;
+
+    #[test]
+    fn confirm_app_close_defaults_to_true() {
+        assert!(AppPreferences::default().confirm_app_close);
+        assert!(SessionTree::default().preferences.confirm_app_close);
+        assert!(SessionTree::sample().preferences.confirm_app_close);
+    }
+
+    #[test]
+    fn legacy_config_without_confirm_app_close_keeps_confirmation_enabled() {
+        // No [preferences] table at all.
+        let legacy =
+            SessionTree::from_toml_str("[default_session]\nhost = \"example.com\"\n").unwrap();
+        assert!(legacy.preferences.confirm_app_close);
+
+        // [preferences] written by an older version that only knew middle_click_close_tab.
+        let older =
+            SessionTree::from_toml_str("[preferences]\nmiddle_click_close_tab = true\n").unwrap();
+        assert!(older.preferences.confirm_app_close);
+        assert!(older.preferences.middle_click_close_tab);
+
+        assert!(
+            SessionTree::from_toml_str("")
+                .unwrap()
+                .preferences
+                .confirm_app_close
+        );
+    }
+
+    #[test]
+    fn confirm_app_close_round_trips_through_toml_independently() {
+        for value in [true, false] {
+            let mut tree = SessionTree::sample();
+            tree.preferences.confirm_app_close = value;
+            tree.preferences.middle_click_close_tab = true;
+            let text = tree.to_toml_string().unwrap();
+            assert!(
+                text.contains(&format!("confirm_app_close = {value}")),
+                "{text}"
+            );
+            let loaded = SessionTree::from_toml_str(&text).unwrap();
+            assert_eq!(loaded.preferences.confirm_app_close, value);
+            assert!(loaded.preferences.middle_click_close_tab);
+            assert_eq!(loaded, tree);
+        }
+    }
+
+    #[test]
+    fn confirm_app_close_survives_atomic_file_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.toml");
+        let mut tree = SessionTree::sample();
+        tree.preferences.confirm_app_close = false;
+        tree.save_to_toml_atomic(&path).unwrap();
+        let loaded = SessionTree::load_from_toml(&path).unwrap();
+        assert!(!loaded.preferences.confirm_app_close);
     }
 }

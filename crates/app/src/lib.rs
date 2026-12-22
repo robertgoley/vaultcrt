@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod button_bar;
+pub mod close_confirm;
 pub mod command_window;
 pub mod find_bar;
 pub mod fonts;

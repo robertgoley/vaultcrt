@@ -189,6 +189,7 @@ pub struct VaultCRTApp {
     events_rx: Receiver<ConnEvent>,
     host_key_queue: VecDeque<PendingHostKey>,
     credential_queue: VecDeque<PendingCredential>,
+    close_confirm: crate::close_confirm::CloseConfirmState,
 }
 
 fn known_hosts_path(config_dir: &std::path::Path) -> PathBuf {
@@ -294,6 +295,7 @@ impl VaultCRTApp {
             events_rx,
             host_key_queue: VecDeque::new(),
             credential_queue: VecDeque::new(),
+            close_confirm: crate::close_confirm::CloseConfirmState::default(),
         };
 
         // Launch cleanly into a working Local Shell (or Mock Terminal if --mock was passed).
@@ -851,6 +853,7 @@ impl VaultCRTApp {
         if self.show_global_settings {
             self.show_global_settings_dialog(ctx);
         }
+        self.show_app_close_confirm(ctx);
     }
 
     /// `Options -> Global Settings...`: application-wide UI preferences, saved immediately.
@@ -858,6 +861,7 @@ impl VaultCRTApp {
         let mut open = true;
         let mut close_clicked = false;
         let mut changed = None;
+        let mut confirm_changed = None;
         egui::Window::new("Global Settings")
             .open(&mut open)
             .collapsible(false)
@@ -887,6 +891,18 @@ impl VaultCRTApp {
                     .weak(),
                 );
                 ui.separator();
+                ui.heading("Closing");
+                let mut confirm_close = self.tree.preferences.confirm_app_close;
+                if ui
+                    .checkbox(&mut confirm_close, "Confirm before closing VaultCRT")
+                    .on_hover_text(
+                        "When on (default), closing the window, File -> Quit, or Ctrl+Q asks                          for confirmation first and shows how many sessions are connected.",
+                    )
+                    .changed()
+                {
+                    confirm_changed = Some(confirm_close);
+                }
+                ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Close").clicked() {
                         close_clicked = true;
@@ -897,6 +913,13 @@ impl VaultCRTApp {
             self.tree.preferences.middle_click_close_tab = value;
             self.persist(format!(
                 "Middle-click tab close {}",
+                if value { "enabled" } else { "disabled" }
+            ));
+        }
+        if let Some(value) = confirm_changed {
+            self.tree.preferences.confirm_app_close = value;
+            self.persist(format!(
+                "Close confirmation {}",
                 if value { "enabled" } else { "disabled" }
             ));
         }
@@ -2126,7 +2149,58 @@ impl TabViewer for TermTabViewer<'_> {
     }
 }
 
+impl VaultCRTApp {
+    /// Intercepts a request to close the whole application (window close button / OS
+    /// close, `File -> Quit`, or the `Ctrl+Q` quit shortcut) and opens the confirmation
+    /// prompt unless confirmation is disabled or the user already confirmed.
+    ///
+    /// Runs from [`eframe::App::logic`], which eframe calls every frame, including when
+    /// the window is minimized or hidden and `ui` is skipped.
+    fn handle_app_close_request(&mut self, ctx: &egui::Context) {
+        use crate::close_confirm::CloseRequestAction;
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let connected = self
+            .tabs
+            .values()
+            .filter(|t| t.transport.is_connected())
+            .count();
+        let confirm = self.tree.preferences.confirm_app_close;
+        if self.close_confirm.on_close_requested(confirm, connected) == CloseRequestAction::Prompt {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // Make sure the prompt can be drawn even if the window is hidden/minimized.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Draws the "Close VaultCRT?" modal while it is open and applies the user's choice.
+    fn show_app_close_confirm(&mut self, ctx: &egui::Context) {
+        use crate::close_confirm::ClosePromptChoice;
+        if !self.close_confirm.is_prompt_open() {
+            return;
+        }
+        match crate::close_confirm::show_close_confirm_modal(ctx, &mut self.close_confirm) {
+            Some(ClosePromptChoice::Confirm) => {
+                if self.close_confirm.confirm() {
+                    self.tree.preferences.confirm_app_close = false;
+                    self.persist("Close confirmation disabled".into());
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(ClosePromptChoice::Cancel) => self.close_confirm.cancel(),
+            None => {}
+        }
+    }
+}
+
 impl eframe::App for VaultCRTApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_app_close_request(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events();
 
