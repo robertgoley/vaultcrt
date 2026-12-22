@@ -283,6 +283,9 @@ pub async fn upload_file(
     let n = tokio::io::copy(&mut src, &mut dst)
         .await
         .map_err(|e| format!("upload {remote_path}: {e}"))?;
+    tokio::io::AsyncWriteExt::shutdown(&mut dst)
+        .await
+        .map_err(|e| format!("close remote {remote_path}: {e}"))?;
     Ok(n)
 }
 
@@ -309,6 +312,9 @@ pub async fn download_file(
     let n = tokio::io::copy(&mut src, &mut dst)
         .await
         .map_err(|e| format!("download {remote_path}: {e}"))?;
+    tokio::io::AsyncWriteExt::flush(&mut dst)
+        .await
+        .map_err(|e| format!("flush local {}: {e}", local_path.display()))?;
     Ok(n)
 }
 #[cfg(test)]

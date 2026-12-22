@@ -103,6 +103,7 @@ enum ConnEvent {
         session: Arc<russh_sftp::client::SftpSession>,
         path: String,
         entries: Vec<vaultcrt_net::sftp::entry::FileEntry>,
+        initial_error: Option<String>,
     },
     SftpListed {
         path: String,
@@ -668,6 +669,16 @@ impl VaultCRTApp {
                     for fid in to_start {
                         self.start_managed_forward(fid);
                     }
+                    if self.show_sftp_panel
+                        && self.sftp_panel.session.is_none()
+                        && !self.sftp_panel.busy
+                        && self
+                            .tabs
+                            .get(&tab_id)
+                            .is_some_and(|t| t.ssh_client.is_some())
+                    {
+                        self.open_sftp_for_tab(tab_id);
+                    }
                 }
                 ConnEvent::ForwardStarted {
                     forward_id,
@@ -716,17 +727,22 @@ impl VaultCRTApp {
                     session,
                     path,
                     entries,
+                    initial_error,
                 } => {
                     if self.sftp_panel.tab_id == Some(tab_id) {
-                        self.sftp_panel.session = Some(session);
-                        self.sftp_panel.set_listing(path, entries);
+                        if let Some(err) = initial_error {
+                            self.sftp_panel.set_session_with_error(session, path, err);
+                        } else {
+                            self.sftp_panel.session = Some(session);
+                            self.sftp_panel.set_listing(path, entries);
+                        }
                     }
                 }
                 ConnEvent::SftpListed { path, entries } => {
                     self.sftp_panel.set_listing(path, entries);
                 }
                 ConnEvent::SftpStatus(msg) => {
-                    self.sftp_panel.set_status(msg);
+                    self.sftp_panel.set_action_status(msg);
                     self.refresh_sftp_listing();
                 }
                 ConnEvent::SftpError(err) => {
@@ -830,11 +846,49 @@ impl VaultCRTApp {
         }
     }
 
+    fn connected_ssh_tabs(&self) -> Vec<(Uuid, String)> {
+        let mut out: Vec<(Uuid, String)> = self
+            .tabs
+            .iter()
+            .filter(|(_, t)| t.ssh_client.is_some())
+            .map(|(id, t)| (*id, t.title.clone()))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    fn open_sftp_for_best_tab(&mut self) {
+        if let Some(tab_id) = self.active_tab
+            && self
+                .tabs
+                .get(&tab_id)
+                .is_some_and(|t| t.ssh_client.is_some())
+        {
+            self.open_sftp_for_tab(tab_id);
+            return;
+        }
+        if let Some((tab_id, _)) = self.connected_ssh_tabs().into_iter().next() {
+            self.open_sftp_for_tab(tab_id);
+        }
+    }
+
     fn open_sftp_for_active_tab(&mut self) {
         let Some(tab_id) = self.active_tab else {
             self.status_notice = Some("No active SSH2 tab to open SFTP for".into());
             return;
         };
+        if self
+            .tabs
+            .get(&tab_id)
+            .is_none_or(|t| t.ssh_client.is_none())
+        {
+            self.status_notice = Some("SFTP is only available on connected SSH2 tabs".into());
+            return;
+        }
+        self.open_sftp_for_tab(tab_id);
+    }
+
+    fn open_sftp_for_tab(&mut self, tab_id: Uuid) {
         let Some(tab) = self.tabs.get(&tab_id) else {
             return;
         };
@@ -859,10 +913,17 @@ impl VaultCRTApp {
                                 session: sftp,
                                 path,
                                 entries,
+                                initial_error: None,
                             });
                         }
                         Err(e) => {
-                            let _ = tx.send(ConnEvent::SftpError(e));
+                            let _ = tx.send(ConnEvent::SftpOpened {
+                                tab_id,
+                                session: sftp,
+                                path,
+                                entries: Vec::new(),
+                                initial_error: Some(e),
+                            });
                         }
                     }
                 }
@@ -880,9 +941,16 @@ impl VaultCRTApp {
     }
 
     fn handle_sftp_action(&mut self, action: SftpAction) {
-        if matches!(action, SftpAction::Close) {
-            self.show_sftp_panel = false;
-            return;
+        match action {
+            SftpAction::Close => {
+                self.show_sftp_panel = false;
+                return;
+            }
+            SftpAction::ConnectTab(tab_id) => {
+                self.open_sftp_for_tab(tab_id);
+                return;
+            }
+            _ => {}
         }
         let Some(sftp) = self.sftp_panel.session.clone() else {
             return;
@@ -894,6 +962,20 @@ impl VaultCRTApp {
         let current = self.sftp_panel.current_path.clone();
         self.runtime.spawn(async move {
             match action {
+                SftpAction::ConnectTab(_) | SftpAction::Close => {}
+                SftpAction::Home => {
+                    let path = vaultcrt_net::sftp::remote::home(&sftp)
+                        .await
+                        .unwrap_or_else(|_| "/".to_string());
+                    match vaultcrt_net::sftp::remote::list(&sftp, &path).await {
+                        Ok(entries) => {
+                            let _ = tx.send(ConnEvent::SftpListed { path, entries });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(ConnEvent::SftpError(e));
+                        }
+                    }
+                }
                 SftpAction::Navigate(target) => {
                     let resolved = vaultcrt_net::sftp::remote::canonicalize(&sftp, &target)
                         .await
@@ -995,7 +1077,6 @@ impl VaultCRTApp {
                         }
                     }
                 }
-                SftpAction::Close => {}
             }
             ctx.request_repaint();
         });
@@ -1196,7 +1277,15 @@ impl VaultCRTApp {
                     ui.checkbox(&mut self.show_button_bar, "Button Bar");
                     ui.checkbox(&mut self.show_command_window, "Command Window");
                     ui.checkbox(&mut self.show_forwarding_manager, "Forwarding Manager");
-                    ui.checkbox(&mut self.show_sftp_panel, "SFTP Panel");
+                    if ui
+                        .checkbox(&mut self.show_sftp_panel, "SFTP Panel")
+                        .changed()
+                        && self.show_sftp_panel
+                        && self.sftp_panel.session.is_none()
+                        && !self.sftp_panel.busy
+                    {
+                        self.open_sftp_for_best_tab();
+                    }
                     ui.separator();
                     ui.menu_button("Color Scheme", |ui| {
                         for (idx, scheme) in SCHEMES.iter().enumerate() {
@@ -1647,11 +1736,13 @@ impl eframe::App for VaultCRTApp {
         }
 
         if self.show_sftp_panel {
+            let ssh_tabs = self.connected_ssh_tabs();
+            let active_tab = self.active_tab;
             egui::Panel::right("sftp_panel")
                 .default_size(460.0)
                 .resizable(true)
                 .show(ui, |ui| {
-                    if let Some(act) = self.sftp_panel.show(ui) {
+                    if let Some(act) = self.sftp_panel.show(ui, &ssh_tabs, active_tab) {
                         self.handle_sftp_action(act);
                     }
                 });

@@ -644,6 +644,33 @@ async fn sftp_list_upload_download_mkdir_rename_and_delete_round_trip() {
     let after = remote::list(&sftp, "/").await.expect("SFTP list after");
     assert!(!after.iter().any(|e| e.name == "renamed.txt"));
 
+    // Navigate into subdirectory, upload/list/rename/download inside it, then remove directory.
+    let home = remote::home(&sftp).await.expect("SFTP home");
+    assert!(!home.is_empty());
+    let sub_canon = remote::canonicalize(&sftp, "/sub")
+        .await
+        .expect("SFTP canonicalize /sub");
+    let nested_remote = format!("{}/nested.txt", sub_canon.trim_end_matches('/'));
+    remote::upload_file(&sftp, &local_src, &nested_remote)
+        .await
+        .expect("SFTP upload into subdir");
+    let sub_entries = remote::list(&sftp, &sub_canon)
+        .await
+        .expect("SFTP list subdir");
+    assert!(sub_entries.iter().any(|e| e.name == "nested.txt"));
+    let nested_dl = tmp.path().join("nested_downloaded.txt");
+    remote::download_file(&sftp, &nested_remote, &nested_dl)
+        .await
+        .expect("SFTP download from subdir");
+    assert_eq!(std::fs::read(&nested_dl).unwrap(), payload);
+    remote::remove(&sftp, &sub_canon)
+        .await
+        .expect("SFTP recursive remove subdir");
+    let root_after = remote::list(&sftp, "/")
+        .await
+        .expect("SFTP list root after");
+    assert!(!root_after.iter().any(|e| e.name == "sub"));
+
     let _ = client.disconnect().await;
     server_task.abort();
 }
