@@ -13,8 +13,8 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 use vaultcrt_core::config::{
-    PortForward, SessionConfig, SessionLogConfig, SessionNode, SessionOverride, SessionTree,
-    expand_log_template,
+    MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward, SessionConfig, SessionLogConfig, SessionNode,
+    SessionOverride, SessionTree, clamp_font_size, expand_log_template,
 };
 use vaultcrt_core::secrets::OsKeyringStore;
 use vaultcrt_core::traits::{CredentialStore, Emulation, ProtocolKind, Transport};
@@ -35,6 +35,7 @@ use vaultcrt_term::scheme::SCHEMES;
 use crate::button_bar::show_button_bar;
 use crate::command_window::CommandWindowState;
 use crate::find_bar::FindBarState;
+use crate::fonts::{BUILTIN_FONT_LABEL, FontManager};
 use crate::forwarding_manager::{ForwardAction, ForwardState, ForwardingManagerState};
 use crate::host_key_dialog::{
     PendingCredential, PendingHostKey, PromptKind, show_credential_modal, show_host_key_modal,
@@ -50,6 +51,8 @@ struct SessionTab {
     host: String,
     protocol: ProtocolKind,
     emulation: Emulation,
+    font_family: Option<String>,
+    font_size: f32,
     log_config: SessionLogConfig,
     log: Arc<SessionLogSlot>,
     shared: SharedTerm,
@@ -157,7 +160,12 @@ pub struct VaultCRTApp {
     running_forwards: HashMap<Uuid, RunningForward>,
     allow_mock: bool,
     scheme_index: usize,
+    font_family: Option<String>,
     font_size: f32,
+    font_manager: FontManager,
+    show_font_dialog: bool,
+    font_dialog_family: String,
+    font_dialog_size: f32,
     status_notice: Option<String>,
     events_tx: Sender<ConnEvent>,
     events_rx: Receiver<ConnEvent>,
@@ -225,6 +233,8 @@ impl VaultCRTApp {
             (None, None, None)
         };
 
+        let default_font_family = tree.default_session.font_family.clone();
+        let default_font_size = clamp_font_size(tree.default_session.font_size);
         let mut app = Self {
             ctx,
             tree,
@@ -253,7 +263,12 @@ impl VaultCRTApp {
             running_forwards: HashMap::new(),
             allow_mock: opts.start_mock,
             scheme_index: 0,
-            font_size: 13.0,
+            font_family: default_font_family.clone(),
+            font_size: default_font_size,
+            font_manager: FontManager::new(),
+            show_font_dialog: false,
+            font_dialog_family: default_font_family.unwrap_or_default(),
+            font_dialog_size: default_font_size,
             status_notice: mcp_notice.or(load_notice),
             events_tx,
             events_rx,
@@ -420,6 +435,8 @@ impl VaultCRTApp {
                 host: host.to_string(),
                 protocol,
                 emulation,
+                font_family: self.font_family.clone(),
+                font_size: self.font_size,
                 log_config,
                 log,
                 shared,
@@ -479,6 +496,8 @@ impl VaultCRTApp {
         );
         self.maybe_autostart_log(id);
         if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.font_family = spec.cfg.font_family.clone();
+            tab.font_size = clamp_font_size(spec.cfg.font_size);
             tab.switchable = Some(sw);
             tab.status = format!("Connecting to {}:{}...", spec.cfg.host, spec.cfg.port);
         }
@@ -782,7 +801,8 @@ impl VaultCRTApp {
             self.handle_quick_connect(req);
         }
         if let Some(dialog) = self.dialog.as_mut() {
-            match show_dialog(ctx, dialog, &mut self.tree) {
+            let fonts = self.font_manager.discovered_fonts();
+            match show_dialog(ctx, dialog, &mut self.tree, fonts) {
                 DialogOutcome::None => {}
                 DialogOutcome::Closed => self.dialog = None,
                 DialogOutcome::Changed(msg) => {
@@ -790,6 +810,214 @@ impl VaultCRTApp {
                     self.persist(msg);
                 }
             }
+        }
+        if self.show_font_dialog {
+            self.show_terminal_font_modal(ctx);
+        }
+    }
+
+    fn open_font_dialog(&mut self) {
+        if let Some(tab) = self.active_tab.and_then(|id| self.tabs.get(&id)) {
+            self.font_dialog_family = tab.font_family.clone().unwrap_or_default();
+            self.font_dialog_size = tab.font_size;
+        } else {
+            self.font_dialog_family = self.font_family.clone().unwrap_or_default();
+            self.font_dialog_size = self.font_size;
+        }
+        self.show_font_dialog = true;
+    }
+
+    fn adjust_active_font_size(&mut self, delta: f32) {
+        if let Some(id) = self.active_tab
+            && let Some(tab) = self.tabs.get_mut(&id)
+        {
+            tab.font_size = clamp_font_size(tab.font_size + delta);
+        } else {
+            self.font_size = clamp_font_size(self.font_size + delta);
+        }
+    }
+
+    fn reset_active_font_size(&mut self) {
+        let default_sz = clamp_font_size(self.tree.default_session.font_size);
+        if let Some(id) = self.active_tab
+            && let Some(tab) = self.tabs.get_mut(&id)
+        {
+            tab.font_size = default_sz;
+        } else {
+            self.font_size = default_sz;
+        }
+    }
+
+    fn show_terminal_font_modal(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut apply_active = false;
+        let mut apply_default = false;
+        let discovered: Vec<String> = self
+            .font_manager
+            .discovered_fonts()
+            .iter()
+            .map(|f| f.family.clone())
+            .collect();
+
+        let preview_family = {
+            let spec = self.font_dialog_family.trim();
+            let opt = (!spec.is_empty()).then_some(spec);
+            self.font_manager.resolve_family(ctx, opt)
+        };
+        let load_err = self
+            .font_manager
+            .last_error_for(&self.font_dialog_family)
+            .map(ToOwned::to_owned);
+
+        let resp = egui::Modal::new(egui::Id::NULL.with("terminal_font_modal")).show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.heading("Terminal Font & Size");
+            ui.separator();
+
+            egui::Grid::new("terminal_font_grid")
+                .num_columns(2)
+                .spacing([10.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Font family:");
+                    let selected_label = if self.font_dialog_family.trim().is_empty() {
+                        BUILTIN_FONT_LABEL.to_string()
+                    } else {
+                        self.font_dialog_family.clone()
+                    };
+                    egui::ComboBox::from_id_salt("global_font_family_combo")
+                        .selected_text(selected_label)
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.font_dialog_family.trim().is_empty(),
+                                    BUILTIN_FONT_LABEL,
+                                )
+                                .clicked()
+                            {
+                                self.font_dialog_family.clear();
+                            }
+                            for fam in &discovered {
+                                if ui
+                                    .selectable_label(
+                                        self.font_dialog_family.eq_ignore_ascii_case(fam),
+                                        fam,
+                                    )
+                                    .clicked()
+                                {
+                                    self.font_dialog_family = fam.clone();
+                                    self.font_manager.clear_error(fam);
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Custom .ttf/.otf:");
+                    let path_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.font_dialog_family)
+                            .hint_text("optional family name or /path/to/font.ttf")
+                            .desired_width(260.0),
+                    );
+                    if path_resp.changed() {
+                        self.font_manager.clear_error(&self.font_dialog_family);
+                    }
+                    ui.end_row();
+
+                    ui.label("Font size (pt):");
+                    ui.horizontal(|ui| {
+                        if ui.button("-").clicked() {
+                            self.font_dialog_size = clamp_font_size(self.font_dialog_size - 1.0);
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut self.font_dialog_size)
+                                .range(MIN_FONT_SIZE..=MAX_FONT_SIZE)
+                                .speed(0.25)
+                                .suffix(" pt"),
+                        );
+                        if ui.button("+").clicked() {
+                            self.font_dialog_size = clamp_font_size(self.font_dialog_size + 1.0);
+                        }
+                        if ui.small_button("Reset").clicked() {
+                            self.font_dialog_family.clear();
+                            self.font_dialog_size = vaultcrt_core::config::DEFAULT_FONT_SIZE;
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            if let Some(err) = load_err {
+                ui.colored_label(Color32::from_rgb(220, 90, 90), err);
+            }
+
+            ui.separator();
+            ui.label(RichText::new("Preview:").small().weak());
+            let scheme = &SCHEMES[self.scheme_index];
+            egui::Frame::NONE
+                .fill(scheme.background)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    let font_id = egui::FontId::new(
+                        clamp_font_size(self.font_dialog_size),
+                        preview_family.clone(),
+                    );
+                    ui.label(
+                        RichText::new("rgoley@prod-01:~$ ssh -J bastion 10.0.0.42\n0123456789 Il1 O0 {} [] () -> ==")
+                            .font(font_id)
+                            .color(scheme.foreground),
+                    );
+                });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Apply to Active Tab").clicked() {
+                    apply_active = true;
+                }
+                if ui.button("Save as Default").clicked() {
+                    apply_default = true;
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+
+        if resp.should_close() {
+            close = true;
+        }
+
+        if apply_active || apply_default {
+            let trimmed = self.font_dialog_family.trim();
+            let chosen_family = (!trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case(BUILTIN_FONT_LABEL))
+            .then(|| trimmed.to_string());
+            let chosen_size = clamp_font_size(self.font_dialog_size);
+
+            if let Some(id) = self.active_tab
+                && let Some(tab) = self.tabs.get_mut(&id)
+            {
+                tab.font_family = chosen_family.clone();
+                tab.font_size = chosen_size;
+            }
+            if apply_default {
+                self.font_family = chosen_family.clone();
+                self.font_size = chosen_size;
+                self.tree.default_session.font_family = chosen_family;
+                self.tree.default_session.font_size = chosen_size;
+                for tab in self.tabs.values_mut() {
+                    tab.font_family = self.font_family.clone();
+                    tab.font_size = self.font_size;
+                }
+                self.persist("Updated default terminal font".into());
+            } else {
+                self.status_notice = Some(format!(
+                    "Applied terminal font ({:.0} pt) to active tab",
+                    chosen_size
+                ));
+            }
+            close = true;
+        }
+        if close {
+            self.show_font_dialog = false;
         }
     }
 
@@ -1297,6 +1525,32 @@ impl VaultCRTApp {
                             }
                         }
                     });
+                    ui.menu_button("Font Size", |ui| {
+                        if ui.button("Larger	Ctrl++").clicked() {
+                            self.adjust_active_font_size(1.0);
+                            ui.close();
+                        }
+                        if ui.button("Smaller	Ctrl+-").clicked() {
+                            self.adjust_active_font_size(-1.0);
+                            ui.close();
+                        }
+                        if ui.button("Reset	Ctrl+0").clicked() {
+                            self.reset_active_font_size();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Terminal Font...").clicked() {
+                            self.open_font_dialog();
+                            ui.close();
+                        }
+                    });
+                });
+
+                ui.menu_button("Options", |ui| {
+                    if ui.button("Terminal Font...").clicked() {
+                        self.open_font_dialog();
+                        ui.close();
+                    }
                 });
 
                 ui.menu_button("Session", |ui| {
@@ -1595,7 +1849,7 @@ struct TermTabViewer<'a> {
     active_tab: &'a mut Option<Uuid>,
     registry: &'a TerminalRegistry,
     scheme_index: usize,
-    font_size: &'a mut f32,
+    font_manager: &'a mut FontManager,
     pending_close: Vec<Uuid>,
     pending_split: Option<(Uuid, SplitDir)>,
     pending_new_tab: bool,
@@ -1623,9 +1877,14 @@ impl TabViewer for TermTabViewer<'_> {
         };
         let is_active = *self.active_tab == Some(*tab_id);
         let scheme = &SCHEMES[self.scheme_index];
-        let cell = terminal_widget::cell_size(ui.ctx(), *self.font_size);
+        let font_family = self
+            .font_manager
+            .resolve_family(ui.ctx(), tab.font_family.as_deref());
+        let font_size = clamp_font_size(tab.font_size);
+        let cell = terminal_widget::cell_size_for_family(ui.ctx(), font_size, &font_family);
         let style = TermStyle {
-            font_size: *self.font_size,
+            font_size,
+            font_family,
             cell,
             scheme,
             real_bold: false,
@@ -1665,8 +1924,8 @@ impl TabViewer for TermTabViewer<'_> {
         }
         if let Some(act) = resp.action {
             match act {
-                Action::FontBigger => *self.font_size = (*self.font_size + 1.0).min(28.0),
-                Action::FontSmaller => *self.font_size = (*self.font_size - 1.0).max(8.0),
+                Action::FontBigger => tab.font_size = clamp_font_size(tab.font_size + 1.0),
+                Action::FontSmaller => tab.font_size = clamp_font_size(tab.font_size - 1.0),
                 Action::SaveQuickCommand(_) | Action::OpenFilesAt(_) => {}
             }
         }
@@ -1780,7 +2039,7 @@ impl eframe::App for VaultCRTApp {
                     active_tab: &mut self.active_tab,
                     registry: &self.registry,
                     scheme_index: self.scheme_index,
-                    font_size: &mut self.font_size,
+                    font_manager: &mut self.font_manager,
                     pending_close: Vec::new(),
                     pending_split: None,
                     pending_new_tab: false,

@@ -248,6 +248,22 @@ where
     std::path::PathBuf::from(out)
 }
 
+/// Minimum supported terminal font size in points.
+pub const MIN_FONT_SIZE: f32 = 8.0;
+/// Maximum supported terminal font size in points.
+pub const MAX_FONT_SIZE: f32 = 32.0;
+/// Default terminal font size in points.
+pub const DEFAULT_FONT_SIZE: f32 = 14.0;
+
+/// Clamps a terminal font size into `MIN_FONT_SIZE..=MAX_FONT_SIZE`, replacing non-finite values.
+pub fn clamp_font_size(size: f32) -> f32 {
+    if !size.is_finite() {
+        DEFAULT_FONT_SIZE
+    } else {
+        size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+    }
+}
+
 /// Concrete, fully resolved session configuration (also used as the root `Default` session).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -258,6 +274,9 @@ pub struct SessionConfig {
     pub username: String,
     pub emulation: Emulation,
     pub color_scheme: String,
+    /// Optional system monospace font family name or custom .ttf/.otf file path.
+    /// `None` or empty uses VaultCRT's built-in monospace font.
+    pub font_family: Option<String>,
     pub font_size: f32,
     pub scrollback_lines: usize,
     pub auth_method: AuthMethod,
@@ -279,7 +298,8 @@ impl Default for SessionConfig {
             username: String::new(),
             emulation: Emulation::Xterm256Color,
             color_scheme: "TernaryShell Dark".to_string(),
-            font_size: 13.0,
+            font_family: None,
+            font_size: DEFAULT_FONT_SIZE,
             scrollback_lines: 10_000,
             auth_method: AuthMethod::Auto,
             identity_file: None,
@@ -303,6 +323,7 @@ pub struct SessionOverride {
     pub username: Option<String>,
     pub emulation: Option<Emulation>,
     pub color_scheme: Option<String>,
+    pub font_family: Option<String>,
     pub font_size: Option<f32>,
     pub scrollback_lines: Option<usize>,
     pub auth_method: Option<AuthMethod>,
@@ -339,8 +360,12 @@ impl SessionOverride {
         if let Some(ref v) = self.color_scheme {
             base.color_scheme = v.clone();
         }
+        if let Some(ref v) = self.font_family {
+            let trimmed = v.trim();
+            base.font_family = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
         if let Some(v) = self.font_size {
-            base.font_size = v;
+            base.font_size = clamp_font_size(v);
         }
         if let Some(v) = self.scrollback_lines {
             base.scrollback_lines = v;
@@ -972,5 +997,65 @@ mod tests {
         assert!(resolved.logging.auto_start);
         assert!(!resolved.logging.append);
         assert!(resolved.logging.timestamp_lines);
+    }
+
+    #[test]
+    fn font_family_and_size_inherit_persist_and_clamp() {
+        let mut tree = SessionTree::default();
+        tree.default_session.font_family = Some("DejaVu Sans Mono".into());
+        tree.default_session.font_size = 15.0;
+
+        let folder_id = Uuid::new_v4();
+        let s_inherit = Uuid::new_v4();
+        let s_custom = Uuid::new_v4();
+        tree.insert_node(
+            None,
+            SessionNode::Folder {
+                id: folder_id,
+                name: "Prod".into(),
+                defaults: SessionOverride {
+                    font_size: Some(16.0),
+                    ..Default::default()
+                },
+                children: vec![
+                    SessionNode::Session {
+                        id: s_inherit,
+                        name: "web-1".into(),
+                        overrides: SessionOverride {
+                            host: Some("10.0.0.1".into()),
+                            ..Default::default()
+                        },
+                    },
+                    SessionNode::Session {
+                        id: s_custom,
+                        name: "db-1".into(),
+                        overrides: SessionOverride {
+                            host: Some("10.0.0.2".into()),
+                            font_family: Some("JetBrains Mono".into()),
+                            font_size: Some(99.0),
+                            ..Default::default()
+                        },
+                    },
+                ],
+            },
+        );
+
+        let (_, cfg_inherit) = tree.resolve_session(s_inherit).unwrap();
+        assert_eq!(cfg_inherit.font_family.as_deref(), Some("DejaVu Sans Mono"));
+        assert_eq!(cfg_inherit.font_size, 16.0);
+
+        let (_, cfg_custom) = tree.resolve_session(s_custom).unwrap();
+        assert_eq!(cfg_custom.font_family.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(cfg_custom.font_size, MAX_FONT_SIZE);
+
+        assert_eq!(clamp_font_size(2.0), MIN_FONT_SIZE);
+        assert_eq!(clamp_font_size(f32::NAN), DEFAULT_FONT_SIZE);
+
+        // Round-trip through TOML
+        let toml_str = toml::to_string_pretty(&tree).unwrap();
+        let loaded: SessionTree = toml::from_str(&toml_str).unwrap();
+        let (_, reloaded) = loaded.resolve_session(s_custom).unwrap();
+        assert_eq!(reloaded.font_family.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(reloaded.font_size, MAX_FONT_SIZE);
     }
 }

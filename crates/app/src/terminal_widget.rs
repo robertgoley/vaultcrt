@@ -96,6 +96,7 @@ const DIM_FACTOR: f32 = 0.66;
 
 pub struct TermStyle<'a> {
     pub font_size: f32,
+    pub font_family: FontFamily,
     pub cell: Vec2,
     pub scheme: &'a Scheme,
     pub real_bold: bool,
@@ -178,7 +179,11 @@ pub struct TermResponse {
 }
 
 pub fn cell_size(ctx: &egui::Context, font_size: f32) -> Vec2 {
-    let font = FontId::new(font_size, FontFamily::Monospace);
+    cell_size_for_family(ctx, font_size, &FontFamily::Monospace)
+}
+
+pub fn cell_size_for_family(ctx: &egui::Context, font_size: f32, font_family: &FontFamily) -> Vec2 {
+    let font = FontId::new(font_size, font_family.clone());
     ctx.fonts_mut(|f| vec2(f.glyph_width(&font, 'M'), f.row_height(&font)))
 }
 
@@ -462,8 +467,8 @@ fn draw_special(painter: &egui::Painter, c: char, r: Rect, color: Color32, ppp: 
     true
 }
 
-fn family(_bold: bool, _italic: bool) -> FontFamily {
-    FontFamily::Monospace
+fn family(base: &FontFamily, _bold: bool, _italic: bool) -> FontFamily {
+    base.clone()
 }
 
 /// Viewport cell under a screen position, clamped to the grid.
@@ -1131,9 +1136,13 @@ pub fn show(
             }
             let real_face = (!st.bold || style.real_bold) && (!st.italic || style.real_italic);
             let fam = if real_face {
-                family(st.bold, st.italic)
+                family(&style.font_family, st.bold, st.italic)
             } else {
-                family(st.bold && style.real_bold, st.italic && style.real_italic)
+                family(
+                    &style.font_family,
+                    st.bold && style.real_bold,
+                    st.italic && style.real_italic,
+                )
             };
             let font = FontId::new(style.font_size, fam);
             let mut job = egui::text::LayoutJob::default();
@@ -1280,7 +1289,7 @@ pub fn show(
     if focused {
         let anchor = cursor_rect.unwrap_or_else(|| Rect::from_min_size(origin, cell));
         if !view.preedit.is_empty() {
-            let font = FontId::new(style.font_size, family(false, false));
+            let font = FontId::new(style.font_size, family(&style.font_family, false, false));
             let galley = painter.layout_no_wrap(view.preedit.clone(), font, scheme.foreground);
             let r = Rect::from_min_size(anchor.min, vec2(galley.size().x.max(cell.x), cell.y));
             painter.rect_filled(r, CornerRadius::ZERO, default_bg);
@@ -1565,4 +1574,24 @@ fn draw_scrollbar(
         CornerRadius::same(3),
         Color32::from_white_alpha(if hovered { 170 } else { 90 }),
     );
+}
+
+#[cfg(test)]
+mod font_metric_tests {
+    use super::*;
+
+    #[test]
+    fn cell_size_scales_with_font_size() {
+        let ctx = egui::Context::default();
+        let small = cell_size_for_family(&ctx, 10.0, &FontFamily::Monospace);
+        let large = cell_size_for_family(&ctx, 22.0, &FontFamily::Monospace);
+        assert!(
+            large.x > small.x,
+            "expected cell width to grow: {small:?} -> {large:?}"
+        );
+        assert!(
+            large.y > small.y,
+            "expected cell height to grow: {small:?} -> {large:?}"
+        );
+    }
 }

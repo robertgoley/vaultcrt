@@ -3,8 +3,11 @@
 use eframe::egui::{self, Color32, RichText};
 use uuid::Uuid;
 use vaultcrt_core::config::{
-    ForwardKind, PortForward, SessionLogOverride, SessionNode, SessionOverride, SessionTree,
+    DEFAULT_FONT_SIZE, ForwardKind, MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward, SessionLogOverride,
+    SessionNode, SessionOverride, SessionTree,
 };
+
+use crate::fonts::{BUILTIN_FONT_LABEL, DiscoveredFont};
 use vaultcrt_core::traits::{AuthMethod, Emulation, ProtocolKind};
 
 use crate::quick_connect::{AUTH_CHOICES, auth_label};
@@ -30,6 +33,8 @@ pub struct SessionForm {
     pub proxy_jump: String,
     pub credential_ref: String,
     pub emulation: Option<Emulation>,
+    pub font_family: String,
+    pub font_size: String,
     /// Port forwards (-L / -R / dynamic SOCKS5 -D) configured for this session.
     pub forwards: Vec<ForwardRow>,
     /// SecureCRT-style log path template (%Y,%M,%D,%h,%m,%s,%H,%S).
@@ -136,6 +141,8 @@ impl Default for SessionForm {
             proxy_jump: String::new(),
             credential_ref: String::new(),
             emulation: None,
+            font_family: String::new(),
+            font_size: String::new(),
             forwards: Vec::new(),
             log_file_template: String::new(),
             log_auto_start: None,
@@ -158,6 +165,8 @@ impl SessionForm {
             proxy_jump: o.proxy_jump.clone().unwrap_or_default(),
             credential_ref: o.credential_ref.clone().unwrap_or_default(),
             emulation: o.emulation,
+            font_family: o.font_family.clone().unwrap_or_default(),
+            font_size: o.font_size.map(format_font_size).unwrap_or_default(),
             forwards: o
                 .forwards
                 .iter()
@@ -214,6 +223,20 @@ impl SessionForm {
         o.proxy_jump = opt(&self.proxy_jump);
         o.credential_ref = opt(&self.credential_ref);
         o.emulation = self.emulation;
+        o.font_family = opt(&self.font_family);
+        o.font_size = if self.font_size.trim().is_empty() {
+            None
+        } else {
+            match self.font_size.trim().parse::<f32>() {
+                Ok(v) if v.is_finite() && (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&v) => Some(v),
+                _ => {
+                    return Err(format!(
+                        "Font size must be between {} and {} pt",
+                        MIN_FONT_SIZE as u32, MAX_FONT_SIZE as u32
+                    ));
+                }
+            }
+        };
         if self.protocol == ProtocolKind::Ssh2 || !self.forwards.is_empty() {
             let mut forwards = Vec::with_capacity(self.forwards.len());
             for (i, row) in self.forwards.iter().enumerate() {
@@ -299,7 +322,15 @@ fn folder_picker(ui: &mut egui::Ui, tree: &SessionTree, parent: &mut Option<Uuid
     });
 }
 
-fn session_form_ui(ui: &mut egui::Ui, form: &mut SessionForm) {
+fn format_font_size(size: f32) -> String {
+    if (size - size.round()).abs() < 0.05 {
+        format!("{}", size.round() as i32)
+    } else {
+        format!("{size:.1}")
+    }
+}
+
+fn session_form_ui(ui: &mut egui::Ui, form: &mut SessionForm, fonts: &[DiscoveredFont]) {
     egui::Grid::new("session_form_grid")
         .num_columns(2)
         .spacing([10.0, 6.0])
@@ -368,6 +399,64 @@ fn session_form_ui(ui: &mut egui::Ui, form: &mut SessionForm) {
                     }
                 });
             ui.end_row();
+            ui.label("Terminal font:");
+            ui.horizontal(|ui| {
+                let selected_label = if form.font_family.trim().is_empty() {
+                    "inherit".to_string()
+                } else {
+                    form.font_family.clone()
+                };
+                egui::ComboBox::from_id_salt("sf_font_family")
+                    .selected_text(selected_label)
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(form.font_family.trim().is_empty(), "inherit")
+                            .clicked()
+                        {
+                            form.font_family.clear();
+                        }
+                        if ui
+                            .selectable_label(
+                                form.font_family.eq_ignore_ascii_case(BUILTIN_FONT_LABEL),
+                                BUILTIN_FONT_LABEL,
+                            )
+                            .clicked()
+                        {
+                            form.font_family = BUILTIN_FONT_LABEL.to_string();
+                        }
+                        for f in fonts {
+                            if ui
+                                .selectable_label(
+                                    form.font_family.eq_ignore_ascii_case(&f.family),
+                                    &f.family,
+                                )
+                                .clicked()
+                            {
+                                form.font_family = f.family.clone();
+                            }
+                        }
+                    });
+                if ui.small_button("Reset").clicked() {
+                    form.font_family.clear();
+                    form.font_size.clear();
+                }
+            });
+            ui.end_row();
+            ui.label("Custom font path:");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.font_family)
+                    .hint_text("optional family name or /path/to/font.ttf")
+                    .desired_width(260.0),
+            );
+            ui.end_row();
+            ui.label("Font size (pt):");
+            ui.add(
+                egui::TextEdit::singleline(&mut form.font_size)
+                    .hint_text(format!("inherit ({})", DEFAULT_FONT_SIZE as u32))
+                    .desired_width(90.0),
+            );
+            ui.end_row();
             ui.label("Log file:");
             ui.add(
                 egui::TextEdit::singleline(&mut form.log_file_template)
@@ -435,6 +524,7 @@ pub fn show_dialog(
     ctx: &egui::Context,
     dialog: &mut SessionDialog,
     tree: &mut SessionTree,
+    fonts: &[DiscoveredFont],
 ) -> DialogOutcome {
     // Dispatch by cloning out the editable fields' owners: each branch borrows dialog mutably.
     let is_folder = matches!(
@@ -449,7 +539,7 @@ pub fn show_dialog(
         return show_folder_dialog(ctx, dialog, tree);
     }
     if is_session {
-        return show_session_dialog(ctx, dialog, tree);
+        return show_session_dialog(ctx, dialog, tree, fonts);
     }
     if let SessionDialog::ConfirmDelete { id } = dialog {
         let id = *id;
@@ -585,6 +675,7 @@ fn show_session_dialog(
     ctx: &egui::Context,
     dialog: &mut SessionDialog,
     tree: &mut SessionTree,
+    fonts: &[DiscoveredFont],
 ) -> DialogOutcome {
     let (editing_id, parent, form, base, error) = match dialog {
         SessionDialog::NewSession {
@@ -612,7 +703,7 @@ fn show_session_dialog(
         } else {
             "New Session"
         });
-        session_form_ui(ui, form);
+        session_form_ui(ui, form, fonts);
         if form.protocol == ProtocolKind::Ssh2 {
             forwards_ui(ui, &mut form.forwards);
         }

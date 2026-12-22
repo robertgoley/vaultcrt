@@ -4,6 +4,7 @@ pub mod app;
 pub mod button_bar;
 pub mod command_window;
 pub mod find_bar;
+pub mod fonts;
 pub mod forwarding_manager;
 pub mod host_key_dialog;
 pub mod quick_connect;
