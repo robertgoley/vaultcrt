@@ -1,5 +1,11 @@
 # VaultCRT
 
+[![Download Latest Release](https://img.shields.io/github/v/release/robertgoley/vaultcrt?include_prereleases&label=Download%20Latest%20Release&style=for-the-badge&color=2ea44f)](https://github.com/robertgoley/vaultcrt/releases)
+
+> **Download prebuilt Linux & Windows binaries:** **[Releases Page](https://github.com/robertgoley/vaultcrt/releases)** · **[Latest Release](https://github.com/robertgoley/vaultcrt/releases/latest)**
+>
+> Prebuilt archives (`.tar.gz` for Linux Ubuntu 22.04+ / RHEL 9+ and `.zip` for Windows x64) with SHA-256 checksums are published on the [GitHub Releases page](https://github.com/robertgoley/vaultcrt/releases).
+
 VaultCRT is a cross-platform, SecureCRT-style terminal client for Linux and Windows, written in Rust. It is built on [`egui`/`eframe` 0.38](https://github.com/emilk/egui), [`russh` 0.66](https://github.com/warp-tech/russh) and [`alacritty_terminal` 0.26](https://github.com/alacritty/alacritty).
 
 ## Features
