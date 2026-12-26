@@ -55,6 +55,10 @@ pub struct SessionForm {
     /// Keyword highlight set assignment: `None` = inherit, `Some("")` = explicitly none,
     /// `Some(name)` = that set.
     pub highlight_set: Option<String>,
+    /// When true, Logon Actions are inherited from Default/folder.
+    pub logon_inherit: bool,
+    /// Logon Actions edited for this session (used when `logon_inherit` is false).
+    pub logon_actions: Vec<vaultcrt_core::config::LogonAction>,
 }
 
 /// Editable row of the session dialog's Port Forwarding list (ports kept as text while typing).
@@ -168,6 +172,8 @@ impl Default for SessionForm {
             log_append: None,
             log_timestamp_lines: None,
             highlight_set: None,
+            logon_inherit: true,
+            logon_actions: Vec::new(),
         }
     }
 }
@@ -223,6 +229,8 @@ impl SessionForm {
             log_append: o.logging.as_ref().and_then(|l| l.append),
             log_timestamp_lines: o.logging.as_ref().and_then(|l| l.timestamp_lines),
             highlight_set: o.highlight_set.clone(),
+            logon_inherit: o.logon_actions.is_none(),
+            logon_actions: o.logon_actions.clone().unwrap_or_default(),
         }
     }
 
@@ -305,6 +313,11 @@ impl SessionForm {
         o.logging = (!log_override.is_empty()).then_some(log_override);
         o.log_file = opt(&self.log_file_template);
         o.highlight_set = self.highlight_set.clone();
+        o.logon_actions = if self.logon_inherit {
+            None
+        } else {
+            Some(self.logon_actions.clone())
+        };
         Ok((name, o))
     }
 }
@@ -935,6 +948,8 @@ fn show_session_dialog(
             .show(ui, |ui| {
                 let inherited = tree.inherited_config_in_folder(*parent);
                 session_form_ui(ui, form, fonts, &inherited, &tree.highlight_sets);
+                let inherited_logon = tree.inherited_config_in_folder(*parent).logon_actions;
+                logon_actions_ui(ui, form, &inherited_logon);
                 if form.protocol == ProtocolKind::Ssh2 {
                     jump_hosts_ui(ui, form, tree, editing_id);
                     forwards_ui(ui, &mut form.forwards);
@@ -994,6 +1009,108 @@ fn show_session_dialog(
         DialogOutcome::Closed
     } else {
         DialogOutcome::None
+    }
+}
+
+/// Logon Actions (expect/send) editor section.
+fn logon_actions_ui(
+    ui: &mut egui::Ui,
+    form: &mut SessionForm,
+    inherited: &[vaultcrt_core::config::LogonAction],
+) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Logon Actions").strong());
+        if ui
+            .checkbox(&mut form.logon_inherit, "Inherit from Default / folder")
+            .changed()
+            && !form.logon_inherit
+            && form.logon_actions.is_empty()
+        {
+            form.logon_actions = inherited.to_vec();
+        }
+    });
+    if form.logon_inherit {
+        ui.small(format!(
+            "Inherited: {} step(s). Uncheck to define steps for this session.",
+            inherited.len()
+        ));
+        return;
+    }
+    ui.small("Runs in order after connect. Escapes in Send: \\r \\n \\t \\xHH. Empty Expect sends immediately.");
+    let mut op: Option<(usize, i32)> = None;
+    for (i, step) in form.logon_actions.iter_mut().enumerate() {
+        ui.push_id(("logon_step", i), |ui| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut step.enabled, format!("Step {}", i + 1));
+                    ui.label("Expect:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut step.expect)
+                            .desired_width(150.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    ui.checkbox(&mut step.is_regex, "Regex");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Send:");
+                    let mut edit = egui::TextEdit::singleline(&mut step.send)
+                        .desired_width(150.0)
+                        .font(egui::TextStyle::Monospace);
+                    if step.hide_echo {
+                        edit = edit.password(true);
+                    }
+                    ui.add(edit);
+                    ui.checkbox(&mut step.hide_echo, "Hide")
+                        .on_hover_text("Treat Send as a secret: masked here and if echoed");
+                    ui.label("Timeout ms:");
+                    ui.add(
+                        egui::DragValue::new(&mut step.timeout_ms)
+                            .range(0..=600_000)
+                            .speed(100),
+                    );
+                });
+                if step.is_regex
+                    && !step.expect.is_empty()
+                    && let Err(e) =
+                        vaultcrt_term::keywords::validate_pattern(&step.expect, true, true)
+                {
+                    ui.colored_label(
+                        Color32::from_rgb(220, 90, 90),
+                        format!("Invalid regex (step will never match): {e}"),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(i > 0, egui::Button::new("Up").small())
+                        .clicked()
+                    {
+                        op = Some((i, -1));
+                    }
+                    if ui.small_button("Down").clicked() {
+                        op = Some((i, 1));
+                    }
+                    if ui.small_button("Delete").clicked() {
+                        op = Some((i, 3));
+                    }
+                });
+            });
+        });
+    }
+    if let Some((i, code)) = op {
+        let steps = &mut form.logon_actions;
+        match code {
+            -1 if i > 0 => steps.swap(i, i - 1),
+            1 if i + 1 < steps.len() => steps.swap(i, i + 1),
+            3 if i < steps.len() => {
+                steps.remove(i);
+            }
+            _ => {}
+        }
+    }
+    if ui.button("Add Step").clicked() {
+        form.logon_actions
+            .push(vaultcrt_core::config::LogonAction::default());
     }
 }
 

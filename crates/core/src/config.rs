@@ -466,6 +466,40 @@ pub fn delete_highlight_set(tree: &mut SessionTree, name: &str) -> bool {
     true
 }
 
+/// Default per-step timeout for Logon Actions, in milliseconds.
+pub const DEFAULT_LOGON_TIMEOUT_MS: u64 = 10_000;
+
+/// One SecureCRT-style Logon Action step: wait for `expect`, then send `send`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogonAction {
+    /// Text (or regular expression when `is_regex`) to wait for in the session output.
+    /// Empty means "send immediately" without waiting.
+    pub expect: String,
+    /// Text to send when the step matches; escape sequences (`\r` `\n` `\t` `\xHH` `\\`)
+    /// are decoded.
+    pub send: String,
+    pub is_regex: bool,
+    /// Treat `send` as a secret: never log it, and mask it if the remote echoes it.
+    pub hide_echo: bool,
+    /// Milliseconds to wait for `expect` before aborting the remaining steps (0 = no timeout).
+    pub timeout_ms: u64,
+    pub enabled: bool,
+}
+
+impl Default for LogonAction {
+    fn default() -> Self {
+        Self {
+            expect: String::new(),
+            send: String::new(),
+            is_regex: false,
+            hide_echo: false,
+            timeout_ms: DEFAULT_LOGON_TIMEOUT_MS,
+            enabled: true,
+        }
+    }
+}
+
 /// Concrete, fully resolved session configuration (also used as the root `Default` session).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -504,6 +538,9 @@ pub struct SessionConfig {
     /// (unless inherited). Resolved Default -> folder -> session.
     #[serde(default)]
     pub highlight_set: Option<String>,
+    /// Ordered Logon Actions (expect/send automation) run after the session connects.
+    #[serde(default)]
+    pub logon_actions: Vec<LogonAction>,
 }
 
 impl Default for SessionConfig {
@@ -530,6 +567,7 @@ impl Default for SessionConfig {
             log_file: None,
             logging: SessionLogConfig::default(),
             highlight_set: None,
+            logon_actions: Vec::new(),
         }
     }
 }
@@ -587,6 +625,9 @@ pub struct SessionOverride {
     /// Highlight set assignment override. `Some("")` clears back to no set; `None` inherits.
     #[serde(default)]
     pub highlight_set: Option<String>,
+    /// Logon Actions override; `None` inherits from Default/folder.
+    #[serde(default)]
+    pub logon_actions: Option<Vec<LogonAction>>,
 }
 
 impl SessionOverride {
@@ -662,6 +703,9 @@ impl SessionOverride {
         if let Some(ref v) = self.highlight_set {
             let trimmed = v.trim();
             base.highlight_set = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(ref v) = self.logon_actions {
+            base.logon_actions = v.clone();
         }
         base
     }
@@ -2379,5 +2423,95 @@ mod highlight_set_tests {
         assert_eq!(tree.resolve_session(sid).unwrap().1.highlight_set, None);
         assert_eq!(unique_highlight_set_name(&tree.highlight_sets, "B"), "B 2");
         assert_eq!(unique_highlight_set_name(&tree.highlight_sets, "C"), "C");
+    }
+}
+
+#[cfg(test)]
+mod logon_action_tests {
+    use super::*;
+
+    #[test]
+    fn logon_actions_persist_inherit_and_load_legacy() {
+        let mut tree = SessionTree::default();
+        tree.default_session.logon_actions = vec![LogonAction {
+            expect: "login:".into(),
+            send: r"admin\r".into(),
+            ..Default::default()
+        }];
+        let folder = Uuid::new_v4();
+        let s_inherit = Uuid::new_v4();
+        let s_folder = Uuid::new_v4();
+        let s_own = Uuid::new_v4();
+        tree.insert_node(
+            None,
+            SessionNode::Session {
+                id: s_inherit,
+                name: "inherit".into(),
+                overrides: SessionOverride::default(),
+            },
+        );
+        tree.insert_node(
+            None,
+            SessionNode::Folder {
+                id: folder,
+                name: "F".into(),
+                defaults: SessionOverride {
+                    logon_actions: Some(vec![LogonAction {
+                        expect: "Password:".into(),
+                        send: r"pw\r".into(),
+                        hide_echo: true,
+                        timeout_ms: 2500,
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                children: vec![
+                    SessionNode::Session {
+                        id: s_folder,
+                        name: "folder".into(),
+                        overrides: SessionOverride::default(),
+                    },
+                    SessionNode::Session {
+                        id: s_own,
+                        name: "own".into(),
+                        overrides: SessionOverride {
+                            logon_actions: Some(Vec::new()),
+                            ..Default::default()
+                        },
+                    },
+                ],
+            },
+        );
+        let text = tree.to_toml_string().unwrap();
+        let back = SessionTree::from_toml_str(&text).unwrap();
+        assert_eq!(back, tree);
+        assert_eq!(
+            back.resolve_session(s_inherit)
+                .unwrap()
+                .1
+                .logon_actions
+                .len(),
+            1
+        );
+        let f = back.resolve_session(s_folder).unwrap().1.logon_actions;
+        assert_eq!(f[0].expect, "Password:");
+        assert!(f[0].hide_echo);
+        assert_eq!(f[0].timeout_ms, 2500);
+        assert!(
+            back.resolve_session(s_own)
+                .unwrap()
+                .1
+                .logon_actions
+                .is_empty()
+        );
+
+        let legacy = SessionTree::from_toml_str("[default_session]\nport = 22\n").unwrap();
+        assert!(legacy.default_session.logon_actions.is_empty());
+        let partial =
+            SessionTree::from_toml_str("[[default_session.logon_actions]]\nexpect = \"x\"\n")
+                .unwrap();
+        let a = &partial.default_session.logon_actions[0];
+        assert!(a.enabled);
+        assert_eq!(a.timeout_ms, DEFAULT_LOGON_TIMEOUT_MS);
     }
 }

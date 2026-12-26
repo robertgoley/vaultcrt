@@ -88,6 +88,10 @@ struct SessionTab {
     ssh_client: Option<SshClient>,
     status: String,
     view: TermView,
+    /// Logon Actions runner for this tab.
+    logon: Arc<vaultcrt_net::logon_actions::LogonSlot>,
+    /// Set once the tab has been observed connected (to abort logon actions on disconnect).
+    was_connected: bool,
 }
 
 /// Parameters for a background connection attempt.
@@ -377,6 +381,45 @@ impl VaultCRTApp {
         }
     }
 
+    /// Starts Logon Actions for a tab and sends any immediate-step output.
+    fn start_logon_actions(
+        &mut self,
+        tab_id: Uuid,
+        actions: &[vaultcrt_core::config::LogonAction],
+    ) {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        tab.logon.start(actions, std::time::Instant::now());
+        for bytes in tab.logon.take_pending() {
+            let _ = tab.transport.send_bytes(&bytes);
+        }
+    }
+
+    /// Polls Logon Action timeouts and aborts runners whose tab disconnected.
+    fn poll_logon_actions(&mut self) {
+        let now = std::time::Instant::now();
+        let mut next_wake: Option<std::time::Duration> = None;
+        for tab in self.tabs.values_mut() {
+            let connected = tab.transport.is_connected();
+            if connected {
+                tab.was_connected = true;
+            } else if tab.was_connected && tab.logon.is_running() {
+                tab.logon.abort();
+            }
+            if tab.logon.is_running() {
+                tab.logon.poll(now);
+                if let Some(d) = tab.logon.time_to_timeout(now) {
+                    next_wake = Some(next_wake.map_or(d, |n| n.min(d)));
+                }
+            }
+        }
+        if let Some(d) = next_wake {
+            self.ctx
+                .request_repaint_after(d + std::time::Duration::from_millis(20));
+        }
+    }
+
     fn persist(&mut self, notice: String) {
         match self.tree.save_to_toml_atomic(&self.config_path) {
             Ok(()) => {
@@ -398,19 +441,28 @@ impl VaultCRTApp {
         (shared, feeder)
     }
 
-    /// Output sink that feeds the terminal, writes to any active session log, and sends terminal replies back.
+    /// Output sink that feeds the terminal, writes to any active session log, runs Logon
+    /// Actions (expect/send) against incoming output, and sends terminal replies back.
     fn make_sink(
         &self,
         feeder: Arc<Mutex<Feeder>>,
         reply_to: Arc<SwitchableTransport>,
         log: Arc<SessionLogSlot>,
+        logon: Arc<vaultcrt_net::logon_actions::LogonSlot>,
     ) -> vaultcrt_net::OutputSink {
         let throttler = RepaintThrottler::new(self.ctx.clone(), 16);
         Arc::new(move |bytes| {
-            log.write(bytes);
-            let (replies, _) = feeder.lock().feed(bytes);
-            if !replies.is_empty() {
-                let _ = reply_to.send_bytes(&replies);
+            let result = logon.on_output(bytes, std::time::Instant::now());
+            let bytes: &[u8] = &result.display;
+            if !bytes.is_empty() {
+                log.write(bytes);
+                let (replies, _) = feeder.lock().feed(bytes);
+                if !replies.is_empty() {
+                    let _ = reply_to.send_bytes(&replies);
+                }
+            }
+            for send in &result.sends {
+                let _ = reply_to.send_bytes(send);
             }
             throttler.request_repaint();
         })
@@ -420,7 +472,8 @@ impl VaultCRTApp {
         let (shared, feeder) = self.make_terminal();
         let sw = SwitchableTransport::new(ProtocolKind::LocalShell);
         let log = Arc::new(SessionLogSlot::new());
-        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone());
+        let logon = Arc::new(vaultcrt_net::logon_actions::LogonSlot::default());
+        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone(), logon.clone());
         let emulation = Emulation::Xterm256Color;
         let local = Arc::new(LocalPtyTransport::spawn(
             80,
@@ -443,12 +496,15 @@ impl VaultCRTApp {
             None,
             log_cfg,
             log,
+            logon.clone(),
         );
         self.maybe_autostart_log(id);
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.switchable = Some(sw);
             tab.status = "Connected".into();
         }
+        let actions = self.tree.default_session.logon_actions.clone();
+        self.start_logon_actions(id, &actions);
         Ok(id)
     }
 
@@ -456,7 +512,8 @@ impl VaultCRTApp {
         let (shared, feeder) = self.make_terminal();
         let sw = SwitchableTransport::new(ProtocolKind::Mock);
         let log = Arc::new(SessionLogSlot::new());
-        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone());
+        let logon = Arc::new(vaultcrt_net::logon_actions::LogonSlot::default());
+        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone(), logon.clone());
         let mock = MockTransport::new(sink, true);
         sw.attach(mock.clone());
         mock.inject_output(
@@ -474,12 +531,15 @@ impl VaultCRTApp {
             Some(mock.clone()),
             log_cfg,
             log,
+            logon.clone(),
         );
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.switchable = Some(sw);
             tab.mock = Some(mock);
             tab.status = "Connected".into();
         }
+        let actions = self.tree.default_session.logon_actions.clone();
+        self.start_logon_actions(id, &actions);
         // Keep registry pointing at the mock so term_inject_bytes works.
         if let Some(tab) = self.tabs.get(&id) {
             self.registry.register(TabHandle {
@@ -507,6 +567,7 @@ impl VaultCRTApp {
         mock: Option<Arc<MockTransport>>,
         log_config: SessionLogConfig,
         log: Arc<SessionLogSlot>,
+        logon: Arc<vaultcrt_net::logon_actions::LogonSlot>,
     ) -> Uuid {
         let id = Uuid::new_v4();
         let view = TermView::new(egui::Id::NULL.with(("vaultcrt-tab", id)));
@@ -541,6 +602,8 @@ impl VaultCRTApp {
                 view,
                 session_id: None,
                 highlight_set: self.tree.default_session.highlight_set.clone(),
+                logon,
+                was_connected: false,
             },
         );
         self.dock_state.push_to_focused_leaf(id);
@@ -574,7 +637,8 @@ impl VaultCRTApp {
         let (shared, feeder) = self.make_terminal();
         let sw = SwitchableTransport::new(protocol);
         let log = Arc::new(SessionLogSlot::new());
-        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone());
+        let logon = Arc::new(vaultcrt_net::logon_actions::LogonSlot::default());
+        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone(), logon.clone());
         let transport: Arc<dyn Transport> = sw.clone();
         let id = self.insert_tab(
             &spec.title,
@@ -587,8 +651,12 @@ impl VaultCRTApp {
             None,
             spec.cfg.logging.clone(),
             log,
+            logon.clone(),
         );
         self.maybe_autostart_log(id);
+        // Start expect/send automation before the transport attaches so early prompts
+        // (e.g. a login banner) are not missed; sends are buffered until attached.
+        self.start_logon_actions(id, &spec.cfg.logon_actions);
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.font_family = spec.cfg.font_family.clone();
             tab.font_size = clamp_font_size(spec.cfg.font_size);
@@ -740,6 +808,7 @@ impl VaultCRTApp {
     }
 
     fn poll_events(&mut self) {
+        self.poll_logon_actions();
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
                 ConnEvent::HostKey {
@@ -2593,6 +2662,7 @@ impl eframe::App for VaultCRTApp {
             self.sftp_panel.disconnect_if_tab(id);
             let fwd_ids = self.forwarding_manager.remove_tab(id);
             if let Some(tab) = self.tabs.remove(&id) {
+                tab.logon.abort();
                 for fid in fwd_ids {
                     if let Some(running) = self.running_forwards.remove(&fid)
                         && let Some(client) = tab.ssh_client.clone()

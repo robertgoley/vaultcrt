@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 pub mod local_pty;
+pub mod logon_actions;
 pub mod mock;
 pub mod recording;
 pub mod sftp;
