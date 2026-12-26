@@ -211,6 +211,7 @@ pub struct VaultCRTApp {
     font_dialog_bg: String,
     show_global_settings: bool,
     options_dialog: crate::options_dialog::OptionsDialogState,
+    import_dialog: crate::import_dialog::ImportDialogState,
     status_notice: Option<String>,
     events_tx: Sender<ConnEvent>,
     events_rx: Receiver<ConnEvent>,
@@ -325,6 +326,7 @@ impl VaultCRTApp {
             font_dialog_bg: String::new(),
             show_global_settings: false,
             options_dialog: crate::options_dialog::OptionsDialogState::default(),
+            import_dialog: crate::import_dialog::ImportDialogState::default(),
             status_notice: mcp_notice.or(load_notice),
             events_tx,
             events_rx,
@@ -1292,6 +1294,17 @@ impl VaultCRTApp {
                 OptionsOutcome::Reverted | OptionsOutcome::None => {}
             }
         }
+        if self.import_dialog.open
+            && let crate::import_dialog::ImportOutcome::Imported(msg) =
+                crate::import_dialog::show_import_dialog(
+                    ctx,
+                    &mut self.import_dialog,
+                    &mut self.tree,
+                )
+        {
+            self.persist(msg);
+        }
+
         if self.show_global_settings {
             self.show_global_settings_dialog(ctx);
         }
@@ -2156,6 +2169,11 @@ impl VaultCRTApp {
                         .clicked()
                     {
                         self.toggle_active_logging();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Import Profiles...").clicked() {
+                        self.import_dialog.open_dialog();
                         ui.close();
                     }
                     ui.separator();
