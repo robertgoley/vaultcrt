@@ -212,6 +212,7 @@ pub struct VaultCRTApp {
     show_global_settings: bool,
     options_dialog: crate::options_dialog::OptionsDialogState,
     import_dialog: crate::import_dialog::ImportDialogState,
+    export_dialog: crate::export_dialog::ExportDialogState,
     status_notice: Option<String>,
     events_tx: Sender<ConnEvent>,
     events_rx: Receiver<ConnEvent>,
@@ -327,6 +328,7 @@ impl VaultCRTApp {
             show_global_settings: false,
             options_dialog: crate::options_dialog::OptionsDialogState::default(),
             import_dialog: crate::import_dialog::ImportDialogState::default(),
+            export_dialog: crate::export_dialog::ExportDialogState::default(),
             status_notice: mcp_notice.or(load_notice),
             events_tx,
             events_rx,
@@ -1305,6 +1307,9 @@ impl VaultCRTApp {
             self.persist(msg);
         }
 
+        if self.export_dialog.open {
+            crate::export_dialog::show_export_dialog(ctx, &mut self.export_dialog, &self.tree);
+        }
         if self.show_global_settings {
             self.show_global_settings_dialog(ctx);
         }
@@ -2174,6 +2179,10 @@ impl VaultCRTApp {
                     ui.separator();
                     if ui.button("Import Profiles...").clicked() {
                         self.import_dialog.open_dialog();
+                        ui.close();
+                    }
+                    if ui.button("Export Profiles...").clicked() {
+                        self.export_dialog.open_dialog();
                         ui.close();
                     }
                     ui.separator();

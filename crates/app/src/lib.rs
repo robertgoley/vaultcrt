@@ -6,6 +6,7 @@ pub mod button_editor;
 pub mod close_confirm;
 pub mod command_manager;
 pub mod command_window;
+pub mod export_dialog;
 pub mod find_bar;
 pub mod fonts;
 pub mod forwarding_manager;
