@@ -104,6 +104,13 @@ pub struct TermStyle<'a> {
     pub option_as_meta: bool,
     pub copy_on_select: bool,
     pub cursor_blink: bool,
+    /// Configured default text color (HTML color setting). `None` uses `scheme.foreground`.
+    /// Only replaces the *default* foreground; explicit ANSI, 256-color and truecolor
+    /// foregrounds from the remote still win.
+    pub default_fg: Option<Color32>,
+    /// Configured default background color (HTML color setting). `None` uses
+    /// `scheme.background`. Explicit ANSI, 256-color and truecolor backgrounds still win.
+    pub default_bg: Option<Color32>,
 }
 
 /// Per-pane widget state that survives between frames.
@@ -199,24 +206,50 @@ fn mul(c: Color32, f: f32) -> Color32 {
     )
 }
 
+/// Default foreground/background overrides for one pane (already resolved to RGB).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DefaultColors {
+    pub fg: Option<Color32>,
+    pub bg: Option<Color32>,
+}
+
+impl DefaultColors {
+    pub fn from_style(style: &TermStyle<'_>) -> Self {
+        Self {
+            fg: style.default_fg,
+            bg: style.default_bg,
+        }
+    }
+}
+
 /// Palette lookup honouring OSC 4/10/11/12 overrides.
-fn palette(idx: usize, colors: &Colors, scheme: &Scheme) -> Color32 {
+///
+/// Precedence for the default foreground (256/267) and background (257): an OSC 10/11
+/// override from the remote, then the configured HTML default color, then the scheme.
+/// ANSI 0-15 and the 256-color cube are never affected by the configured defaults.
+fn palette(idx: usize, colors: &Colors, scheme: &Scheme, defaults: DefaultColors) -> Color32 {
     if let Some(c) = colors[idx] {
         return rgb(c);
     }
     match idx {
         0..=15 => scheme.ansi[idx],
         16..=255 => xterm_256(idx as u8),
-        256 | 267 => scheme.foreground,
-        257 => scheme.background,
+        256 | 267 => defaults.fg.unwrap_or(scheme.foreground),
+        257 => defaults.bg.unwrap_or(scheme.background),
         258 => scheme.cursor,
-        259..=266 => mul(palette(idx - 259, colors, scheme), DIM_FACTOR),
-        268 => mul(palette(256, colors, scheme), DIM_FACTOR),
-        _ => scheme.foreground,
+        259..=266 => mul(palette(idx - 259, colors, scheme, defaults), DIM_FACTOR),
+        268 => mul(palette(256, colors, scheme, defaults), DIM_FACTOR),
+        _ => defaults.fg.unwrap_or(scheme.foreground),
     }
 }
 
-fn resolve_fg(color: Color, flags: Flags, colors: &Colors, scheme: &Scheme) -> Color32 {
+fn resolve_fg(
+    color: Color,
+    flags: Flags,
+    colors: &Colors,
+    scheme: &Scheme,
+    defaults: DefaultColors,
+) -> Color32 {
     let dim = flags.contains(Flags::DIM);
     match color {
         Color::Spec(c) => {
@@ -226,7 +259,12 @@ fn resolve_fg(color: Color, flags: Flags, colors: &Colors, scheme: &Scheme) -> C
                 rgb(c)
             }
         }
-        Color::Named(n) => palette(if dim { n.to_dim() } else { n } as usize, colors, scheme),
+        Color::Named(n) => palette(
+            if dim { n.to_dim() } else { n } as usize,
+            colors,
+            scheme,
+            defaults,
+        ),
         Color::Indexed(i) => {
             let i = i as usize;
             let idx = if dim && !flags.contains(Flags::BOLD) {
@@ -238,19 +276,46 @@ fn resolve_fg(color: Color, flags: Flags, colors: &Colors, scheme: &Scheme) -> C
             } else {
                 i
             };
-            palette(idx, colors, scheme)
+            palette(idx, colors, scheme, defaults)
         }
     }
 }
 
 /// `None` means the default background (not painted per cell).
-fn resolve_bg(color: Color, colors: &Colors, scheme: &Scheme) -> Option<Color32> {
+fn resolve_bg(
+    color: Color,
+    colors: &Colors,
+    scheme: &Scheme,
+    defaults: DefaultColors,
+) -> Option<Color32> {
     match color {
         Color::Named(NamedColor::Background) => None,
         Color::Spec(c) => Some(rgb(c)),
-        Color::Named(n) => Some(palette(n as usize, colors, scheme)),
-        Color::Indexed(i) => Some(palette(i as usize, colors, scheme)),
+        Color::Named(n) => Some(palette(n as usize, colors, scheme, defaults)),
+        Color::Indexed(i) => Some(palette(i as usize, colors, scheme, defaults)),
     }
+}
+
+/// Resolves a cell's final painted foreground and background (`None` background means the
+/// pane's default background), applying `Flags::INVERSE`.
+#[cfg(test)]
+fn resolve_cell_colors(
+    fg: Color,
+    bg: Color,
+    flags: Flags,
+    colors: &Colors,
+    scheme: &Scheme,
+    defaults: DefaultColors,
+) -> (Color32, Option<Color32>) {
+    let mut out_fg = resolve_fg(fg, flags, colors, scheme, defaults);
+    let mut out_bg = resolve_bg(bg, colors, scheme, defaults);
+    if flags.contains(Flags::INVERSE) {
+        let default_bg = palette(NamedColor::Background as usize, colors, scheme, defaults);
+        let new_fg = out_bg.unwrap_or(default_bg);
+        out_bg = Some(out_fg);
+        out_fg = new_fg;
+    }
+    (out_fg, out_bg)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -897,6 +962,7 @@ pub fn show(
     // ----- render ------------------------------------------------------------------------
     let painter = ui.painter_at(rect);
     let scheme = style.scheme;
+    let defaults = DefaultColors::from_style(style);
     let find_history = find.map(|_| shared_history(shared));
     let find = find.map(|f| FindHighlightsRef {
         matches: &f.matches,
@@ -944,7 +1010,8 @@ pub fn show(
     };
     let content = term.renderable_content();
     let colors = content.colors;
-    let default_bg = palette(257, colors, scheme);
+    let default_bg = palette(257, colors, scheme, defaults);
+    let default_fg = palette(NamedColor::Foreground as usize, colors, scheme, defaults);
     painter.rect_filled(rect, CornerRadius::ZERO, default_bg);
 
     let offset = content.display_offset;
@@ -983,7 +1050,7 @@ pub fn show(
         if flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
-        let mut fg = resolve_fg(indexed.cell.fg, flags, colors, scheme);
+        let mut fg = resolve_fg(indexed.cell.fg, flags, colors, scheme, defaults);
         if let Some(hl) = row_highlights
             .get(row)
             .and_then(|r| r.as_ref())
@@ -993,7 +1060,7 @@ pub fn show(
         {
             fg = hl;
         }
-        let mut bg = resolve_bg(indexed.cell.bg, colors, scheme);
+        let mut bg = resolve_bg(indexed.cell.bg, colors, scheme, defaults);
         if flags.contains(Flags::INVERSE) {
             let new_fg = bg.unwrap_or(default_bg);
             bg = Some(fg);
@@ -1059,7 +1126,7 @@ pub fn show(
             underline_color: indexed
                 .cell
                 .underline_color()
-                .map(|c| resolve_fg(c, flags, colors, scheme)),
+                .map(|c| resolve_fg(c, flags, colors, scheme, defaults)),
             strike: flags.contains(Flags::STRIKEOUT),
         };
 
@@ -1290,15 +1357,12 @@ pub fn show(
         let anchor = cursor_rect.unwrap_or_else(|| Rect::from_min_size(origin, cell));
         if !view.preedit.is_empty() {
             let font = FontId::new(style.font_size, family(&style.font_family, false, false));
-            let galley = painter.layout_no_wrap(view.preedit.clone(), font, scheme.foreground);
+            let preedit_fg = default_fg;
+            let galley = painter.layout_no_wrap(view.preedit.clone(), font, preedit_fg);
             let r = Rect::from_min_size(anchor.min, vec2(galley.size().x.max(cell.x), cell.y));
             painter.rect_filled(r, CornerRadius::ZERO, default_bg);
-            painter.galley(anchor.min, galley, scheme.foreground);
-            painter.hline(
-                r.x_range(),
-                r.bottom() - 1.0,
-                Stroke::new(1.0, scheme.foreground),
-            );
+            painter.galley(anchor.min, galley, preedit_fg);
+            painter.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, preedit_fg));
         }
         let to_global = ui
             .ctx()
@@ -1593,5 +1657,150 @@ mod font_metric_tests {
             large.y > small.y,
             "expected cell height to grow: {small:?} -> {large:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod color_override_tests {
+    use super::*;
+    use vaultcrt_term::scheme::SCHEMES;
+
+    fn c32([r, g, b]: [u8; 3]) -> Color32 {
+        Color32::from_rgb(r, g, b)
+    }
+
+    fn custom() -> DefaultColors {
+        DefaultColors {
+            fg: Some(c32(
+                vaultcrt_core::color::parse_html_color("#d8dee9").unwrap()
+            )),
+            bg: Some(c32(vaultcrt_core::color::parse_html_color("navy").unwrap())),
+        }
+    }
+
+    const FG: Color = Color::Named(NamedColor::Foreground);
+    const BG: Color = Color::Named(NamedColor::Background);
+
+    #[test]
+    fn default_cells_use_configured_html_colors() {
+        let scheme = &SCHEMES[0];
+        let colors = Colors::default();
+        let d = custom();
+        assert_eq!(
+            palette(257, &colors, scheme, d),
+            Color32::from_rgb(0, 0, 128)
+        );
+        let (fg, bg) = resolve_cell_colors(FG, BG, Flags::empty(), &colors, scheme, d);
+        assert_eq!(fg, Color32::from_rgb(0xd8, 0xde, 0xe9));
+        assert_eq!(bg, None, "default background is the canvas fill");
+
+        // Dim default foreground is scaled from the configured color.
+        let dim = resolve_fg(FG, Flags::DIM, &colors, scheme, d);
+        assert_eq!(dim, mul(Color32::from_rgb(0xd8, 0xde, 0xe9), DIM_FACTOR));
+        // Bright foreground follows the configured default too.
+        let bright = resolve_fg(
+            Color::Named(NamedColor::BrightForeground),
+            Flags::empty(),
+            &colors,
+            scheme,
+            d,
+        );
+        assert_eq!(bright, Color32::from_rgb(0xd8, 0xde, 0xe9));
+    }
+
+    #[test]
+    fn unset_defaults_keep_scheme_colors() {
+        let scheme = &SCHEMES[0];
+        let colors = Colors::default();
+        let d = DefaultColors::default();
+        assert_eq!(palette(257, &colors, scheme, d), scheme.background);
+        let (fg, _) = resolve_cell_colors(FG, BG, Flags::empty(), &colors, scheme, d);
+        assert_eq!(fg, scheme.foreground);
+    }
+
+    #[test]
+    fn explicit_ansi_256_and_truecolor_override_custom_defaults() {
+        let scheme = &SCHEMES[0];
+        let colors = Colors::default();
+        let d = custom();
+        let none = Flags::empty();
+
+        // `ls --color` style: green executables, blue directories, bold bright blue.
+        let (fg, _) = resolve_cell_colors(
+            Color::Named(NamedColor::Green),
+            BG,
+            none,
+            &colors,
+            scheme,
+            d,
+        );
+        assert_eq!(fg, scheme.ansi[2]);
+        let (fg, _) =
+            resolve_cell_colors(Color::Named(NamedColor::Blue), BG, none, &colors, scheme, d);
+        assert_eq!(fg, scheme.ansi[4]);
+        let (fg, _) = resolve_cell_colors(
+            Color::Named(NamedColor::BrightBlue),
+            BG,
+            Flags::BOLD,
+            &colors,
+            scheme,
+            d,
+        );
+        assert_eq!(fg, scheme.ansi[12]);
+
+        // Explicit ANSI background (e.g. SGR 41 red background) overrides custom bg.
+        let (_, bg) =
+            resolve_cell_colors(FG, Color::Named(NamedColor::Red), none, &colors, scheme, d);
+        assert_eq!(bg, Some(scheme.ansi[1]));
+        let (_, bg) = resolve_cell_colors(
+            FG,
+            Color::Named(NamedColor::Background),
+            none,
+            &colors,
+            scheme,
+            d,
+        );
+        assert_eq!(bg, None);
+
+        // 256-color.
+        let (fg, _) = resolve_cell_colors(Color::Indexed(196), BG, none, &colors, scheme, d);
+        assert_eq!(fg, Color32::from_rgb(255, 0, 0));
+        let (fg, _) = resolve_cell_colors(Color::Indexed(2), BG, none, &colors, scheme, d);
+        assert_eq!(fg, scheme.ansi[2]);
+        let (_, bg) = resolve_cell_colors(FG, Color::Indexed(21), none, &colors, scheme, d);
+        assert_eq!(bg, Some(xterm_256(21)));
+
+        // 24-bit truecolor.
+        let spec = alacritty_terminal::vte::ansi::Rgb { r: 1, g: 2, b: 3 };
+        let (fg, _) = resolve_cell_colors(Color::Spec(spec), BG, none, &colors, scheme, d);
+        assert_eq!(fg, Color32::from_rgb(1, 2, 3));
+        let (_, bg) = resolve_cell_colors(FG, Color::Spec(spec), none, &colors, scheme, d);
+        assert_eq!(bg, Some(Color32::from_rgb(1, 2, 3)));
+    }
+
+    #[test]
+    fn inverse_swaps_custom_default_colors() {
+        let scheme = &SCHEMES[0];
+        let colors = Colors::default();
+        let d = custom();
+        let (fg, bg) = resolve_cell_colors(FG, BG, Flags::INVERSE, &colors, scheme, d);
+        assert_eq!(fg, Color32::from_rgb(0, 0, 128), "inverse fg = custom bg");
+        assert_eq!(
+            bg,
+            Some(Color32::from_rgb(0xd8, 0xde, 0xe9)),
+            "inverse bg = custom fg"
+        );
+
+        // Inverse with an explicit ANSI foreground swaps that color into the background.
+        let (fg, bg) = resolve_cell_colors(
+            Color::Named(NamedColor::Green),
+            BG,
+            Flags::INVERSE,
+            &colors,
+            scheme,
+            d,
+        );
+        assert_eq!(fg, Color32::from_rgb(0, 0, 128));
+        assert_eq!(bg, Some(scheme.ansi[2]));
     }
 }

@@ -2,9 +2,11 @@
 
 use eframe::egui::{self, Color32, RichText};
 use uuid::Uuid;
+use vaultcrt_core::color::{format_html_color, parse_html_color};
 use vaultcrt_core::config::{
     DEFAULT_FONT_SIZE, ForwardKind, JumpHostEntry, MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward,
     ResolvedJumpStep, SessionConfig, SessionLogOverride, SessionNode, SessionOverride, SessionTree,
+    color_setting_rgb,
 };
 
 use crate::fonts::{BUILTIN_FONT_LABEL, DiscoveredFont};
@@ -39,6 +41,10 @@ pub struct SessionForm {
     pub emulation: Option<Emulation>,
     pub font_family: String,
     pub font_size: String,
+    /// HTML default terminal foreground override (empty = inherit).
+    pub foreground_color: String,
+    /// HTML default terminal background override (empty = inherit).
+    pub background_color: String,
     /// Port forwards (-L / -R / dynamic SOCKS5 -D) configured for this session.
     pub forwards: Vec<ForwardRow>,
     /// SecureCRT-style log path template (%Y,%M,%D,%h,%m,%s,%H,%S).
@@ -151,6 +157,8 @@ impl Default for SessionForm {
             emulation: None,
             font_family: String::new(),
             font_size: String::new(),
+            foreground_color: String::new(),
+            background_color: String::new(),
             forwards: Vec::new(),
             log_file_template: String::new(),
             log_auto_start: None,
@@ -193,6 +201,8 @@ impl SessionForm {
             emulation: o.emulation,
             font_family: o.font_family.clone().unwrap_or_default(),
             font_size: o.font_size.map(format_font_size).unwrap_or_default(),
+            foreground_color: o.foreground_color.clone().unwrap_or_default(),
+            background_color: o.background_color.clone().unwrap_or_default(),
             forwards: o
                 .forwards
                 .iter()
@@ -269,6 +279,8 @@ impl SessionForm {
                 }
             }
         };
+        o.foreground_color = parse_color_field(&self.foreground_color, "Foreground color")?;
+        o.background_color = parse_color_field(&self.background_color, "Background color")?;
         if self.protocol == ProtocolKind::Ssh2 || !self.forwards.is_empty() {
             let mut forwards = Vec::with_capacity(self.forwards.len());
             for (i, row) in self.forwards.iter().enumerate() {
@@ -334,6 +346,59 @@ pub enum DialogOutcome {
     Changed(String),
 }
 
+/// Validates an HTML color form field: blank = inherit (`None`), otherwise normalized `#rrggbb`.
+pub fn parse_color_field(value: &str, label: &str) -> Result<Option<String>, String> {
+    let t = value.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    parse_html_color(t)
+        .map(|rgb| Some(format_html_color(rgb)))
+        .map_err(|e| format!("{label}: {e}"))
+}
+
+/// One HTML color editor row: text input, synced color swatch/picker, and Inherit/Reset.
+/// `inherited` is the color shown when the field is blank.
+pub fn html_color_edit(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    inherited: [u8; 3],
+    hint: &str,
+    reset_label: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(hint.to_string())
+                .desired_width(120.0),
+        );
+        let parsed = color_setting_rgb(Some(text.as_str()));
+        let mut rgb = parsed.unwrap_or(inherited);
+        let before = rgb;
+        if ui
+            .color_edit_button_srgb(&mut rgb)
+            .on_hover_text("Pick a color")
+            .changed()
+            && rgb != before
+        {
+            *text = format_html_color(rgb);
+        }
+        if ui
+            .small_button(reset_label)
+            .on_hover_text("Clear this override")
+            .clicked()
+        {
+            text.clear();
+        }
+    });
+    let t = text.trim();
+    if !t.is_empty()
+        && let Err(e) = parse_html_color(t)
+    {
+        ui.colored_label(Color32::from_rgb(220, 90, 90), e);
+    }
+}
+
 fn folder_label(tree: &SessionTree, parent: Option<Uuid>) -> String {
     parent
         .and_then(|p| {
@@ -367,7 +432,12 @@ fn format_font_size(size: f32) -> String {
     }
 }
 
-fn session_form_ui(ui: &mut egui::Ui, form: &mut SessionForm, fonts: &[DiscoveredFont]) {
+fn session_form_ui(
+    ui: &mut egui::Ui,
+    form: &mut SessionForm,
+    fonts: &[DiscoveredFont],
+    inherited: &SessionConfig,
+) {
     egui::Grid::new("session_form_grid")
         .num_columns(2)
         .spacing([10.0, 6.0])
@@ -485,6 +555,26 @@ fn session_form_ui(ui: &mut egui::Ui, form: &mut SessionForm, fonts: &[Discovere
                 egui::TextEdit::singleline(&mut form.font_size)
                     .hint_text(format!("inherit ({})", DEFAULT_FONT_SIZE as u32))
                     .desired_width(90.0),
+            );
+            ui.end_row();
+            ui.label("Foreground color:");
+            let inh_fg = inherited.resolved_foreground_rgb([0xdc, 0xde, 0xe4]);
+            html_color_edit(
+                ui,
+                &mut form.foreground_color,
+                inh_fg,
+                &format!("inherit ({})", format_html_color(inh_fg)),
+                "Inherit",
+            );
+            ui.end_row();
+            ui.label("Background color:");
+            let inh_bg = inherited.resolved_background_rgb([0x15, 0x15, 0x17]);
+            html_color_edit(
+                ui,
+                &mut form.background_color,
+                inh_bg,
+                &format!("inherit ({})", format_html_color(inh_bg)),
+                "Inherit",
             );
             ui.end_row();
             ui.label("Log file:");
@@ -791,7 +881,8 @@ fn show_session_dialog(
         egui::ScrollArea::vertical()
             .max_height(540.0)
             .show(ui, |ui| {
-                session_form_ui(ui, form, fonts);
+                let inherited = tree.inherited_config_in_folder(*parent);
+                session_form_ui(ui, form, fonts, &inherited);
                 if form.protocol == ProtocolKind::Ssh2 {
                     jump_hosts_ui(ui, form, tree, editing_id);
                     forwards_ui(ui, &mut form.forwards);
@@ -1169,6 +1260,45 @@ fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_form_html_colors_validate_normalize_and_inherit() {
+        let mut f = SessionForm {
+            name: "web".into(),
+            host: "10.0.0.1".into(),
+            ..Default::default()
+        };
+        let (_, o) = f.to_overrides(&SessionOverride::default()).unwrap();
+        assert_eq!(o.foreground_color, None);
+        assert_eq!(o.background_color, None);
+
+        f.foreground_color = " #D8DEE9 ".into();
+        f.background_color = "Navy".into();
+        let (_, o) = f.to_overrides(&SessionOverride::default()).unwrap();
+        assert_eq!(o.foreground_color.as_deref(), Some("#d8dee9"));
+        assert_eq!(o.background_color.as_deref(), Some("#000080"));
+        let back = SessionForm::from_session("web", &o);
+        assert_eq!(back.foreground_color, "#d8dee9");
+        assert_eq!(back.background_color, "#000080");
+
+        f.background_color = "#0f8".into();
+        let (_, o) = f.to_overrides(&SessionOverride::default()).unwrap();
+        assert_eq!(o.background_color.as_deref(), Some("#00ff88"));
+
+        f.foreground_color = "not-a-color".into();
+        assert!(
+            f.to_overrides(&SessionOverride::default())
+                .unwrap_err()
+                .contains("Foreground color")
+        );
+        f.foreground_color.clear();
+        f.background_color = "#12345".into();
+        assert!(
+            f.to_overrides(&SessionOverride::default())
+                .unwrap_err()
+                .contains("Background color")
+        );
+    }
 
     #[test]
     fn session_form_validation_and_override_conversion() {

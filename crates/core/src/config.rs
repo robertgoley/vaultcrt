@@ -332,6 +332,28 @@ pub fn clamp_font_size(size: f32) -> f32 {
     }
 }
 
+/// Normalizes a stored color setting: blank means unset, valid colors become lowercase
+/// `#rrggbb`, and unrecognized text is kept (trimmed) so resolution can fall back safely.
+fn normalize_color_setting(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(match crate::color::parse_html_color(trimmed) {
+        Ok(rgb) => crate::color::format_html_color(rgb),
+        Err(_) => trimmed.to_string(),
+    })
+}
+
+/// Parses an optional stored HTML color, returning `None` when unset, blank, or invalid.
+pub fn color_setting_rgb(value: Option<&str>) -> Option<[u8; 3]> {
+    let v = value?.trim();
+    if v.is_empty() {
+        return None;
+    }
+    crate::color::parse_html_color(v).ok()
+}
+
 /// Concrete, fully resolved session configuration (also used as the root `Default` session).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -346,6 +368,15 @@ pub struct SessionConfig {
     /// `None` or empty uses VaultCRT's built-in monospace font.
     pub font_family: Option<String>,
     pub font_size: f32,
+    /// Default terminal text color as an HTML color (`#RRGGBB`, `#RGB`, or a CSS name).
+    /// `None` uses the active color scheme's foreground. Explicit ANSI / 256 / truecolor
+    /// output from programs still overrides it.
+    #[serde(default)]
+    pub foreground_color: Option<String>,
+    /// Default terminal background color as an HTML color. `None` uses the active color
+    /// scheme's background. Explicit ANSI / 256 / truecolor backgrounds still override it.
+    #[serde(default)]
+    pub background_color: Option<String>,
     pub scrollback_lines: usize,
     pub auth_method: AuthMethod,
     pub identity_file: Option<String>,
@@ -370,6 +401,8 @@ impl Default for SessionConfig {
             color_scheme: "TernaryShell Dark".to_string(),
             font_family: None,
             font_size: DEFAULT_FONT_SIZE,
+            foreground_color: None,
+            background_color: None,
             scrollback_lines: 10_000,
             auth_method: AuthMethod::Auto,
             identity_file: None,
@@ -381,6 +414,30 @@ impl Default for SessionConfig {
             log_file: None,
             logging: SessionLogConfig::default(),
         }
+    }
+}
+
+impl SessionConfig {
+    /// Configured default terminal foreground RGB, or `None` to use the color scheme's.
+    pub fn foreground_rgb(&self) -> Option<[u8; 3]> {
+        color_setting_rgb(self.foreground_color.as_deref())
+    }
+
+    /// Configured default terminal background RGB, or `None` to use the color scheme's.
+    pub fn background_rgb(&self) -> Option<[u8; 3]> {
+        color_setting_rgb(self.background_color.as_deref())
+    }
+
+    /// Effective default foreground RGB, falling back to `fallback` (the scheme color)
+    /// when unset or invalid.
+    pub fn resolved_foreground_rgb(&self, fallback: [u8; 3]) -> [u8; 3] {
+        self.foreground_rgb().unwrap_or(fallback)
+    }
+
+    /// Effective default background RGB, falling back to `fallback` (the scheme color)
+    /// when unset or invalid.
+    pub fn resolved_background_rgb(&self, fallback: [u8; 3]) -> [u8; 3] {
+        self.background_rgb().unwrap_or(fallback)
     }
 }
 
@@ -396,6 +453,10 @@ pub struct SessionOverride {
     pub color_scheme: Option<String>,
     pub font_family: Option<String>,
     pub font_size: Option<f32>,
+    /// HTML color override; `Some("")` clears back to the inherited / scheme color.
+    pub foreground_color: Option<String>,
+    /// HTML color override; `Some("")` clears back to the inherited / scheme color.
+    pub background_color: Option<String>,
     pub scrollback_lines: Option<usize>,
     pub auth_method: Option<AuthMethod>,
     pub identity_file: Option<String>,
@@ -438,6 +499,12 @@ impl SessionOverride {
         }
         if let Some(v) = self.font_size {
             base.font_size = clamp_font_size(v);
+        }
+        if let Some(ref v) = self.foreground_color {
+            base.foreground_color = normalize_color_setting(v);
+        }
+        if let Some(ref v) = self.background_color {
+            base.background_color = normalize_color_setting(v);
         }
         if let Some(v) = self.scrollback_lines {
             base.scrollback_lines = v;
@@ -840,6 +907,24 @@ impl SessionTree {
             None
         }
         walk(&mut self.roots, id)
+    }
+
+    /// Effective config inherited by items placed directly in `folder` (`None` = root):
+    /// `default_session` with that folder's and all ancestor folders' defaults applied.
+    pub fn inherited_config_in_folder(&self, folder: Option<Uuid>) -> SessionConfig {
+        let mut chain = Vec::new();
+        let mut cur = folder;
+        while let Some(id) = cur {
+            chain.push(id);
+            cur = self.parent_of(id).flatten();
+        }
+        let mut cfg = self.default_session.clone();
+        for id in chain.into_iter().rev() {
+            if let Some(SessionNode::Folder { defaults, .. }) = self.find_node(id) {
+                cfg = defaults.apply_onto(cfg);
+            }
+        }
+        cfg
     }
 
     /// Parent folder id of id (Some(None) = root, None = not found).
@@ -1841,5 +1926,166 @@ mod confirm_app_close_tests {
         tree.save_to_toml_atomic(&path).unwrap();
         let loaded = SessionTree::load_from_toml(&path).unwrap();
         assert!(!loaded.preferences.confirm_app_close);
+    }
+}
+
+#[cfg(test)]
+mod terminal_color_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_colors_inherit_default_folder_session_and_persist() {
+        let mut tree = SessionTree::default();
+        tree.default_session.foreground_color = Some("#D8DEE9".into());
+        tree.default_session.background_color = Some("navy".into());
+        // Normalize the root defaults the same way overrides are normalized.
+        tree.default_session = SessionOverride {
+            foreground_color: tree.default_session.foreground_color.clone(),
+            background_color: tree.default_session.background_color.clone(),
+            ..Default::default()
+        }
+        .apply_onto(tree.default_session.clone());
+        assert_eq!(
+            tree.default_session.foreground_color.as_deref(),
+            Some("#d8dee9")
+        );
+        assert_eq!(
+            tree.default_session.background_color.as_deref(),
+            Some("#000080")
+        );
+
+        let folder_id = Uuid::new_v4();
+        let s_inherit = Uuid::new_v4();
+        let s_folder = Uuid::new_v4();
+        let s_custom = Uuid::new_v4();
+        let sub_id = Uuid::new_v4();
+        tree.insert_node(
+            None,
+            SessionNode::Folder {
+                id: folder_id,
+                name: "Prod".into(),
+                defaults: SessionOverride {
+                    background_color: Some("#0F8".into()),
+                    ..Default::default()
+                },
+                children: vec![
+                    SessionNode::Session {
+                        id: s_folder,
+                        name: "web-1".into(),
+                        overrides: SessionOverride::default(),
+                    },
+                    SessionNode::Folder {
+                        id: sub_id,
+                        name: "EU".into(),
+                        defaults: SessionOverride::default(),
+                        children: vec![SessionNode::Session {
+                            id: s_inherit,
+                            name: "eu-1".into(),
+                            overrides: SessionOverride::default(),
+                        }],
+                    },
+                    SessionNode::Session {
+                        id: s_custom,
+                        name: "db-1".into(),
+                        overrides: SessionOverride {
+                            foreground_color: Some("Black".into()),
+                            background_color: Some("white".into()),
+                            ..Default::default()
+                        },
+                    },
+                ],
+            },
+        );
+        let plain = Uuid::new_v4();
+        tree.insert_node(
+            None,
+            SessionNode::Session {
+                id: plain,
+                name: "root-session".into(),
+                overrides: SessionOverride::default(),
+            },
+        );
+
+        let (_, root) = tree.resolve_session(plain).unwrap();
+        assert_eq!(root.foreground_rgb(), Some([0xd8, 0xde, 0xe9]));
+        assert_eq!(root.background_rgb(), Some([0x00, 0x00, 0x80]));
+
+        for id in [s_folder, s_inherit] {
+            let (_, cfg) = tree.resolve_session(id).unwrap();
+            assert_eq!(cfg.foreground_rgb(), Some([0xd8, 0xde, 0xe9]));
+            assert_eq!(cfg.background_color.as_deref(), Some("#00ff88"));
+            assert_eq!(cfg.background_rgb(), Some([0x00, 0xff, 0x88]));
+        }
+
+        let (_, custom) = tree.resolve_session(s_custom).unwrap();
+        assert_eq!(custom.foreground_rgb(), Some([0, 0, 0]));
+        assert_eq!(custom.background_rgb(), Some([255, 255, 255]));
+
+        let toml_str = tree.to_toml_string().unwrap();
+        let loaded = SessionTree::from_toml_str(&toml_str).unwrap();
+        let (_, reloaded) = loaded.resolve_session(s_custom).unwrap();
+        assert_eq!(reloaded, custom);
+        let (_, reloaded_folder) = loaded.resolve_session(s_inherit).unwrap();
+        assert_eq!(reloaded_folder.background_rgb(), Some([0x00, 0xff, 0x88]));
+    }
+
+    #[test]
+    fn empty_override_clears_inherited_color_and_invalid_falls_back() {
+        let base = SessionConfig {
+            foreground_color: Some("#112233".into()),
+            background_color: Some("#445566".into()),
+            ..Default::default()
+        };
+        let cleared = SessionOverride {
+            foreground_color: Some("  ".into()),
+            ..Default::default()
+        }
+        .apply_onto(base.clone());
+        assert_eq!(cleared.foreground_color, None);
+        assert_eq!(cleared.background_color.as_deref(), Some("#445566"));
+
+        let invalid = SessionConfig {
+            foreground_color: Some("not-a-color".into()),
+            background_color: Some("#12".into()),
+            ..Default::default()
+        };
+        assert_eq!(invalid.foreground_rgb(), None);
+        assert_eq!(
+            invalid.resolved_foreground_rgb([0xdc, 0xde, 0xe4]),
+            [0xdc, 0xde, 0xe4]
+        );
+        assert_eq!(
+            invalid.resolved_background_rgb([0x15, 0x15, 0x17]),
+            [0x15, 0x15, 0x17]
+        );
+        assert_eq!(base.resolved_foreground_rgb([1, 2, 3]), [0x11, 0x22, 0x33]);
+        assert_eq!(
+            SessionConfig::default().resolved_background_rgb([9, 9, 9]),
+            [9, 9, 9]
+        );
+    }
+
+    #[test]
+    fn legacy_config_without_terminal_colors_loads_unset() {
+        let legacy = r#"
+[default_session]
+username = "rgoley"
+font_size = 14.0
+
+[[roots]]
+kind = "session"
+id = "6f1c2d3e-4a5b-4c6d-8e7f-901234567890"
+name = "old"
+
+[roots.overrides]
+host = "10.0.0.9"
+"#;
+        let tree = SessionTree::from_toml_str(legacy).unwrap();
+        assert_eq!(tree.default_session.foreground_color, None);
+        assert_eq!(tree.default_session.background_color, None);
+        let id = Uuid::parse_str("6f1c2d3e-4a5b-4c6d-8e7f-901234567890").unwrap();
+        let (_, cfg) = tree.resolve_session(id).unwrap();
+        assert_eq!(cfg.foreground_rgb(), None);
+        assert_eq!(cfg.background_rgb(), None);
     }
 }

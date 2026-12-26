@@ -12,9 +12,11 @@ use egui_dock::{DockArea, DockState, Style, TabViewer};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use uuid::Uuid;
+use vaultcrt_core::color::format_html_color;
 use vaultcrt_core::config::{
     MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward, ResolvedJumpStep, SessionConfig, SessionLogConfig,
-    SessionNode, SessionOverride, SessionTree, clamp_font_size, expand_log_template,
+    SessionNode, SessionOverride, SessionTree, clamp_font_size, color_setting_rgb,
+    expand_log_template,
 };
 
 /// Decides whether an `egui_dock` tab close request should actually close the tab.
@@ -68,6 +70,10 @@ struct SessionTab {
     emulation: Emulation,
     font_family: Option<String>,
     font_size: f32,
+    /// Configured default terminal foreground (HTML color string); `None` uses the scheme.
+    foreground_color: Option<String>,
+    /// Configured default terminal background (HTML color string); `None` uses the scheme.
+    background_color: Option<String>,
     log_config: SessionLogConfig,
     log: Arc<SessionLogSlot>,
     shared: SharedTerm,
@@ -183,6 +189,8 @@ pub struct VaultCRTApp {
     show_font_dialog: bool,
     font_dialog_family: String,
     font_dialog_size: f32,
+    font_dialog_fg: String,
+    font_dialog_bg: String,
     show_global_settings: bool,
     status_notice: Option<String>,
     events_tx: Sender<ConnEvent>,
@@ -289,6 +297,8 @@ impl VaultCRTApp {
             show_font_dialog: false,
             font_dialog_family: default_font_family.unwrap_or_default(),
             font_dialog_size: default_font_size,
+            font_dialog_fg: String::new(),
+            font_dialog_bg: String::new(),
             show_global_settings: false,
             status_notice: mcp_notice.or(load_notice),
             events_tx,
@@ -459,6 +469,8 @@ impl VaultCRTApp {
                 emulation,
                 font_family: self.font_family.clone(),
                 font_size: self.font_size,
+                foreground_color: self.tree.default_session.foreground_color.clone(),
+                background_color: self.tree.default_session.background_color.clone(),
                 log_config,
                 log,
                 shared,
@@ -520,6 +532,8 @@ impl VaultCRTApp {
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.font_family = spec.cfg.font_family.clone();
             tab.font_size = clamp_font_size(spec.cfg.font_size);
+            tab.foreground_color = spec.cfg.foreground_color.clone();
+            tab.background_color = spec.cfg.background_color.clone();
             tab.switchable = Some(sw);
             tab.status = format!("Connecting to {}:{}...", spec.cfg.host, spec.cfg.port);
         }
@@ -932,9 +946,23 @@ impl VaultCRTApp {
         if let Some(tab) = self.active_tab.and_then(|id| self.tabs.get(&id)) {
             self.font_dialog_family = tab.font_family.clone().unwrap_or_default();
             self.font_dialog_size = tab.font_size;
+            self.font_dialog_fg = tab.foreground_color.clone().unwrap_or_default();
+            self.font_dialog_bg = tab.background_color.clone().unwrap_or_default();
         } else {
             self.font_dialog_family = self.font_family.clone().unwrap_or_default();
             self.font_dialog_size = self.font_size;
+            self.font_dialog_fg = self
+                .tree
+                .default_session
+                .foreground_color
+                .clone()
+                .unwrap_or_default();
+            self.font_dialog_bg = self
+                .tree
+                .default_session
+                .background_color
+                .clone()
+                .unwrap_or_default();
         }
         self.show_font_dialog = true;
     }
@@ -983,7 +1011,7 @@ impl VaultCRTApp {
 
         let resp = egui::Modal::new(egui::Id::NULL.with("terminal_font_modal")).show(ctx, |ui| {
             ui.set_width(430.0);
-            ui.heading("Terminal Font & Size");
+            ui.heading("Terminal Font & Colors");
             ui.separator();
 
             egui::Grid::new("terminal_font_grid")
@@ -1062,10 +1090,50 @@ impl VaultCRTApp {
             }
 
             ui.separator();
-            ui.label(RichText::new("Preview:").small().weak());
             let scheme = &SCHEMES[self.scheme_index];
+            let scheme_fg = [scheme.foreground.r(), scheme.foreground.g(), scheme.foreground.b()];
+            let scheme_bg = [scheme.background.r(), scheme.background.g(), scheme.background.b()];
+            egui::Grid::new("terminal_color_grid")
+                .num_columns(2)
+                .spacing([10.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Foreground color:");
+                    crate::session_dialogs::html_color_edit(
+                        ui,
+                        &mut self.font_dialog_fg,
+                        scheme_fg,
+                        &format!("scheme default ({})", format_html_color(scheme_fg)),
+                        "Reset",
+                    );
+                    ui.end_row();
+                    ui.label("Background color:");
+                    crate::session_dialogs::html_color_edit(
+                        ui,
+                        &mut self.font_dialog_bg,
+                        scheme_bg,
+                        &format!("scheme default ({})", format_html_color(scheme_bg)),
+                        "Reset",
+                    );
+                    ui.end_row();
+                });
+            ui.label(
+                RichText::new(
+                    "HTML colors: #RRGGBB, #RGB, or a name such as navy. Programs that set \
+                     colors (ls, grep, vim, ...) still override these defaults.",
+                )
+                .small()
+                .weak(),
+            );
+            let fg_rgb = color_setting_rgb(Some(self.font_dialog_fg.as_str())).unwrap_or(scheme_fg);
+            let bg_rgb = color_setting_rgb(Some(self.font_dialog_bg.as_str())).unwrap_or(scheme_bg);
+            let colors_valid = crate::session_dialogs::parse_color_field(&self.font_dialog_fg, "fg")
+                .is_ok()
+                && crate::session_dialogs::parse_color_field(&self.font_dialog_bg, "bg").is_ok();
+
+            ui.separator();
+            ui.label(RichText::new("Preview:").small().weak());
             egui::Frame::NONE
-                .fill(scheme.background)
+                .fill(Color32::from_rgb(bg_rgb[0], bg_rgb[1], bg_rgb[2]))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     let font_id = egui::FontId::new(
@@ -1074,17 +1142,34 @@ impl VaultCRTApp {
                     );
                     ui.label(
                         RichText::new("rgoley@prod-01:~$ ssh -J bastion 10.0.0.42\n0123456789 Il1 O0 {} [] () -> ==")
-                            .font(font_id)
-                            .color(scheme.foreground),
+                            .font(font_id.clone())
+                            .color(Color32::from_rgb(fg_rgb[0], fg_rgb[1], fg_rgb[2])),
                     );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for (name, c) in [
+                            ("dir", scheme.ansi[4]),
+                            ("link", scheme.ansi[6]),
+                            ("exec", scheme.ansi[2]),
+                            ("archive", scheme.ansi[1]),
+                        ] {
+                            ui.label(RichText::new(name).font(font_id.clone()).color(c));
+                        }
+                    });
                 });
 
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Apply to Active Tab").clicked() {
+                if ui
+                    .add_enabled(colors_valid, egui::Button::new("Apply to Active Tab"))
+                    .clicked()
+                {
                     apply_active = true;
                 }
-                if ui.button("Save as Default").clicked() {
+                if ui
+                    .add_enabled(colors_valid, egui::Button::new("Save as Default"))
+                    .clicked()
+                {
                     apply_default = true;
                 }
                 if ui.button("Close").clicked() {
@@ -1103,26 +1188,38 @@ impl VaultCRTApp {
                 && !trimmed.eq_ignore_ascii_case(BUILTIN_FONT_LABEL))
             .then(|| trimmed.to_string());
             let chosen_size = clamp_font_size(self.font_dialog_size);
+            let chosen_fg = crate::session_dialogs::parse_color_field(&self.font_dialog_fg, "fg")
+                .ok()
+                .flatten();
+            let chosen_bg = crate::session_dialogs::parse_color_field(&self.font_dialog_bg, "bg")
+                .ok()
+                .flatten();
 
             if let Some(id) = self.active_tab
                 && let Some(tab) = self.tabs.get_mut(&id)
             {
                 tab.font_family = chosen_family.clone();
                 tab.font_size = chosen_size;
+                tab.foreground_color = chosen_fg.clone();
+                tab.background_color = chosen_bg.clone();
             }
             if apply_default {
                 self.font_family = chosen_family.clone();
                 self.font_size = chosen_size;
                 self.tree.default_session.font_family = chosen_family;
                 self.tree.default_session.font_size = chosen_size;
+                self.tree.default_session.foreground_color = chosen_fg.clone();
+                self.tree.default_session.background_color = chosen_bg.clone();
                 for tab in self.tabs.values_mut() {
                     tab.font_family = self.font_family.clone();
                     tab.font_size = self.font_size;
+                    tab.foreground_color = chosen_fg.clone();
+                    tab.background_color = chosen_bg.clone();
                 }
-                self.persist("Updated default terminal font".into());
+                self.persist("Updated default terminal font & colors".into());
             } else {
                 self.status_notice = Some(format!(
-                    "Applied terminal font ({:.0} pt) to active tab",
+                    "Applied terminal font ({:.0} pt) & colors to active tab",
                     chosen_size
                 ));
             }
@@ -1698,7 +1795,7 @@ impl VaultCRTApp {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Terminal Font...").clicked() {
+                        if ui.button("Terminal Font & Colors...").clicked() {
                             self.open_font_dialog();
                             ui.close();
                         }
@@ -1706,7 +1803,7 @@ impl VaultCRTApp {
                 });
 
                 ui.menu_button("Options", |ui| {
-                    if ui.button("Terminal Font...").clicked() {
+                    if ui.button("Terminal Font & Colors...").clicked() {
                         self.open_font_dialog();
                         ui.close();
                     }
@@ -2085,6 +2182,10 @@ impl TabViewer for TermTabViewer<'_> {
             font_family,
             cell,
             scheme,
+            default_fg: color_setting_rgb(tab.foreground_color.as_deref())
+                .map(|[r, g, b]| Color32::from_rgb(r, g, b)),
+            default_bg: color_setting_rgb(tab.background_color.as_deref())
+                .map(|[r, g, b]| Color32::from_rgb(r, g, b)),
             real_bold: false,
             real_italic: false,
             option_as_meta: false,
@@ -2095,6 +2196,17 @@ impl TabViewer for TermTabViewer<'_> {
         let rect = ui.available_rect_before_wrap();
         let alive = tab.transport.is_connected() || tab.status.starts_with("Connecting");
         let find = self.find_bar.highlights_for(*tab_id);
+        // Keep OSC 10/11 color queries (used by vim, etc. to detect dark/light backgrounds)
+        // consistent with the configured default colors.
+        {
+            let mut qp = tab.shared.palette.lock();
+            let fg = style.default_fg.unwrap_or(scheme.foreground);
+            let bg = style.default_bg.unwrap_or(scheme.background);
+            if qp.fg != fg || qp.bg != bg {
+                qp.fg = fg;
+                qp.bg = bg;
+            }
+        }
         let resp = terminal_widget::show(
             ui,
             rect,
