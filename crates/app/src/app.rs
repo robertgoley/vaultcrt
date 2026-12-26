@@ -74,6 +74,10 @@ struct SessionTab {
     foreground_color: Option<String>,
     /// Configured default terminal background (HTML color string); `None` uses the scheme.
     background_color: Option<String>,
+    /// Saved session this tab was opened from (`None` for local shells, mock, Quick Connect).
+    session_id: Option<Uuid>,
+    /// Resolved keyword highlight set name for this tab.
+    highlight_set: Option<String>,
     log_config: SessionLogConfig,
     log: Arc<SessionLogSlot>,
     shared: SharedTerm,
@@ -187,6 +191,10 @@ pub struct VaultCRTApp {
     font_size: f32,
     font_manager: FontManager,
     show_font_dialog: bool,
+    highlight_editor: crate::highlight_editor::HighlightEditorState,
+    /// Keyword highlight sets compiled once per config change (never per frame).
+    highlight_cache: HashMap<String, Arc<vaultcrt_term::keywords::CompiledHighlights>>,
+    highlight_cache_source: Vec<vaultcrt_core::config::HighlightSet>,
     font_dialog_family: String,
     font_dialog_size: f32,
     font_dialog_fg: String,
@@ -295,6 +303,9 @@ impl VaultCRTApp {
             font_size: default_font_size,
             font_manager: FontManager::new(),
             show_font_dialog: false,
+            highlight_editor: crate::highlight_editor::HighlightEditorState::default(),
+            highlight_cache: HashMap::new(),
+            highlight_cache_source: Vec::new(),
             font_dialog_family: default_font_family.unwrap_or_default(),
             font_dialog_size: default_font_size,
             font_dialog_fg: String::new(),
@@ -317,6 +328,47 @@ impl VaultCRTApp {
         }
 
         app
+    }
+
+    /// Recompiles keyword highlight sets only when they changed since the last compile.
+    fn refresh_highlight_cache(&mut self) {
+        if self.highlight_cache_source == self.tree.highlight_sets
+            && (!self.highlight_cache.is_empty() || self.tree.highlight_sets.is_empty())
+        {
+            return;
+        }
+        self.highlight_cache = self
+            .tree
+            .highlight_sets
+            .iter()
+            .map(|set| {
+                (
+                    set.name.clone(),
+                    Arc::new(vaultcrt_term::keywords::CompiledHighlights::compile(
+                        &set.name, &set.rules,
+                    )),
+                )
+            })
+            .collect();
+        self.highlight_cache_source = self.tree.highlight_sets.clone();
+    }
+
+    /// Updates each tab's resolved highlight set (Default -> folder -> session).
+    fn refresh_tab_highlight_sets(&mut self) {
+        for tab in self.tabs.values_mut() {
+            let resolved = match tab.session_id {
+                Some(id) => self
+                    .tree
+                    .resolve_session(id)
+                    .map(|(_, cfg)| cfg.highlight_set)
+                    .unwrap_or_else(|| self.tree.default_session.highlight_set.clone()),
+                None => self.tree.default_session.highlight_set.clone(),
+            };
+            let resolved = resolved.filter(|s| !s.trim().is_empty());
+            if tab.highlight_set != resolved {
+                tab.highlight_set = resolved;
+            }
+        }
     }
 
     fn persist(&mut self, notice: String) {
@@ -481,6 +533,8 @@ impl VaultCRTApp {
                 ssh_client: None,
                 status: String::new(),
                 view,
+                session_id: None,
+                highlight_set: self.tree.default_session.highlight_set.clone(),
             },
         );
         self.dock_state.push_to_focused_leaf(id);
@@ -597,13 +651,20 @@ impl VaultCRTApp {
                 password = self.credentials.get(key).ok().flatten();
             }
         }
-        self.start_connection(ConnectSpec {
+        let tab_id = self.start_connection(ConnectSpec {
             title: name,
             cfg,
             resolved_jumps,
             password,
             passphrase: None,
-        })
+        });
+        if let Some(id) = tab_id
+            && let Some(tab) = self.tabs.get_mut(&id)
+        {
+            tab.session_id = Some(session_id);
+        }
+        self.refresh_tab_highlight_sets();
+        tab_id
     }
 
     fn handle_quick_connect(&mut self, req: ConnectRequest) {
@@ -864,6 +925,19 @@ impl VaultCRTApp {
         if self.show_font_dialog {
             self.show_terminal_font_modal(ctx);
         }
+        if self.highlight_editor.open {
+            use crate::highlight_editor::HighlightEditorOutcome;
+            match crate::highlight_editor::show_highlight_editor(
+                ctx,
+                &mut self.highlight_editor,
+                &mut self.tree,
+            ) {
+                HighlightEditorOutcome::Save => self.persist("Saved keyword highlighting".into()),
+                HighlightEditorOutcome::Reverted | HighlightEditorOutcome::None => {}
+            }
+        }
+        self.refresh_highlight_cache();
+        self.refresh_tab_highlight_sets();
         if self.show_global_settings {
             self.show_global_settings_dialog(ctx);
         }
@@ -1807,6 +1881,10 @@ impl VaultCRTApp {
                         self.open_font_dialog();
                         ui.close();
                     }
+                    if ui.button("Keyword Highlighting...").clicked() {
+                        self.highlight_editor.open_editor(&self.tree);
+                        ui.close();
+                    }
                     ui.separator();
                     if ui.button("Global Settings...").clicked() {
                         self.show_global_settings = true;
@@ -2147,6 +2225,7 @@ struct TermTabViewer<'a> {
     pending_split: Option<(Uuid, SplitDir)>,
     pending_new_tab: bool,
     find_bar: &'a FindBarState,
+    highlight_cache: &'a HashMap<String, Arc<vaultcrt_term::keywords::CompiledHighlights>>,
     middle_click_close_tab: bool,
     middle_clicked_tabs: Vec<Uuid>,
 }
@@ -2196,6 +2275,11 @@ impl TabViewer for TermTabViewer<'_> {
         let rect = ui.available_rect_before_wrap();
         let alive = tab.transport.is_connected() || tab.status.starts_with("Connecting");
         let find = self.find_bar.highlights_for(*tab_id);
+        let keywords = tab
+            .highlight_set
+            .as_deref()
+            .and_then(|name| self.highlight_cache.get(name))
+            .map(|k| k.as_ref());
         // Keep OSC 10/11 color queries (used by vim, etc. to detect dark/light backgrounds)
         // consistent with the configured default colors.
         {
@@ -2217,6 +2301,7 @@ impl TabViewer for TermTabViewer<'_> {
             true,
             alive,
             find.as_ref(),
+            keywords,
         );
 
         if resp.activated {
@@ -2415,6 +2500,7 @@ impl eframe::App for VaultCRTApp {
                     pending_split: None,
                     pending_new_tab: false,
                     find_bar: &self.find_bar,
+                    highlight_cache: &self.highlight_cache,
                     middle_click_close_tab: self.tree.preferences.middle_click_close_tab,
                     middle_clicked_tabs: Vec::new(),
                 };
@@ -2495,6 +2581,7 @@ mod middle_click_close_tests {
             pending_split: None,
             pending_new_tab: false,
             find_bar: &find_bar,
+            highlight_cache: &HashMap::new(),
             middle_click_close_tab,
             middle_clicked_tabs: Vec::new(),
         };
@@ -2600,6 +2687,7 @@ mod middle_click_close_tests {
                     pending_split: None,
                     pending_new_tab: false,
                     find_bar: find,
+                    highlight_cache: &HashMap::new(),
                     middle_click_close_tab: *middle_click_close_tab,
                     middle_clicked_tabs: Vec::new(),
                 };

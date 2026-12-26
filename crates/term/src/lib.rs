@@ -7,6 +7,7 @@
 pub mod core;
 pub mod highlight;
 pub mod input;
+pub mod keywords;
 pub mod replay;
 pub mod scheme;
 pub mod search;

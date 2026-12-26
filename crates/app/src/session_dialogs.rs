@@ -52,6 +52,9 @@ pub struct SessionForm {
     pub log_auto_start: Option<bool>,
     pub log_append: Option<bool>,
     pub log_timestamp_lines: Option<bool>,
+    /// Keyword highlight set assignment: `None` = inherit, `Some("")` = explicitly none,
+    /// `Some(name)` = that set.
+    pub highlight_set: Option<String>,
 }
 
 /// Editable row of the session dialog's Port Forwarding list (ports kept as text while typing).
@@ -164,6 +167,7 @@ impl Default for SessionForm {
             log_auto_start: None,
             log_append: None,
             log_timestamp_lines: None,
+            highlight_set: None,
         }
     }
 }
@@ -218,6 +222,7 @@ impl SessionForm {
             log_auto_start: o.logging.as_ref().and_then(|l| l.auto_start),
             log_append: o.logging.as_ref().and_then(|l| l.append),
             log_timestamp_lines: o.logging.as_ref().and_then(|l| l.timestamp_lines),
+            highlight_set: o.highlight_set.clone(),
         }
     }
 
@@ -299,6 +304,7 @@ impl SessionForm {
         };
         o.logging = (!log_override.is_empty()).then_some(log_override);
         o.log_file = opt(&self.log_file_template);
+        o.highlight_set = self.highlight_set.clone();
         Ok((name, o))
     }
 }
@@ -432,11 +438,49 @@ fn format_font_size(size: f32) -> String {
     }
 }
 
+/// Keyword highlight set selector with inheritance.
+fn highlight_set_ui(
+    ui: &mut egui::Ui,
+    choice: &mut Option<String>,
+    sets: &[vaultcrt_core::config::HighlightSet],
+    inherited: Option<&str>,
+) {
+    let inherit_label = match inherited.filter(|s| !s.is_empty()) {
+        Some(name) => format!("Inherit ({name})"),
+        None => "Inherit (none)".to_string(),
+    };
+    let selected = match choice {
+        None => inherit_label.clone(),
+        Some(s) if s.trim().is_empty() => "(none)".to_string(),
+        Some(s) => s.clone(),
+    };
+    egui::ComboBox::from_id_salt("sf_highlight_set")
+        .selected_text(selected)
+        .width(220.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(choice, None, inherit_label.clone());
+            ui.selectable_value(choice, Some(String::new()), "(none)");
+            for set in sets {
+                ui.selectable_value(choice, Some(set.name.clone()), &set.name);
+            }
+        });
+    if let Some(name) = choice.as_deref()
+        && !name.is_empty()
+        && !sets.iter().any(|s| s.name == name)
+    {
+        ui.colored_label(
+            Color32::from_rgb(220, 150, 60),
+            format!("Set \"{name}\" no longer exists"),
+        );
+    }
+}
+
 fn session_form_ui(
     ui: &mut egui::Ui,
     form: &mut SessionForm,
     fonts: &[DiscoveredFont],
     inherited: &SessionConfig,
+    highlight_sets: &[vaultcrt_core::config::HighlightSet],
 ) {
     egui::Grid::new("session_form_grid")
         .num_columns(2)
@@ -582,6 +626,14 @@ fn session_form_ui(
                 egui::TextEdit::singleline(&mut form.log_file_template)
                     .hint_text("e.g. ~/logs/%S-%Y%M%D-%h%m%s.log")
                     .desired_width(260.0),
+            );
+            ui.end_row();
+            ui.label("Keyword highlights:");
+            highlight_set_ui(
+                ui,
+                &mut form.highlight_set,
+                highlight_sets,
+                inherited.highlight_set.as_deref(),
             );
             ui.end_row();
             ui.label("Logging options:");
@@ -882,7 +934,7 @@ fn show_session_dialog(
             .max_height(540.0)
             .show(ui, |ui| {
                 let inherited = tree.inherited_config_in_folder(*parent);
-                session_form_ui(ui, form, fonts, &inherited);
+                session_form_ui(ui, form, fonts, &inherited, &tree.highlight_sets);
                 if form.protocol == ProtocolKind::Ssh2 {
                     jump_hosts_ui(ui, form, tree, editing_id);
                     forwards_ui(ui, &mut form.forwards);

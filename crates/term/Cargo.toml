@@ -10,4 +10,5 @@ alacritty_terminal.workspace = true
 egui.workspace = true
 parking_lot.workspace = true
 regex = "1"
+vaultcrt-core.workspace = true
 serde.workspace = true

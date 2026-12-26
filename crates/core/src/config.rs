@@ -354,6 +354,118 @@ pub fn color_setting_rgb(value: Option<&str>) -> Option<[u8; 3]> {
     crate::color::parse_html_color(v).ok()
 }
 
+/// One keyword highlighting rule inside a named [`HighlightSet`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HighlightRule {
+    /// Text (or regular expression when `is_regex`) to match on plain terminal cells.
+    pub pattern: String,
+    /// Treat `pattern` as a regular expression instead of literal text.
+    pub is_regex: bool,
+    /// Match case-sensitively (default `false`: case-insensitive).
+    pub case_sensitive: bool,
+    /// Draw matching text in bold.
+    pub bold: bool,
+    /// Foreground HTML color (empty = keep the cell's foreground).
+    pub foreground: String,
+    /// Background HTML color (empty = keep the cell's background).
+    pub background: String,
+    /// Disabled rules are kept but not applied.
+    pub enabled: bool,
+}
+
+impl Default for HighlightRule {
+    fn default() -> Self {
+        Self {
+            pattern: String::new(),
+            is_regex: false,
+            case_sensitive: false,
+            bold: false,
+            foreground: "#ffff00".to_string(),
+            background: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// A named list of keyword highlighting rules, assignable to sessions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HighlightSet {
+    pub name: String,
+    pub rules: Vec<HighlightRule>,
+}
+
+/// Finds a highlight set by name (exact match).
+pub fn find_highlight_set<'a>(sets: &'a [HighlightSet], name: &str) -> Option<&'a HighlightSet> {
+    sets.iter().find(|s| s.name == name)
+}
+
+/// Returns a unique set name based on `base` ("Name", "Name 2", "Name 3", ...).
+pub fn unique_highlight_set_name(sets: &[HighlightSet], base: &str) -> String {
+    let base = if base.trim().is_empty() {
+        "Highlight Set"
+    } else {
+        base.trim()
+    };
+    if find_highlight_set(sets, base).is_none() {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|c| find_highlight_set(sets, c).is_none())
+        .unwrap_or_else(|| base.to_string())
+}
+
+fn fix_assignment(value: &mut Option<String>, old: &str, new: Option<&str>) {
+    if value.as_deref() == Some(old) {
+        *value = new.map(str::to_string);
+    }
+}
+
+fn walk_assignments(nodes: &mut [SessionNode], old: &str, new: Option<&str>) {
+    for node in nodes {
+        match node {
+            SessionNode::Folder {
+                defaults, children, ..
+            } => {
+                fix_assignment(&mut defaults.highlight_set, old, new);
+                walk_assignments(children, old, new);
+            }
+            SessionNode::Session { overrides, .. } => {
+                fix_assignment(&mut overrides.highlight_set, old, new);
+            }
+        }
+    }
+}
+
+/// Renames a highlight set and updates every Default/folder/session assignment that referenced it.
+pub fn rename_highlight_set(tree: &mut SessionTree, old: &str, new: &str) -> bool {
+    let new = new.trim();
+    if new.is_empty() || old == new || find_highlight_set(&tree.highlight_sets, new).is_some() {
+        return false;
+    }
+    let Some(set) = tree.highlight_sets.iter_mut().find(|s| s.name == old) else {
+        return false;
+    };
+    set.name = new.to_string();
+    fix_assignment(&mut tree.default_session.highlight_set, old, Some(new));
+    walk_assignments(&mut tree.roots, old, Some(new));
+    true
+}
+
+/// Deletes a highlight set and clears assignments that referenced it (they fall back to inherited).
+pub fn delete_highlight_set(tree: &mut SessionTree, name: &str) -> bool {
+    let before = tree.highlight_sets.len();
+    tree.highlight_sets.retain(|s| s.name != name);
+    if tree.highlight_sets.len() == before {
+        return false;
+    }
+    fix_assignment(&mut tree.default_session.highlight_set, name, None);
+    walk_assignments(&mut tree.roots, name, None);
+    true
+}
+
 /// Concrete, fully resolved session configuration (also used as the root `Default` session).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -388,6 +500,10 @@ pub struct SessionConfig {
     pub forwards: Vec<PortForward>,
     pub log_file: Option<String>,
     pub logging: SessionLogConfig,
+    /// Name of the assigned keyword highlight set. `None` or empty = no keyword set
+    /// (unless inherited). Resolved Default -> folder -> session.
+    #[serde(default)]
+    pub highlight_set: Option<String>,
 }
 
 impl Default for SessionConfig {
@@ -413,6 +529,7 @@ impl Default for SessionConfig {
             forwards: Vec::new(),
             log_file: None,
             logging: SessionLogConfig::default(),
+            highlight_set: None,
         }
     }
 }
@@ -467,6 +584,9 @@ pub struct SessionOverride {
     pub forwards: Option<Vec<PortForward>>,
     pub log_file: Option<String>,
     pub logging: Option<SessionLogOverride>,
+    /// Highlight set assignment override. `Some("")` clears back to no set; `None` inherits.
+    #[serde(default)]
+    pub highlight_set: Option<String>,
 }
 
 impl SessionOverride {
@@ -538,6 +658,10 @@ impl SessionOverride {
         }
         if let Some(ref v) = self.logging {
             base.logging = v.apply_onto(base.logging);
+        }
+        if let Some(ref v) = self.highlight_set {
+            let trimmed = v.trim();
+            base.highlight_set = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
         base
     }
@@ -673,6 +797,9 @@ pub struct SessionTree {
     pub roots: Vec<SessionNode>,
     pub button_bar: ButtonBarConfig,
     pub preferences: AppPreferences,
+    /// Named keyword highlight sets assignable to the Default session, folders, and sessions.
+    #[serde(default)]
+    pub highlight_sets: Vec<HighlightSet>,
 }
 
 impl SessionTree {
@@ -734,6 +861,7 @@ impl SessionTree {
                 },
             ],
             button_bar: ButtonBarConfig::default(),
+            highlight_sets: Vec::new(),
             preferences: AppPreferences::default(),
         }
     }
@@ -1333,6 +1461,7 @@ mod tests {
                 }],
             }],
             button_bar: ButtonBarConfig::default(),
+            highlight_sets: Vec::new(),
             ..Default::default()
         };
 
@@ -1470,6 +1599,7 @@ mod tests {
                 }],
             }],
             button_bar: ButtonBarConfig::default(),
+            highlight_sets: Vec::new(),
             ..Default::default()
         };
         let (_, resolved) = tree.resolve_session(session_id).unwrap();
@@ -2087,5 +2217,162 @@ host = "10.0.0.9"
         let (_, cfg) = tree.resolve_session(id).unwrap();
         assert_eq!(cfg.foreground_rgb(), None);
         assert_eq!(cfg.background_rgb(), None);
+    }
+}
+
+#[cfg(test)]
+mod highlight_set_tests {
+    use super::*;
+
+    fn rule(pattern: &str) -> HighlightRule {
+        HighlightRule {
+            pattern: pattern.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn highlight_sets_persist_and_legacy_configs_load() {
+        let mut tree = SessionTree::default();
+        tree.highlight_sets.push(HighlightSet {
+            name: "Ops".into(),
+            rules: vec![
+                rule("ERROR"),
+                HighlightRule {
+                    pattern: r"\d+%".into(),
+                    is_regex: true,
+                    case_sensitive: true,
+                    bold: true,
+                    foreground: "#ffffff".into(),
+                    background: "navy".into(),
+                    enabled: false,
+                },
+            ],
+        });
+        tree.default_session.highlight_set = Some("Ops".into());
+        let text = tree.to_toml_string().unwrap();
+        let back = SessionTree::from_toml_str(&text).unwrap();
+        assert_eq!(back, tree);
+        assert!(!back.highlight_sets[0].rules[1].enabled);
+
+        // Legacy sessions.toml without highlight fields.
+        let legacy = SessionTree::from_toml_str("[default_session]\nport = 2222\n").unwrap();
+        assert!(legacy.highlight_sets.is_empty());
+        assert_eq!(legacy.default_session.highlight_set, None);
+        assert_eq!(legacy.default_session.port, 2222);
+
+        // Partial rule tables get defaults (enabled = true).
+        let partial = SessionTree::from_toml_str(
+            "[[highlight_sets]]\nname = \"P\"\n[[highlight_sets.rules]]\npattern = \"x\"\n",
+        )
+        .unwrap();
+        assert!(partial.highlight_sets[0].rules[0].enabled);
+        assert_eq!(partial.highlight_sets[0].rules[0].foreground, "#ffff00");
+    }
+
+    #[test]
+    fn highlight_set_inherits_default_folder_session() {
+        let mut tree = SessionTree::default();
+        tree.default_session.highlight_set = Some("Base".into());
+        let folder = Uuid::new_v4();
+        let s_inherit = Uuid::new_v4();
+        let s_folder = Uuid::new_v4();
+        let s_none = Uuid::new_v4();
+        let s_own = Uuid::new_v4();
+        tree.insert_node(
+            None,
+            SessionNode::Session {
+                id: s_inherit,
+                name: "root-session".into(),
+                overrides: SessionOverride::default(),
+            },
+        );
+        tree.insert_node(
+            None,
+            SessionNode::Folder {
+                id: folder,
+                name: "Prod".into(),
+                defaults: SessionOverride {
+                    highlight_set: Some("Folder".into()),
+                    ..Default::default()
+                },
+                children: vec![
+                    SessionNode::Session {
+                        id: s_folder,
+                        name: "a".into(),
+                        overrides: SessionOverride::default(),
+                    },
+                    SessionNode::Session {
+                        id: s_none,
+                        name: "b".into(),
+                        overrides: SessionOverride {
+                            highlight_set: Some(String::new()),
+                            ..Default::default()
+                        },
+                    },
+                    SessionNode::Session {
+                        id: s_own,
+                        name: "c".into(),
+                        overrides: SessionOverride {
+                            highlight_set: Some("Own".into()),
+                            ..Default::default()
+                        },
+                    },
+                ],
+            },
+        );
+        let get = |id| tree.resolve_session(id).unwrap().1.highlight_set;
+        assert_eq!(get(s_inherit).as_deref(), Some("Base"));
+        assert_eq!(get(s_folder).as_deref(), Some("Folder"));
+        assert_eq!(get(s_none), None);
+        assert_eq!(get(s_own).as_deref(), Some("Own"));
+    }
+
+    #[test]
+    fn rename_and_delete_sets_update_references() {
+        let mut tree = SessionTree::default();
+        for n in ["A", "B"] {
+            tree.highlight_sets.push(HighlightSet {
+                name: n.into(),
+                rules: vec![rule("x")],
+            });
+        }
+        let folder = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+        tree.default_session.highlight_set = Some("A".into());
+        tree.insert_node(
+            None,
+            SessionNode::Folder {
+                id: folder,
+                name: "F".into(),
+                defaults: SessionOverride {
+                    highlight_set: Some("A".into()),
+                    ..Default::default()
+                },
+                children: vec![SessionNode::Session {
+                    id: sid,
+                    name: "s".into(),
+                    overrides: SessionOverride {
+                        highlight_set: Some("A".into()),
+                        ..Default::default()
+                    },
+                }],
+            },
+        );
+        assert!(!rename_highlight_set(&mut tree, "A", "B"), "duplicate name");
+        assert!(rename_highlight_set(&mut tree, "A", "Alpha"));
+        assert_eq!(
+            tree.resolve_session(sid)
+                .unwrap()
+                .1
+                .highlight_set
+                .as_deref(),
+            Some("Alpha")
+        );
+        assert_eq!(tree.default_session.highlight_set.as_deref(), Some("Alpha"));
+        assert!(delete_highlight_set(&mut tree, "Alpha"));
+        assert_eq!(tree.resolve_session(sid).unwrap().1.highlight_set, None);
+        assert_eq!(unique_highlight_set_name(&tree.highlight_sets, "B"), "B 2");
+        assert_eq!(unique_highlight_set_name(&tree.highlight_sets, "C"), "C");
     }
 }

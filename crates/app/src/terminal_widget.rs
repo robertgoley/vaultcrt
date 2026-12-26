@@ -83,6 +83,7 @@ use eframe::egui::{
 use vaultcrt_term::core::{self as tcore, GridSize, TermShared};
 use vaultcrt_term::highlight;
 use vaultcrt_term::input::{self, KeyModes, Mods, MouseAction, MouseButton};
+use vaultcrt_term::keywords;
 use vaultcrt_term::scheme::{Scheme, xterm_256};
 
 pub const TERM_FILTER: EventFilter = EventFilter {
@@ -575,6 +576,7 @@ pub fn show(
     input_enabled: bool,
     alive: bool,
     find: Option<&FindHighlights>,
+    keywords: Option<&keywords::CompiledHighlights>,
 ) -> TermResponse {
     let mut out = TermResponse::default();
     let id = *view.id.get_or_insert_with(|| {
@@ -1008,6 +1010,63 @@ pub fn show(
     } else {
         Vec::new()
     };
+    // User-defined keyword highlight sets (compiled once on config change, applied only to
+    // plain cells so ANSI / 256-color / truecolor output keeps its own colors).
+    let keyword_rows: Vec<Option<Vec<Option<keywords::KeywordStyle>>>> =
+        match keywords.filter(|k| !k.is_empty()) {
+            Some(kw) if !mode.contains(TermMode::ALT_SCREEN) => {
+                let grid = term.grid();
+                let disp_off = grid.display_offset();
+                (0..size.rows)
+                    .map(|row| {
+                        let line = alacritty_terminal::index::Line(row as i32 - disp_off as i32);
+                        let grid_row = &grid[line];
+                        let mut text = String::with_capacity(size.cols);
+                        let mut spans: Vec<(usize, usize, usize, usize)> =
+                            Vec::with_capacity(size.cols);
+                        let mut plain = vec![false; size.cols];
+                        let mut col = 0;
+                        while col < size.cols {
+                            let c = &grid_row[Column(col)];
+                            let width = if c.flags.contains(Flags::WIDE_CHAR) {
+                                2
+                            } else {
+                                1
+                            };
+                            let is_plain = c.fg == Color::Named(NamedColor::Foreground)
+                                && c.bg == Color::Named(NamedColor::Background)
+                                && !c.flags.intersects(
+                                    Flags::INVERSE
+                                        | Flags::DIM
+                                        | Flags::HIDDEN
+                                        | Flags::WIDE_CHAR_SPACER,
+                                );
+                            for p in plain
+                                .iter_mut()
+                                .take((col + width).min(size.cols))
+                                .skip(col)
+                            {
+                                *p = is_plain;
+                            }
+                            let start = text.len();
+                            let ch = c.c;
+                            if ch == '\t' || ch == '\0' || ch.is_control() {
+                                text.push(' ');
+                            } else {
+                                text.push(ch);
+                                if let Some(extra) = c.zerowidth() {
+                                    text.extend(extra.iter());
+                                }
+                            }
+                            spans.push((start, text.len(), col, (col + width).min(size.cols)));
+                            col += width;
+                        }
+                        kw.highlight_row(&text, &spans, &plain, size.cols)
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
     let content = term.renderable_content();
     let colors = content.colors;
     let default_bg = palette(257, colors, scheme, defaults);
@@ -1061,6 +1120,20 @@ pub fn show(
             fg = hl;
         }
         let mut bg = resolve_bg(indexed.cell.bg, colors, scheme, defaults);
+        let kw_style = keyword_rows
+            .get(row)
+            .and_then(|r| r.as_ref())
+            .and_then(|cols| cols.get(col))
+            .copied()
+            .flatten();
+        if let Some(k) = kw_style {
+            if let Some(c) = k.fg {
+                fg = c;
+            }
+            if let Some(c) = k.bg {
+                bg = Some(c);
+            }
+        }
         if flags.contains(Flags::INVERSE) {
             let new_fg = bg.unwrap_or(default_bg);
             bg = Some(fg);
@@ -1120,7 +1193,7 @@ pub fn show(
         };
         let run_style = RunStyle {
             fg,
-            bold: flags.contains(Flags::BOLD),
+            bold: flags.contains(Flags::BOLD) || kw_style.is_some_and(|k| k.bold),
             italic: flags.contains(Flags::ITALIC),
             underline,
             underline_color: indexed
