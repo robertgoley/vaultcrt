@@ -31,6 +31,12 @@ pub enum SessionManagerAction {
         target_folder: Option<Uuid>,
     },
     Delete(Uuid),
+    /// Open Export Profiles pre-scoped to all sessions (Root context menu).
+    ExportAll,
+    /// Open Export Profiles pre-scoped to a folder (Folder context menu).
+    ExportFolder(Uuid),
+    /// Open Export Profiles pre-scoped to one session (Session context menu).
+    ExportSession(Uuid),
 }
 
 #[derive(Default)]
@@ -236,6 +242,11 @@ impl SessionManagerState {
                         ui.close();
                     }
                     ui.separator();
+                    if ui.button("Export...").clicked() {
+                        action = Some(SessionManagerAction::ExportFolder(*id));
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Rename Folder...").clicked() {
                         action = Some(SessionManagerAction::Rename(*id));
                         ui.close();
@@ -320,6 +331,10 @@ impl SessionManagerState {
                         }
                     });
                     ui.separator();
+                    if ui.button("Export...").clicked() {
+                        action = Some(SessionManagerAction::ExportSession(*id));
+                        ui.close();
+                    }
                     if is_ssh && ui.button("Open SFTP").clicked() {
                         action = Some(SessionManagerAction::OpenSftp(*id));
                         ui.close();
@@ -361,6 +376,11 @@ fn show_root_context_menu(
         *expand_override = Some(false);
         ui.close();
     }
+    ui.separator();
+    if ui.button("Export...").clicked() {
+        *action = Some(SessionManagerAction::ExportAll);
+        ui.close();
+    }
 }
 
 fn folder_matches(node: &SessionNode, filter: &str) -> bool {
@@ -370,5 +390,161 @@ fn folder_matches(node: &SessionNode, filter: &str) -> bool {
             name.to_lowercase().contains(filter)
                 || children.iter().any(|c| folder_matches(c, filter))
         }
+    }
+}
+
+#[cfg(test)]
+mod export_context_menu_tests {
+    use super::*;
+
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        state: SessionManagerState,
+        tree: SessionTree,
+        last: Vec<(String, egui::Pos2)>,
+    }
+
+    impl Harness {
+        fn frame(&mut self, events: Vec<egui::Event>) -> Option<SessionManagerAction> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                action = self.state.show(ui, &self.tree);
+            });
+            let mut t = Vec::new();
+            for cs in &out.shapes {
+                texts(&cs.shape, &mut t);
+            }
+            out.textures_delta.clear();
+            self.last = t;
+            action
+        }
+
+        fn pos_of(&self, label: &str) -> Option<egui::Pos2> {
+            self.last
+                .iter()
+                .rfind(|(t, _)| t == label)
+                .map(|(_, p)| *p + egui::vec2(4.0, 4.0))
+        }
+
+        fn label_containing(&self, part: &str) -> String {
+            self.last
+                .iter()
+                .map(|(t, _)| t.clone())
+                .find(|t| t.contains(part))
+                .unwrap_or_else(|| panic!("missing {part}: {:?}", self.last))
+        }
+
+        fn click(
+            &mut self,
+            pos: egui::Pos2,
+            button: egui::PointerButton,
+        ) -> Option<SessionManagerAction> {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let a = self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let b = self.frame(vec![]);
+            a.or(b)
+        }
+
+        /// Right-clicks the row with this label, then left-clicks the Export menu item.
+        fn export_via_context_menu(&mut self, target: &str) -> Option<SessionManagerAction> {
+            let pos = self
+                .pos_of(target)
+                .unwrap_or_else(|| panic!("missing {target}: {:?}", self.last));
+            self.click(pos, egui::PointerButton::Secondary);
+            self.frame(vec![]);
+            let item = self
+                .pos_of("Export...")
+                .unwrap_or_else(|| panic!("no Export item: {:?}", self.last));
+            let a = self.click(item, egui::PointerButton::Primary);
+            self.frame(vec![]);
+            a
+        }
+    }
+
+    fn harness() -> (Harness, Uuid, Uuid) {
+        use vaultcrt_core::config::SessionOverride;
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        let folder = Uuid::new_v4();
+        let session = Uuid::new_v4();
+        tree.roots.push(SessionNode::Folder {
+            id: folder,
+            name: "Lab".into(),
+            defaults: SessionOverride::default(),
+            children: vec![SessionNode::Session {
+                id: session,
+                name: "inside".into(),
+                overrides: SessionOverride::default(),
+            }],
+        });
+        let mut h = Harness {
+            ctx: egui::Context::default(),
+            state: SessionManagerState::default(),
+            tree,
+            last: Vec::new(),
+        };
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        (h, folder, session)
+    }
+
+    #[test]
+    fn root_context_menu_export_targets_all_sessions() {
+        let (mut h, _, _) = harness();
+        let action = h.export_via_context_menu("Sessions");
+        assert!(
+            matches!(action, Some(SessionManagerAction::ExportAll)),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn folder_context_menu_export_targets_that_folder() {
+        let (mut h, folder, _) = harness();
+        let label = h.label_containing("Lab");
+        let action = h.export_via_context_menu(&label);
+        assert!(
+            matches!(action, Some(SessionManagerAction::ExportFolder(id)) if id == folder),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn session_context_menu_export_targets_that_session() {
+        let (mut h, _, session) = harness();
+        let label = h.label_containing("inside");
+        let action = h.export_via_context_menu(&label);
+        assert!(
+            matches!(action, Some(SessionManagerAction::ExportSession(id)) if id == session),
+            "{action:?}"
+        );
     }
 }

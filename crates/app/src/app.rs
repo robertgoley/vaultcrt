@@ -1773,6 +1773,9 @@ impl VaultCRTApp {
                 }
                 None => {}
             },
+            SessionManagerAction::ExportAll => self.export_dialog.open_for_all(),
+            SessionManagerAction::ExportFolder(id) => self.export_dialog.open_for_folder(id),
+            SessionManagerAction::ExportSession(id) => self.export_dialog.open_for_session(id),
             SessionManagerAction::Delete(id) => {
                 self.dialog = Some(SessionDialog::ConfirmDelete { id });
             }

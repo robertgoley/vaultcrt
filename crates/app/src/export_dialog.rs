@@ -50,6 +50,27 @@ impl ExportDialogState {
         self.folder = Some(folder);
     }
 
+    /// Scope currently selected in the dialog (for tests and callers).
+    #[cfg(test)]
+    pub fn current_scope(&self) -> ExportScope {
+        self.scope()
+    }
+
+    /// Opens the dialog pre-scoped to all sessions (Session Manager Root context menu).
+    pub fn open_for_all(&mut self) {
+        self.open_dialog();
+        self.scope_kind = ScopeKind::All;
+        self.folder = None;
+        self.selected.clear();
+    }
+
+    /// Opens the dialog pre-scoped to one session (Session Manager Session context menu).
+    pub fn open_for_session(&mut self, session: Uuid) {
+        self.open_dialog();
+        self.scope_kind = ScopeKind::Selected;
+        self.selected = vec![session];
+    }
+
     fn scope(&self) -> ExportScope {
         match self.scope_kind {
             ScopeKind::All => ExportScope::All,
@@ -291,5 +312,77 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "Host a\n");
         write_atomic(&path, "Host b\n", true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "Host b\n");
+    }
+
+    fn tree_with_ssh() -> (SessionTree, Uuid, Uuid) {
+        use vaultcrt_core::config::{SessionNode, SessionOverride};
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        let folder = Uuid::new_v4();
+        let inside = Uuid::new_v4();
+        let outside = Uuid::new_v4();
+        let ssh = |host: &str| SessionOverride {
+            host: Some(host.into()),
+            ..Default::default()
+        };
+        tree.roots.push(SessionNode::Session {
+            id: outside,
+            name: "outside".into(),
+            overrides: ssh("outside.example.com"),
+        });
+        tree.roots.push(SessionNode::Folder {
+            id: folder,
+            name: "Lab".into(),
+            defaults: SessionOverride::default(),
+            children: vec![SessionNode::Session {
+                id: inside,
+                name: "inside".into(),
+                overrides: ssh("inside.example.com"),
+            }],
+        });
+        (tree, folder, inside)
+    }
+
+    #[test]
+    fn context_menu_presets_select_the_right_scope() {
+        let (tree, folder, inside) = tree_with_ssh();
+
+        let mut state = ExportDialogState::default();
+        // Start from a different scope to prove the preset overrides it.
+        state.open_for_session(inside);
+        state.open_for_all();
+        assert!(state.open);
+        assert_eq!(state.current_scope(), ExportScope::All);
+        let out = state.generate(&tree);
+        assert_eq!(out.exported, 2);
+
+        state.open_for_folder(folder);
+        assert_eq!(state.current_scope(), ExportScope::Folder(folder));
+        let out = state.generate(&tree);
+        assert_eq!(out.exported, 1);
+        assert!(out.text.contains("inside.example.com"), "{}", out.text);
+        assert!(!out.text.contains("outside.example.com"), "{}", out.text);
+
+        state.open_for_session(inside);
+        assert_eq!(state.current_scope(), ExportScope::Selected(vec![inside]));
+        let out = state.generate(&tree);
+        assert_eq!(out.exported, 1);
+        assert!(out.text.contains("inside.example.com"));
+
+        // Rendering the dialog with each preset keeps the scope.
+        let ctx = egui::Context::default();
+        for preset in 0..3 {
+            match preset {
+                0 => state.open_for_all(),
+                1 => state.open_for_folder(folder),
+                _ => state.open_for_session(inside),
+            }
+            let mut o = ctx.run_ui(Default::default(), |ui| {
+                show_export_dialog(ui.ctx(), &mut state, &tree);
+            });
+            o.textures_delta.clear();
+            assert!(state.open);
+        }
+        assert_eq!(state.current_scope(), ExportScope::Selected(vec![inside]));
     }
 }
