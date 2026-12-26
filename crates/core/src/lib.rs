@@ -5,5 +5,7 @@ pub mod buttons;
 pub mod color;
 pub mod config;
 pub mod crypto;
+pub mod keymap;
+pub mod schemes;
 pub mod secrets;
 pub mod traits;

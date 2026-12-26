@@ -2,11 +2,13 @@
 
 //! Terminal colour schemes and the xterm 256-colour palette.
 
+use std::borrow::Cow;
+
 use egui::Color32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scheme {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub dark: bool,
     pub foreground: Color32,
     pub background: Color32,
@@ -36,7 +38,7 @@ const fn scheme(
         i += 1;
     }
     Scheme {
-        name,
+        name: Cow::Borrowed(name),
         dark,
         foreground: hex(fg),
         background: hex(bg),
@@ -132,6 +134,18 @@ pub const SCHEMES: &[Scheme] = &[
         ],
     ),
     scheme(
+        "Monokai",
+        true,
+        0xf8f8f2,
+        0x272822,
+        0xf8f8f0,
+        0x49483e,
+        [
+            0x272822, 0xf92672, 0xa6e22e, 0xf4bf75, 0x66d9ef, 0xae81ff, 0xa1efe4, 0xf8f8f2,
+            0x75715e, 0xf92672, 0xa6e22e, 0xf4bf75, 0x66d9ef, 0xae81ff, 0xa1efe4, 0xf9f8f5,
+        ],
+    ),
+    scheme(
         "Tomorrow Night",
         true,
         0xc5c8c6,
@@ -163,6 +177,70 @@ pub fn find(name: &str, dark: bool) -> &'static Scheme {
         .iter()
         .find(|s| s.name == name)
         .unwrap_or(if dark { &SCHEMES[0] } else { &SCHEMES[1] })
+}
+
+impl From<&vaultcrt_core::schemes::ColorSchemeDef> for Scheme {
+    /// Converts a persisted custom color scheme into a renderable scheme. Invalid color
+    /// strings fall back to the default scheme's colors.
+    fn from(def: &vaultcrt_core::schemes::ColorSchemeDef) -> Self {
+        let rgb = def.rgb();
+        let c = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+        Scheme {
+            name: Cow::Owned(def.name.clone()),
+            dark: def.dark,
+            foreground: c(rgb.foreground),
+            background: c(rgb.background),
+            cursor: c(rgb.cursor),
+            selection: c(rgb.selection),
+            ansi: rgb.ansi.map(c),
+        }
+    }
+}
+
+impl Scheme {
+    /// Converts a built-in scheme into the persisted definition format (for duplicating it
+    /// as a custom scheme).
+    pub fn to_def(&self) -> vaultcrt_core::schemes::ColorSchemeDef {
+        let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+        vaultcrt_core::schemes::ColorSchemeDef::from_rgb(
+            &self.name,
+            self.dark,
+            rgb(self.foreground),
+            rgb(self.background),
+            rgb(self.cursor),
+            rgb(self.selection),
+            self.ansi.map(rgb),
+        )
+    }
+}
+
+/// Built-in schemes followed by the user's custom schemes. A custom scheme whose name
+/// matches a built-in one (case-insensitively) replaces that built-in.
+pub fn all_schemes(custom: &[vaultcrt_core::schemes::ColorSchemeDef]) -> Vec<Scheme> {
+    let mut out: Vec<Scheme> = SCHEMES.to_vec();
+    for def in custom {
+        let scheme = Scheme::from(def);
+        if scheme.name.trim().is_empty() {
+            continue;
+        }
+        match out
+            .iter()
+            .position(|s| s.name.trim().eq_ignore_ascii_case(scheme.name.trim()))
+        {
+            Some(i) => out[i] = scheme,
+            None => out.push(scheme),
+        }
+    }
+    out
+}
+
+/// Finds a scheme by name among built-ins and custom schemes (case-insensitive), falling
+/// back to the built-in dark default when the name is unknown.
+pub fn resolve_scheme(name: &str, custom: &[vaultcrt_core::schemes::ColorSchemeDef]) -> Scheme {
+    all_schemes(custom)
+        .into_iter()
+        .find(|s| s.name.trim().eq_ignore_ascii_case(name.trim()))
+        .unwrap_or_else(|| SCHEMES[0].clone())
 }
 
 /// Colour for an xterm palette index 16–255 (6×6×6 cube, then a 24-step grey ramp).
@@ -215,5 +293,34 @@ mod tests {
         assert_eq!(xterm_256(255), Color32::from_rgb(238, 238, 238));
         assert_eq!(find("nope", false).name, "TernaryShell Light");
         assert!(SCHEMES.iter().filter(|s| s.dark).count() >= 3);
+        assert!(SCHEMES.iter().any(|s| s.name == "Monokai"));
+    }
+
+    #[test]
+    fn custom_schemes_resolve_and_override() {
+        let mut def = vaultcrt_core::schemes::ColorSchemeDef {
+            name: "Mine".into(),
+            ..Default::default()
+        };
+        def.background = "#010203".into();
+        let all = all_schemes(std::slice::from_ref(&def));
+        assert_eq!(all.len(), SCHEMES.len() + 1);
+        assert_eq!(
+            resolve_scheme("mine", std::slice::from_ref(&def)).background,
+            Color32::from_rgb(1, 2, 3)
+        );
+        assert_eq!(resolve_scheme("unknown", &[]).name, SCHEMES[0].name);
+        let dracula = SCHEMES.iter().find(|s| s.name == "Dracula").unwrap();
+        let mut over = dracula.to_def();
+        over.foreground = "#ffffff".into();
+        assert_eq!(
+            all_schemes(std::slice::from_ref(&over)).len(),
+            SCHEMES.len()
+        );
+        assert_eq!(
+            resolve_scheme("Dracula", std::slice::from_ref(&over)).foreground,
+            Color32::WHITE
+        );
+        assert_eq!(Scheme::from(&dracula.to_def()).ansi, dracula.ansi);
     }
 }

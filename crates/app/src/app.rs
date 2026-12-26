@@ -47,7 +47,7 @@ use vaultcrt_net::switchable::SwitchableTransport;
 use vaultcrt_term::core::{
     CursorPref, Feeder, GridSize, QueryPalette, SharedTerm, new_terminal, term_config,
 };
-use vaultcrt_term::scheme::SCHEMES;
+use vaultcrt_term::scheme::{Scheme, all_schemes};
 
 use crate::button_bar::{ButtonBarEvent, show_button_bar};
 use crate::command_window::CommandWindowState;
@@ -78,6 +78,10 @@ struct SessionTab {
     session_id: Option<Uuid>,
     /// Resolved keyword highlight set name for this tab.
     highlight_set: Option<String>,
+    /// Resolved color scheme name for this tab (Default -> folder -> session).
+    color_scheme: String,
+    /// Runtime scheme chosen from View -> Color Scheme for this tab (not persisted).
+    scheme_override: Option<String>,
     log_config: SessionLogConfig,
     log: Arc<SessionLogSlot>,
     shared: SharedTerm,
@@ -193,7 +197,6 @@ pub struct VaultCRTApp {
     forwarding_manager: ForwardingManagerState,
     running_forwards: HashMap<Uuid, RunningForward>,
     allow_mock: bool,
-    scheme_index: usize,
     font_family: Option<String>,
     font_size: f32,
     font_manager: FontManager,
@@ -207,6 +210,7 @@ pub struct VaultCRTApp {
     font_dialog_fg: String,
     font_dialog_bg: String,
     show_global_settings: bool,
+    options_dialog: crate::options_dialog::OptionsDialogState,
     status_notice: Option<String>,
     events_tx: Sender<ConnEvent>,
     events_rx: Receiver<ConnEvent>,
@@ -308,7 +312,6 @@ impl VaultCRTApp {
             forwarding_manager: ForwardingManagerState::default(),
             running_forwards: HashMap::new(),
             allow_mock: opts.start_mock,
-            scheme_index: 0,
             font_family: default_font_family.clone(),
             font_size: default_font_size,
             font_manager: FontManager::new(),
@@ -321,6 +324,7 @@ impl VaultCRTApp {
             font_dialog_fg: String::new(),
             font_dialog_bg: String::new(),
             show_global_settings: false,
+            options_dialog: crate::options_dialog::OptionsDialogState::default(),
             status_notice: mcp_notice.or(load_notice),
             events_tx,
             events_rx,
@@ -381,6 +385,256 @@ impl VaultCRTApp {
         }
     }
 
+    /// Re-resolves each tab's color scheme (Default -> folder -> session) after config edits
+    /// and keeps the terminal's OSC color-query palette in sync with the rendered scheme.
+    /// Handles configurable keyboard shortcuts (Global Options -> Keyboard).
+    ///
+    /// Runs before the panels are drawn and consumes matched key presses so the terminal
+    /// does not also send them to the remote program.
+    fn dispatch_keymap_shortcuts(&mut self, ui: &mut egui::Ui) {
+        use vaultcrt_core::keymap::{Chord, KeyAction};
+        if self.options_dialog.open && self.options_dialog.is_capturing() {
+            return;
+        }
+        let keymap = self.tree.keymap.clone();
+        let presses: Vec<(Chord, usize)> = ui.input(|i| {
+            i.events
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, e)| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => {
+                        let name = vaultcrt_core::keymap::canonical_key_name(key.name())?;
+                        Some((
+                            Chord {
+                                ctrl: modifiers.ctrl,
+                                shift: modifiers.shift,
+                                alt: modifiers.alt,
+                                cmd: cfg!(target_os = "macos") && modifiers.mac_cmd,
+                                key: name,
+                            },
+                            idx,
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        let mut actions = Vec::new();
+        let mut consumed = Vec::new();
+        for (chord, idx) in presses {
+            // Ctrl++ (Shift+=) also triggers the Ctrl+= zoom-in binding.
+            let mut candidates = vec![chord.clone()];
+            if chord.key == "Plus" {
+                let mut alt = chord.clone();
+                alt.key = "Equals".into();
+                candidates.push(alt);
+            }
+            let matched = candidates.iter().find_map(|c| keymap.action_for(c));
+            if let Some(action) = matched {
+                // Copy/paste keep their built-in terminal handling while bound to defaults.
+                if action.is_clipboard() && keymap.is_default(action) {
+                    continue;
+                }
+                actions.push(action);
+                consumed.push(idx);
+            }
+        }
+        if !consumed.is_empty() {
+            ui.input_mut(|i| {
+                let mut idx = 0;
+                i.events.retain(|_| {
+                    let keep = !consumed.contains(&idx);
+                    idx += 1;
+                    keep
+                });
+            });
+        }
+        // Custom copy/paste bindings that egui turns into clipboard events (Ctrl+C / Ctrl+V).
+        for action in [KeyAction::Copy, KeyAction::Paste] {
+            if keymap.is_default(action) {
+                continue;
+            }
+            if let Some(c) = keymap.chord(action)
+                && c.ctrl
+                && !c.shift
+                && !c.alt
+                && ((action == KeyAction::Copy && c.key == "C")
+                    || (action == KeyAction::Paste && c.key == "V"))
+            {
+                let hit = ui.input_mut(|i| {
+                    let mut hit = false;
+                    i.events.retain(|e| {
+                        let is = matches!(
+                            (action, e),
+                            (KeyAction::Copy, egui::Event::Copy)
+                                | (KeyAction::Paste, egui::Event::Paste(_))
+                        );
+                        hit |= is;
+                        !is
+                    });
+                    hit
+                });
+                if hit {
+                    actions.push(action);
+                }
+            }
+        }
+        for action in actions {
+            self.run_key_action(action);
+        }
+    }
+
+    fn run_key_action(&mut self, action: vaultcrt_core::keymap::KeyAction) {
+        use vaultcrt_core::keymap::KeyAction;
+        match action {
+            KeyAction::QuickConnect => self.quick_connect.open_dialog(),
+            KeyAction::NewLocalShell => {
+                let _ = self.open_local_shell_tab("Local Shell");
+            }
+            KeyAction::CloseTab => {
+                if let Some(id) = self.active_tab {
+                    self.close_tab_by_id(id);
+                }
+            }
+            KeyAction::NextTab => self.cycle_tab(true),
+            KeyAction::PreviousTab => self.cycle_tab(false),
+            KeyAction::Find => self.find_bar.open_bar(),
+            KeyAction::Copy => {
+                if let Some(tab) = self.active_tab.and_then(|id| self.tabs.get(&id)) {
+                    terminal_widget::copy_selection(&self.ctx, &tab.shared);
+                }
+            }
+            KeyAction::Paste => {
+                terminal_widget::request_paste();
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            KeyAction::ToggleBroadcast => {
+                self.command_window.broadcast = !self.command_window.broadcast;
+            }
+            KeyAction::ToggleSessionManager => {
+                self.show_session_manager = !self.show_session_manager;
+            }
+            KeyAction::ToggleButtonBar => self.show_button_bar = !self.show_button_bar,
+            KeyAction::ToggleCommandManager => {
+                self.show_command_manager = !self.show_command_manager;
+            }
+            KeyAction::ToggleCommandWindow => {
+                self.show_command_window = !self.show_command_window;
+            }
+            KeyAction::ToggleForwardingManager => {
+                self.show_forwarding_manager = !self.show_forwarding_manager;
+            }
+            KeyAction::ToggleSftpPanel => {
+                self.show_sftp_panel = !self.show_sftp_panel;
+                if self.show_sftp_panel
+                    && self.sftp_panel.session.is_none()
+                    && !self.sftp_panel.busy
+                {
+                    self.open_sftp_for_best_tab();
+                }
+            }
+            KeyAction::FontZoomIn => self.adjust_active_font_size(1.0),
+            KeyAction::FontZoomOut => self.adjust_active_font_size(-1.0),
+            KeyAction::FontZoomReset => self.reset_active_font_size(),
+            KeyAction::GlobalOptions => self
+                .options_dialog
+                .open_section(&self.tree, crate::options_dialog::OptionsSection::General),
+        }
+    }
+
+    /// Closes a tab and releases its transport, log, and forwarding resources.
+    fn close_tab_by_id(&mut self, id: Uuid) {
+        if let Some(path) = self.dock_state.find_tab(&id) {
+            self.dock_state.remove_tab(path);
+        }
+        self.sftp_panel.disconnect_if_tab(id);
+        let fwd_ids = self.forwarding_manager.remove_tab(id);
+        if let Some(tab) = self.tabs.remove(&id) {
+            tab.logon.abort();
+            for fid in fwd_ids {
+                if let Some(running) = self.running_forwards.remove(&fid)
+                    && let Some(client) = tab.ssh_client.clone()
+                {
+                    self.runtime.spawn(async move {
+                        let _ = client.stop_forward(running).await;
+                    });
+                }
+            }
+            tab.log.stop();
+            let _ = tab.transport.close();
+        }
+        self.registry.unregister(id);
+        if self.active_tab == Some(id) {
+            self.active_tab = self.tabs.keys().next().copied();
+        }
+    }
+
+    /// Activates the next or previous tab in dock order.
+    fn cycle_tab(&mut self, forward: bool) {
+        let order: Vec<(egui_dock::TabPath, Uuid)> = self
+            .dock_state
+            .iter_all_tabs()
+            .map(|(path, id)| (path, *id))
+            .collect();
+        if order.len() < 2 {
+            return;
+        }
+        let current = self
+            .active_tab
+            .and_then(|a| order.iter().position(|(_, id)| *id == a))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % order.len()
+        } else {
+            (current + order.len() - 1) % order.len()
+        };
+        let (path, id) = order[next];
+        let _ = self.dock_state.set_active_tab(path);
+        self.active_tab = Some(id);
+        self.registry.set_active(id);
+    }
+
+    fn refresh_tab_color_schemes(&mut self) {
+        let schemes = all_schemes(&self.tree.color_schemes);
+        for tab in self.tabs.values_mut() {
+            let resolved = match tab.session_id {
+                Some(id) => self
+                    .tree
+                    .resolve_session(id)
+                    .map(|(_, cfg)| cfg.color_scheme)
+                    .unwrap_or_else(|| self.tree.default_session.color_scheme.clone()),
+                None => self.tree.default_session.color_scheme.clone(),
+            };
+            if tab.color_scheme != resolved {
+                tab.color_scheme = resolved;
+                tab.scheme_override = None;
+            }
+            let name = tab
+                .scheme_override
+                .as_deref()
+                .unwrap_or(tab.color_scheme.as_str());
+            let scheme = schemes
+                .iter()
+                .find(|s| s.name.trim().eq_ignore_ascii_case(name.trim()))
+                .unwrap_or(&schemes[0]);
+            let palette = QueryPalette::from(scheme);
+            let mut slot = tab.shared.palette.lock();
+            if slot.ansi != palette.ansi
+                || slot.fg != palette.fg
+                || slot.bg != palette.bg
+                || slot.cursor != palette.cursor
+            {
+                *slot = palette;
+            }
+        }
+    }
+
     /// Starts Logon Actions for a tab and sends any immediate-step output.
     fn start_logon_actions(
         &mut self,
@@ -431,11 +685,14 @@ impl VaultCRTApp {
     }
 
     fn make_terminal(&self) -> (SharedTerm, Arc<Mutex<Feeder>>) {
-        let scheme = &SCHEMES[self.scheme_index];
+        let scheme = vaultcrt_term::scheme::resolve_scheme(
+            &self.tree.default_session.color_scheme,
+            &self.tree.color_schemes,
+        );
         let (shared, rx) = new_terminal(
             term_config(10_000, CursorPref::Block, false),
             GridSize { cols: 80, rows: 24 },
-            QueryPalette::from(scheme),
+            QueryPalette::from(&scheme),
         );
         let feeder = Arc::new(Mutex::new(Feeder::new(shared.clone(), rx)));
         (shared, feeder)
@@ -601,6 +858,8 @@ impl VaultCRTApp {
                 status: String::new(),
                 view,
                 session_id: None,
+                color_scheme: self.tree.default_session.color_scheme.clone(),
+                scheme_override: None,
                 highlight_set: self.tree.default_session.highlight_set.clone(),
                 logon,
                 was_connected: false,
@@ -662,6 +921,7 @@ impl VaultCRTApp {
             tab.font_size = clamp_font_size(spec.cfg.font_size);
             tab.foreground_color = spec.cfg.foreground_color.clone();
             tab.background_color = spec.cfg.background_color.clone();
+            tab.color_scheme = spec.cfg.color_scheme.clone();
             tab.switchable = Some(sw);
             tab.status = format!("Connecting to {}:{}...", spec.cfg.host, spec.cfg.port);
         }
@@ -1013,6 +1273,25 @@ impl VaultCRTApp {
         }
         self.refresh_highlight_cache();
         self.refresh_tab_highlight_sets();
+        self.refresh_tab_color_schemes();
+        if self.options_dialog.open {
+            use crate::options_dialog::OptionsOutcome;
+            let fonts = self.font_manager.discovered_fonts().to_vec();
+            match crate::options_dialog::show_options_dialog(
+                ctx,
+                &mut self.options_dialog,
+                &mut self.tree,
+                &fonts,
+            ) {
+                OptionsOutcome::Save => {
+                    for tab in self.tabs.values_mut() {
+                        tab.scheme_override = None;
+                    }
+                    self.persist("Saved global options".into());
+                }
+                OptionsOutcome::Reverted | OptionsOutcome::None => {}
+            }
+        }
         if self.show_global_settings {
             self.show_global_settings_dialog(ctx);
         }
@@ -1239,7 +1518,10 @@ impl VaultCRTApp {
             }
 
             ui.separator();
-            let scheme = &SCHEMES[self.scheme_index];
+            let scheme = vaultcrt_term::scheme::resolve_scheme(
+                &self.tree.default_session.color_scheme,
+                &self.tree.color_schemes,
+            );
             let scheme_fg = [scheme.foreground.r(), scheme.foreground.g(), scheme.foreground.b()];
             let scheme_bg = [scheme.background.r(), scheme.background.g(), scheme.background.b()];
             egui::Grid::new("terminal_color_grid")
@@ -1922,13 +2204,35 @@ impl VaultCRTApp {
                     }
                     ui.separator();
                     ui.menu_button("Color Scheme", |ui| {
-                        for (idx, scheme) in SCHEMES.iter().enumerate() {
-                            if ui
-                                .selectable_value(&mut self.scheme_index, idx, scheme.name)
-                                .clicked()
-                            {
+                        let schemes = all_schemes(&self.tree.color_schemes);
+                        let active = self.active_tab;
+                        let current = active
+                            .and_then(|id| self.tabs.get(&id))
+                            .map(|t| {
+                                t.scheme_override
+                                    .clone()
+                                    .unwrap_or_else(|| t.color_scheme.clone())
+                            })
+                            .unwrap_or_else(|| self.tree.default_session.color_scheme.clone());
+                        for scheme in &schemes {
+                            let selected = scheme.name.eq_ignore_ascii_case(current.trim());
+                            if ui.selectable_label(selected, scheme.name.as_ref()).clicked() {
+                                let name = scheme.name.to_string();
+                                match active.and_then(|id| self.tabs.get_mut(&id)) {
+                                    Some(tab) => tab.scheme_override = Some(name),
+                                    None => {
+                                        self.tree.default_session.color_scheme = name;
+                                        self.persist("Saved default color scheme".into());
+                                    }
+                                }
                                 ui.close();
                             }
+                        }
+                        ui.separator();
+                        if ui.button("Color Schemes...").clicked() {
+                            self.options_dialog
+                                .open_section(&self.tree, crate::options_dialog::OptionsSection::ColorSchemes);
+                            ui.close();
                         }
                     });
                     ui.menu_button("Font Size", |ui| {
@@ -1964,6 +2268,28 @@ impl VaultCRTApp {
                     ui.separator();
                     if ui.button("Global Settings...").clicked() {
                         self.show_global_settings = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Global Options...").clicked() {
+                        self.options_dialog.open_section(
+                            &self.tree,
+                            crate::options_dialog::OptionsSection::General,
+                        );
+                        ui.close();
+                    }
+                    if ui.button("Color Schemes...").clicked() {
+                        self.options_dialog.open_section(
+                            &self.tree,
+                            crate::options_dialog::OptionsSection::ColorSchemes,
+                        );
+                        ui.close();
+                    }
+                    if ui.button("Keyboard Shortcuts...").clicked() {
+                        self.options_dialog.open_section(
+                            &self.tree,
+                            crate::options_dialog::OptionsSection::Keyboard,
+                        );
                         ui.close();
                     }
                 });
@@ -2295,7 +2621,7 @@ struct TermTabViewer<'a> {
     tabs: &'a mut HashMap<Uuid, SessionTab>,
     active_tab: &'a mut Option<Uuid>,
     registry: &'a TerminalRegistry,
-    scheme_index: usize,
+    schemes: &'a [Scheme],
     font_manager: &'a mut FontManager,
     pending_close: Vec<Uuid>,
     pending_split: Option<(Uuid, SplitDir)>,
@@ -2326,7 +2652,15 @@ impl TabViewer for TermTabViewer<'_> {
             return;
         };
         let is_active = *self.active_tab == Some(*tab_id);
-        let scheme = &SCHEMES[self.scheme_index];
+        let scheme_name = tab
+            .scheme_override
+            .as_deref()
+            .unwrap_or(tab.color_scheme.as_str());
+        let scheme = self
+            .schemes
+            .iter()
+            .find(|s| s.name.trim().eq_ignore_ascii_case(scheme_name.trim()))
+            .unwrap_or(&self.schemes[0]);
         let font_family = self
             .font_manager
             .resolve_family(ui.ctx(), tab.font_family.as_deref());
@@ -2478,17 +2812,7 @@ impl eframe::App for VaultCRTApp {
         self.poll_events();
         let mut button_event: Option<ButtonBarEvent> = None;
 
-        let find_mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
-        if ui.input_mut(|i| {
-            i.consume_key(find_mods, egui::Key::F)
-                || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::F)
-        }) {
-            self.find_bar.open_bar();
-        }
-
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Q)) {
-            self.quick_connect.open_dialog();
-        }
+        self.dispatch_keymap_shortcuts(ui);
 
         self.show_menu_bar(ui);
         self.show_status_bar(ui);
@@ -2632,6 +2956,7 @@ impl eframe::App for VaultCRTApp {
         let mut pending_new_tab = false;
         let mut pending_split = None;
 
+        let frame_schemes = all_schemes(&self.tree.color_schemes);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -2639,7 +2964,7 @@ impl eframe::App for VaultCRTApp {
                     tabs: &mut self.tabs,
                     active_tab: &mut self.active_tab,
                     registry: &self.registry,
-                    scheme_index: self.scheme_index,
+                    schemes: &frame_schemes,
                     font_manager: &mut self.font_manager,
                     pending_close: Vec::new(),
                     pending_split: None,
@@ -2721,7 +3046,7 @@ mod middle_click_close_tests {
             tabs: &mut tabs,
             active_tab: &mut active_tab,
             registry: &registry,
-            scheme_index: 0,
+            schemes: vaultcrt_term::scheme::SCHEMES,
             font_manager: &mut font_manager,
             pending_close: Vec::new(),
             pending_split: None,
@@ -2827,7 +3152,7 @@ mod middle_click_close_tests {
                     tabs,
                     active_tab: active,
                     registry,
-                    scheme_index: 0,
+                    schemes: vaultcrt_term::scheme::SCHEMES,
                     font_manager: fonts,
                     pending_close: Vec::new(),
                     pending_split: None,

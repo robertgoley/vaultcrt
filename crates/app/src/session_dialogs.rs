@@ -55,6 +55,8 @@ pub struct SessionForm {
     /// Keyword highlight set assignment: `None` = inherit, `Some("")` = explicitly none,
     /// `Some(name)` = that set.
     pub highlight_set: Option<String>,
+    /// Color scheme assignment: `None` or empty = inherit, otherwise a scheme name.
+    pub color_scheme: Option<String>,
     /// When true, Logon Actions are inherited from Default/folder.
     pub logon_inherit: bool,
     /// Logon Actions edited for this session (used when `logon_inherit` is false).
@@ -172,6 +174,7 @@ impl Default for SessionForm {
             log_append: None,
             log_timestamp_lines: None,
             highlight_set: None,
+            color_scheme: None,
             logon_inherit: true,
             logon_actions: Vec::new(),
         }
@@ -229,6 +232,7 @@ impl SessionForm {
             log_append: o.logging.as_ref().and_then(|l| l.append),
             log_timestamp_lines: o.logging.as_ref().and_then(|l| l.timestamp_lines),
             highlight_set: o.highlight_set.clone(),
+            color_scheme: o.color_scheme.clone(),
             logon_inherit: o.logon_actions.is_none(),
             logon_actions: o.logon_actions.clone().unwrap_or_default(),
         }
@@ -313,6 +317,7 @@ impl SessionForm {
         o.logging = (!log_override.is_empty()).then_some(log_override);
         o.log_file = opt(&self.log_file_template);
         o.highlight_set = self.highlight_set.clone();
+        o.color_scheme = self.color_scheme.clone().filter(|s| !s.trim().is_empty());
         o.logon_actions = if self.logon_inherit {
             None
         } else {
@@ -494,6 +499,7 @@ fn session_form_ui(
     fonts: &[DiscoveredFont],
     inherited: &SessionConfig,
     highlight_sets: &[vaultcrt_core::config::HighlightSet],
+    scheme_names: &[String],
 ) {
     egui::Grid::new("session_form_grid")
         .num_columns(2)
@@ -640,6 +646,34 @@ fn session_form_ui(
                     .hint_text("e.g. ~/logs/%S-%Y%M%D-%h%m%s.log")
                     .desired_width(260.0),
             );
+            ui.end_row();
+            ui.label("Color scheme:");
+            let scheme_choice = form.color_scheme.clone().filter(|s| !s.trim().is_empty());
+            let scheme_selected = scheme_choice
+                .clone()
+                .unwrap_or_else(|| format!("inherit ({})", inherited.color_scheme));
+            egui::ComboBox::from_id_salt("sf_color_scheme")
+                .selected_text(scheme_selected)
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            scheme_choice.is_none(),
+                            format!("inherit ({})", inherited.color_scheme),
+                        )
+                        .clicked()
+                    {
+                        form.color_scheme = None;
+                    }
+                    for name in scheme_names {
+                        if ui
+                            .selectable_label(scheme_choice.as_deref() == Some(name.as_str()), name)
+                            .clicked()
+                        {
+                            form.color_scheme = Some(name.clone());
+                        }
+                    }
+                });
             ui.end_row();
             ui.label("Keyword highlights:");
             highlight_set_ui(
@@ -947,7 +981,19 @@ fn show_session_dialog(
             .max_height(540.0)
             .show(ui, |ui| {
                 let inherited = tree.inherited_config_in_folder(*parent);
-                session_form_ui(ui, form, fonts, &inherited, &tree.highlight_sets);
+                let scheme_names: Vec<String> =
+                    vaultcrt_term::scheme::all_schemes(&tree.color_schemes)
+                        .iter()
+                        .map(|s| s.name.to_string())
+                        .collect();
+                session_form_ui(
+                    ui,
+                    form,
+                    fonts,
+                    &inherited,
+                    &tree.highlight_sets,
+                    &scheme_names,
+                );
                 let inherited_logon = tree.inherited_config_in_folder(*parent).logon_actions;
                 logon_actions_ui(ui, form, &inherited_logon);
                 if form.protocol == ProtocolKind::Ssh2 {

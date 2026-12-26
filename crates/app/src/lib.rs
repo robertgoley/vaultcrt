@@ -11,6 +11,7 @@ pub mod fonts;
 pub mod forwarding_manager;
 pub mod highlight_editor;
 pub mod host_key_dialog;
+pub mod options_dialog;
 pub mod quick_connect;
 pub mod scale;
 pub mod session_dialogs;

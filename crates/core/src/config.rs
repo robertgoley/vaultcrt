@@ -786,6 +786,12 @@ pub struct SessionTree {
     /// Command Manager saved commands, grouped into folders.
     #[serde(default)]
     pub command_groups: Vec<crate::buttons::CommandGroup>,
+    /// Custom terminal color schemes (built-in schemes live in `vaultcrt_term::scheme`).
+    #[serde(default)]
+    pub color_schemes: Vec<crate::schemes::ColorSchemeDef>,
+    /// Keyboard shortcut overrides (missing entries use the built-in defaults).
+    #[serde(default)]
+    pub keymap: crate::keymap::KeymapConfig,
 }
 
 impl SessionTree {
@@ -849,6 +855,8 @@ impl SessionTree {
             button_bar: ButtonBarConfig::default(),
             highlight_sets: Vec::new(),
             command_groups: Vec::new(),
+            color_schemes: Vec::new(),
+            keymap: Default::default(),
             preferences: AppPreferences::default(),
         }
     }
@@ -1510,6 +1518,8 @@ mod tests {
             button_bar: ButtonBarConfig::default(),
             highlight_sets: Vec::new(),
             command_groups: Vec::new(),
+            color_schemes: Vec::new(),
+            keymap: Default::default(),
             ..Default::default()
         };
 
@@ -1649,6 +1659,8 @@ mod tests {
             button_bar: ButtonBarConfig::default(),
             highlight_sets: Vec::new(),
             command_groups: Vec::new(),
+            color_schemes: Vec::new(),
+            keymap: Default::default(),
             ..Default::default()
         };
         let (_, resolved) = tree.resolve_session(session_id).unwrap();
