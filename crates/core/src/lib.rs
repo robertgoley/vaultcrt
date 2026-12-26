@@ -1,6 +1,7 @@
 //! Core domain model, extension-point traits, configuration tree, and credential storage
 //! for VaultCRT (SecureCRT-style terminal client).
 
+pub mod buttons;
 pub mod color;
 pub mod config;
 pub mod crypto;

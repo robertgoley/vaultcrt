@@ -701,68 +701,7 @@ impl SessionNode {
     }
 }
 
-/// One clickable button in the SecureCRT-style Button Bar.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandButton {
-    pub label: String,
-    pub command: String,
-    #[serde(default = "default_true")]
-    pub send_cr: bool,
-    #[serde(default)]
-    pub tooltip: String,
-}
-
-/// Named group of buttons displayed in the Button Bar.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ButtonBarConfig {
-    pub active_group: String,
-    pub groups: std::collections::BTreeMap<String, Vec<CommandButton>>,
-}
-
-impl Default for ButtonBarConfig {
-    fn default() -> Self {
-        let mut groups = std::collections::BTreeMap::new();
-        groups.insert(
-            "Default".to_string(),
-            vec![
-                CommandButton {
-                    label: "ls -la".into(),
-                    command: "ls -la".into(),
-                    send_cr: true,
-                    tooltip: "List directory contents".into(),
-                },
-                CommandButton {
-                    label: "uname -a".into(),
-                    command: "uname -a".into(),
-                    send_cr: true,
-                    tooltip: "Show OS & kernel info".into(),
-                },
-                CommandButton {
-                    label: "uptime".into(),
-                    command: "uptime".into(),
-                    send_cr: true,
-                    tooltip: "Show host uptime and load".into(),
-                },
-                CommandButton {
-                    label: "df -h".into(),
-                    command: "df -h".into(),
-                    send_cr: true,
-                    tooltip: "Show disk usage".into(),
-                },
-                CommandButton {
-                    label: "clear".into(),
-                    command: "clear".into(),
-                    send_cr: true,
-                    tooltip: "Clear terminal screen".into(),
-                },
-            ],
-        );
-        Self {
-            active_group: "Default".to_string(),
-            groups,
-        }
-    }
-}
+pub use crate::buttons::{ButtonAction, ButtonBarConfig, CommandButton};
 
 /// Application-wide UI preferences persisted in `sessions.toml` under `[preferences]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -800,6 +739,9 @@ pub struct SessionTree {
     /// Named keyword highlight sets assignable to the Default session, folders, and sessions.
     #[serde(default)]
     pub highlight_sets: Vec<HighlightSet>,
+    /// Command Manager saved commands, grouped into folders.
+    #[serde(default)]
+    pub command_groups: Vec<crate::buttons::CommandGroup>,
 }
 
 impl SessionTree {
@@ -862,6 +804,7 @@ impl SessionTree {
             ],
             button_bar: ButtonBarConfig::default(),
             highlight_sets: Vec::new(),
+            command_groups: Vec::new(),
             preferences: AppPreferences::default(),
         }
     }
@@ -1239,6 +1182,66 @@ impl SessionTree {
         out
     }
 
+    /// All saved sessions as (id, path) pairs, in tree order.
+    pub fn all_session_choices(&self) -> Vec<(String, String)> {
+        fn walk(nodes: &[SessionNode], prefix: &str, out: &mut Vec<(String, String)>) {
+            for n in nodes {
+                let path = if prefix.is_empty() {
+                    n.name().to_string()
+                } else {
+                    format!("{prefix}/{}", n.name())
+                };
+                match n {
+                    SessionNode::Session { name, .. } => out.push((name.clone(), path)),
+                    SessionNode::Folder { children, .. } => walk(children, &path, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.roots, "", &mut out);
+        out
+    }
+
+    /// Finds a saved session by name, or by folder path ("Folder/Name"). First match wins.
+    pub fn find_session_by_name(&self, name: &str) -> Option<Uuid> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        fn walk(
+            nodes: &[SessionNode],
+            prefix: &str,
+            name: &str,
+            by_name: &mut Option<Uuid>,
+        ) -> Option<Uuid> {
+            for n in nodes {
+                let path = if prefix.is_empty() {
+                    n.name().to_string()
+                } else {
+                    format!("{prefix}/{}", n.name())
+                };
+                match n {
+                    SessionNode::Session { id, .. } => {
+                        if path == name {
+                            return Some(*id);
+                        }
+                        if n.name() == name && by_name.is_none() {
+                            *by_name = Some(*id);
+                        }
+                    }
+                    SessionNode::Folder { children, .. } => {
+                        if let Some(id) = walk(children, &path, name, by_name) {
+                            return Some(id);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        let mut by_name = None;
+        walk(&self.roots, "", name, &mut by_name).or(by_name)
+    }
+
     /// Returns effective JumpHost entries for `cfg`, falling back to legacy `proxy_jump`
     /// comma-separated tokens when `jump_hosts` is empty.
     pub fn effective_jump_entries(cfg: &SessionConfig) -> Vec<JumpHostEntry> {
@@ -1462,6 +1465,7 @@ mod tests {
             }],
             button_bar: ButtonBarConfig::default(),
             highlight_sets: Vec::new(),
+            command_groups: Vec::new(),
             ..Default::default()
         };
 
@@ -1600,6 +1604,7 @@ mod tests {
             }],
             button_bar: ButtonBarConfig::default(),
             highlight_sets: Vec::new(),
+            command_groups: Vec::new(),
             ..Default::default()
         };
         let (_, resolved) = tree.resolve_session(session_id).unwrap();

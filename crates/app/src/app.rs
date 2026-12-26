@@ -49,7 +49,7 @@ use vaultcrt_term::core::{
 };
 use vaultcrt_term::scheme::SCHEMES;
 
-use crate::button_bar::show_button_bar;
+use crate::button_bar::{ButtonBarEvent, show_button_bar};
 use crate::command_window::CommandWindowState;
 use crate::find_bar::FindBarState;
 use crate::fonts::{BUILTIN_FONT_LABEL, FontManager};
@@ -177,6 +177,9 @@ pub struct VaultCRTApp {
     mcp_bound_addr: Option<SocketAddr>,
     show_session_manager: bool,
     show_button_bar: bool,
+    show_command_manager: bool,
+    button_editor: crate::button_editor::ButtonBarEditorState,
+    command_manager: crate::command_manager::CommandManagerState,
     show_command_window: bool,
     show_forwarding_manager: bool,
     show_sftp_panel: bool,
@@ -289,6 +292,9 @@ impl VaultCRTApp {
             mcp_bound_addr,
             show_session_manager: true,
             show_button_bar: true,
+            show_command_manager: false,
+            button_editor: crate::button_editor::ButtonBarEditorState::default(),
+            command_manager: crate::command_manager::CommandManagerState::default(),
             show_command_window: true,
             show_forwarding_manager: false,
             show_sftp_panel: false,
@@ -1833,6 +1839,7 @@ impl VaultCRTApp {
                 ui.menu_button("View", |ui| {
                     ui.checkbox(&mut self.show_session_manager, "Session Manager");
                     ui.checkbox(&mut self.show_button_bar, "Button Bar");
+                    ui.checkbox(&mut self.show_command_manager, "Command Manager");
                     ui.checkbox(&mut self.show_command_window, "Command Window");
                     ui.checkbox(&mut self.show_forwarding_manager, "Forwarding Manager");
                     if ui
@@ -2400,6 +2407,7 @@ impl eframe::App for VaultCRTApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events();
+        let mut button_event: Option<ButtonBarEvent> = None;
 
         let find_mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
         if ui.input_mut(|i| {
@@ -2444,10 +2452,78 @@ impl eframe::App for VaultCRTApp {
             egui::Panel::bottom("button_bar")
                 .resizable(false)
                 .show(ui, |ui| {
-                    if let Some(cmd) = show_button_bar(ui, &mut self.tree.button_bar) {
-                        self.send_to_targets(&cmd.bytes, self.command_window.broadcast);
+                    if let Some(ev) = show_button_bar(ui, &mut self.tree.button_bar) {
+                        button_event = Some(ev);
                     }
                 });
+        }
+
+        if let Some(ev) = button_event {
+            match ev {
+                ButtonBarEvent::Send(bytes) => {
+                    self.send_to_targets(&bytes, self.command_window.broadcast);
+                }
+                ButtonBarEvent::ToggleBroadcast => {
+                    self.command_window.broadcast = !self.command_window.broadcast;
+                }
+                ButtonBarEvent::LaunchSession(name) => {
+                    match self.tree.find_session_by_name(&name) {
+                        Some(id) => {
+                            self.open_configured_session(id);
+                        }
+                        None => {
+                            self.status_notice =
+                                Some(format!("Button Bar: session \"{name}\" not found"));
+                        }
+                    }
+                }
+                ButtonBarEvent::OpenEditor { group, button } => {
+                    self.button_editor
+                        .open_editor(&self.tree.button_bar, &group, button);
+                }
+                ButtonBarEvent::Changed => self.persist("Saved Button Bar".into()),
+            }
+        }
+        if self.button_editor.open {
+            let sessions = self.tree.all_session_choices();
+            match crate::button_editor::show_button_bar_editor(
+                ui.ctx(),
+                &mut self.button_editor,
+                &mut self.tree.button_bar,
+                &sessions,
+            ) {
+                crate::button_editor::ButtonEditorOutcome::Save => {
+                    self.persist("Saved Button Bar".into());
+                }
+                crate::button_editor::ButtonEditorOutcome::Reverted
+                | crate::button_editor::ButtonEditorOutcome::None => {}
+            }
+        }
+
+        if self.show_command_manager {
+            let mut cm_action = None;
+            egui::Panel::bottom("command_manager")
+                .resizable(true)
+                .default_size(180.0)
+                .show(ui, |ui| {
+                    cm_action = self.command_manager.show(ui, &mut self.tree.command_groups);
+                });
+            match cm_action {
+                Some(crate::command_manager::CommandManagerAction::SendActive(bytes)) => {
+                    self.send_to_targets(&bytes, false);
+                }
+                Some(crate::command_manager::CommandManagerAction::SendAll(bytes)) => {
+                    for tab in self.tabs.values() {
+                        if tab.transport.is_connected() {
+                            let _ = tab.transport.send_bytes(&bytes);
+                        }
+                    }
+                }
+                Some(crate::command_manager::CommandManagerAction::Changed) => {
+                    self.persist("Saved commands".into());
+                }
+                None => {}
+            }
         }
 
         if self.show_sftp_panel {
