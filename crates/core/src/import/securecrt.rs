@@ -714,12 +714,11 @@ pub fn session_from_ini(
         );
     }
     // SSH algorithm lists (ordered lists of the enabled algorithms). Only SSH2 sessions
-    // negotiate them. Legacy names are kept only if the session already allows legacy
-    // algorithms, which an import never turns on.
+    // negotiate them. Legacy names are kept, and the session's legacy setting is then
+    // turned on so they can negotiate.
     if protocol == ProtocolKind::Ssh2 {
-        use super::algorithms::{ListSyntax, import_algorithm_list};
+        use super::algorithms::{ListSyntax, enable_legacy_if_listed, import_algorithm_list};
         use crate::shorthand::AlgKind;
-        let allow_legacy = false;
         let mut algs = crate::shorthand::SshAlgorithms::default();
         for (kind, key) in [
             (AlgKind::Ciphers, "Cipher List"),
@@ -737,18 +736,14 @@ pub fn session_from_ini(
                 // overrides it; the session's stored list is not in effect.
                 continue;
             }
-            if let Some(v) = import_algorithm_list(
-                kind,
-                key,
-                &list,
-                ListSyntax::SecureCrt,
-                allow_legacy,
-                &mut warnings,
-            ) {
+            if let Some(v) =
+                import_algorithm_list(kind, key, &list, ListSyntax::SecureCrt, &mut warnings)
+            {
                 *algs.get_mut(kind) = v;
             }
         }
         if !algs.is_empty() {
+            enable_legacy_if_listed(&algs, &mut o.allow_legacy_ssh_algorithms, &mut warnings);
             o.ssh_algorithms = Some(algs);
         }
 
@@ -1470,17 +1465,42 @@ Z:\"Reverse Forward Table V3\"=00000001\n \
             "S:\"Protocol Name\"=SSH2\nS:\"Cipher List\"=aes128-ctr,twofish-cbc,aes256-gcm@openssh.com,aes256-cbc\nS:\"MAC List\"=hmac-sha2-256,hmac-md5\nS:\"Key Exchange Algorithms\"=curve25519-sha256,diffie-hellman-group1-sha1,gss-group1-sha1-toWM5Slw5Ew8Mqkay+al2g==\nD:\"Use Global Host Key Algorithms\"=00000000\nS:\"Host Key Algorithms\"=ssh-ed25519,x509v3-ssh-rsa,rsa-sha2-512\n",
         );
         let a = s.overrides.ssh_algorithms.clone().unwrap();
-        assert_eq!(a.ciphers, "aes128-ctr,aes256-gcm@openssh.com");
+        assert_eq!(a.ciphers, "aes128-ctr,aes256-gcm@openssh.com,aes256-cbc");
         assert_eq!(a.macs, "hmac-sha2-256");
-        assert_eq!(a.kex, "curve25519-sha256");
+        assert_eq!(a.kex, "curve25519-sha256,diffie-hellman-group1-sha1");
         assert_eq!(a.host_key, "ssh-ed25519,rsa-sha2-512");
         assert!(s.warnings.iter().any(|w| w.contains("twofish-cbc")));
         assert!(
             s.warnings
                 .iter()
-                .any(|w| w.contains("legacy") && w.contains("aes256-cbc"))
+                .any(|w| w.contains("legacy algorithm(s) kept")
+                    && w.contains("aes256-cbc")
+                    && w.contains("diffie-hellman-group1-sha1")),
+            "{:?}",
+            s.warnings
         );
-        assert_eq!(s.overrides.allow_legacy_ssh_algorithms, None);
+        assert_eq!(s.overrides.allow_legacy_ssh_algorithms, Some(true));
+    }
+
+    #[test]
+    fn xml_legacy_algorithms_are_kept_and_enable_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.xml");
+        std::fs::write(
+            &path,
+            "<?xml version=\"1.0\"?>\n<VanDyke version=\"3.0\">\n<key name=\"Sessions\">\n<key name=\"old\">\n<string name=\"Protocol Name\">SSH2</string>\n<string name=\"Hostname\">old</string>\n<dword name=\"Use Global Host Key Algorithms\">0</dword>\n<string name=\"Host Key Algorithms\">ssh-rsa,ssh-dss,ssh-ed25519</string>\n<string name=\"MAC List\">hmac-sha1,hmac-sha2-256</string>\n</key>\n<key name=\"modern\">\n<string name=\"Protocol Name\">SSH2</string>\n<string name=\"Cipher List\">aes128-ctr,blowfish-cbc</string>\n</key>\n</key>\n</VanDyke>\n",
+        )
+        .unwrap();
+        let bundle = SecureCrtImporter.import(&path).unwrap();
+        let sessions = bundle.sessions();
+        let old = sessions.iter().find(|s| s.name == "old").unwrap();
+        let a = old.overrides.ssh_algorithms.clone().unwrap();
+        assert_eq!(a.host_key, "ssh-rsa,ssh-dss,ssh-ed25519");
+        assert_eq!(a.macs, "hmac-sha1,hmac-sha2-256");
+        assert_eq!(old.overrides.allow_legacy_ssh_algorithms, Some(true));
+        let modern = sessions.iter().find(|s| s.name == "modern").unwrap();
+        assert_eq!(modern.overrides.allow_legacy_ssh_algorithms, None);
+        assert!(modern.warnings.iter().any(|w| w.contains("blowfish-cbc")));
     }
 
     #[test]

@@ -54,14 +54,13 @@ fn push_unique(list: &mut Vec<&'static str>, name: &'static str) {
 /// Converts one source algorithm list into a stored `ssh_algorithms` value.
 ///
 /// Returns the explicit comma-separated list to store, or `None` to leave the list inherited.
-/// `allow_legacy` is the session's effective legacy-algorithm setting; legacy names are kept
-/// only when it is on. `label` names the source key in warnings.
+/// Legacy algorithms the source specifies are kept; the caller then turns on the session's
+/// legacy-algorithm setting (see `legacy_in_list`). `label` names the source key in warnings.
 pub fn import_algorithm_list(
     kind: AlgKind,
     label: &str,
     spec: &str,
     syntax: ListSyntax,
-    allow_legacy: bool,
     warnings: &mut Vec<String>,
 ) -> Option<String> {
     let spec = spec.trim();
@@ -79,7 +78,6 @@ pub fn import_algorithm_list(
     };
 
     let mut dropped: Vec<String> = Vec::new();
-    let mut legacy_dropped: Vec<String> = Vec::new();
     let mut names: Vec<&'static str> = Vec::new();
     for raw in body.split(',') {
         let n = raw.trim();
@@ -97,22 +95,14 @@ pub fn import_algorithm_list(
                 dropped.push(n.to_string());
             }
             for m in matched {
-                if legacy.contains(&m) && !allow_legacy && mode != b'-' {
-                    legacy_dropped.push(m.to_string());
-                } else {
-                    push_unique(&mut names, m);
-                }
+                push_unique(&mut names, m);
             }
             continue;
         }
         if let Some(m) = modern.iter().find(|m| **m == n) {
             push_unique(&mut names, m);
         } else if let Some(l) = legacy.iter().find(|l| **l == n) {
-            if !allow_legacy && mode != b'-' {
-                legacy_dropped.push(n.to_string());
-            } else {
-                push_unique(&mut names, l);
-            }
+            push_unique(&mut names, l);
         } else {
             dropped.push(n.to_string());
         }
@@ -123,18 +113,8 @@ pub fn import_algorithm_list(
             dropped.join(", ")
         ));
     }
-    if !legacy_dropped.is_empty() {
-        warnings.push(format!(
-            "{label}: legacy algorithm(s) not imported because legacy SSH algorithms are off for this session: {}",
-            legacy_dropped.join(", ")
-        ));
-    }
-
-    // The default list a modifier applies to: modern algorithms, plus legacy when allowed.
-    let mut base: Vec<&'static str> = modern.to_vec();
-    if allow_legacy {
-        base.extend_from_slice(legacy);
-    }
+    // The default list a modifier applies to: VaultCRT's modern defaults.
+    let base: Vec<&'static str> = modern.to_vec();
     let out: Vec<&'static str> = match mode {
         b'+' => {
             let mut out = base.clone();
@@ -167,6 +147,36 @@ pub fn import_algorithm_list(
         return None;
     }
     Some(out.join(","))
+}
+
+/// Legacy algorithms of `kind` that a stored explicit list contains, in list order.
+pub fn legacy_in_list(kind: AlgKind, list: &str) -> Vec<&'static str> {
+    list.split(',')
+        .map(str::trim)
+        .filter_map(|n| kind.legacy().iter().copied().find(|l| *l == n))
+        .collect()
+}
+
+/// If any stored list names a legacy algorithm, turns on the session's per-session
+/// `allow_legacy_ssh_algorithms` so the list can negotiate, and adds one warning naming the
+/// legacy algorithms kept.
+pub fn enable_legacy_if_listed(
+    algs: &crate::shorthand::SshAlgorithms,
+    allow_legacy: &mut Option<bool>,
+    warnings: &mut Vec<String>,
+) {
+    let mut kept: Vec<&'static str> = Vec::new();
+    for k in AlgKind::ALL {
+        kept.extend(legacy_in_list(k, algs.get(k)));
+    }
+    if kept.is_empty() {
+        return;
+    }
+    *allow_legacy = Some(true);
+    warnings.push(format!(
+        "legacy algorithm(s) kept: {}; legacy SSH algorithms turned on for this session",
+        kept.join(", ")
+    ));
 }
 
 /// Adds imported `NAME=VALUE` pairs to `env`, applying the Environment UI rules.
@@ -218,7 +228,7 @@ mod tests {
 
     fn run(kind: AlgKind, spec: &str, syntax: ListSyntax) -> (Option<String>, Vec<String>) {
         let mut w = Vec::new();
-        let r = import_algorithm_list(kind, "List", spec, syntax, false, &mut w);
+        let r = import_algorithm_list(kind, "List", spec, syntax, &mut w);
         (r, w)
     }
 
@@ -235,29 +245,34 @@ mod tests {
     }
 
     #[test]
-    fn legacy_names_are_dropped_unless_legacy_is_allowed() {
+    fn legacy_names_are_kept_in_source_order() {
         let (r, w) = run(
             AlgKind::Ciphers,
-            "aes256-cbc,aes128-ctr",
+            "aes256-cbc,aes128-ctr,twofish-cbc",
             ListSyntax::SecureCrt,
-        );
-        assert_eq!(r.as_deref(), Some("aes128-ctr"));
-        assert!(
-            w[0].contains("legacy") && w[0].contains("aes256-cbc"),
-            "{w:?}"
-        );
-
-        let mut w = Vec::new();
-        let r = import_algorithm_list(
-            AlgKind::Ciphers,
-            "List",
-            "aes256-cbc,aes128-ctr",
-            ListSyntax::SecureCrt,
-            true,
-            &mut w,
         );
         assert_eq!(r.as_deref(), Some("aes256-cbc,aes128-ctr"));
-        assert!(w.is_empty());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("twofish-cbc"), "{w:?}");
+        assert_eq!(
+            legacy_in_list(AlgKind::Ciphers, r.as_deref().unwrap()),
+            vec!["aes256-cbc"]
+        );
+
+        let mut algs = crate::shorthand::SshAlgorithms {
+            ciphers: "aes256-cbc,aes128-ctr".into(),
+            host_key: "ssh-rsa".into(),
+            ..Default::default()
+        };
+        let mut allow = None;
+        let mut w = Vec::new();
+        enable_legacy_if_listed(&algs, &mut allow, &mut w);
+        assert_eq!(allow, Some(true));
+        assert!(w[0].contains("aes256-cbc, ssh-rsa"), "{w:?}");
+        algs = Default::default();
+        let mut allow = None;
+        enable_legacy_if_listed(&algs, &mut allow, &mut w);
+        assert_eq!(allow, None);
     }
 
     #[test]
@@ -266,8 +281,8 @@ mod tests {
         assert_eq!(r, None);
         assert!(w.iter().any(|m| m.contains("left inherited")), "{w:?}");
         let (r, w) = run(AlgKind::Macs, "hmac-sha1", ListSyntax::SecureCrt);
-        assert_eq!(r, None);
-        assert!(w.iter().any(|m| m.contains("legacy")), "{w:?}");
+        assert_eq!(r.as_deref(), Some("hmac-sha1"));
+        assert!(w.is_empty(), "{w:?}");
     }
 
     #[test]

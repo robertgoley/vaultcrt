@@ -266,7 +266,7 @@ These are not per-session profile fields, but they are stored in the same file a
 | `Match` blocks | ssh_config | Ignored (no warning) |
 | Environment | ssh_config `SetEnv`, `SendEnv` | `SetEnv` maps to `environment.set` (alpha.15); `SendEnv` has no field and is reported with an import warning |
 | Remote command / no TTY | ssh_config `RemoteCommand`, `RequestTTY` | No field |
-| Crypto lists | ssh_config `Ciphers`, `MACs`, `KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` | The first four map to `ssh_algorithms` (alpha.15), resolved to explicit lists; no `PubkeyAcceptedAlgorithms` field |
+| Crypto lists | ssh_config `Ciphers`, `MACs`, `KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` | The first four map to `ssh_algorithms` (alpha.15), resolved to explicit lists; legacy algorithms are kept and turn on the session's `allow_legacy_ssh_algorithms`; no `PubkeyAcceptedAlgorithms` field |
 | Compression | ssh_config `Compression` | No field |
 | Host key policy | ssh_config `StrictHostKeyChecking`, `UserKnownHostsFile`, `HostKeyAlias` | No per-session field |
 | Address family / bind | ssh_config `AddressFamily`, `BindAddress` | No field |

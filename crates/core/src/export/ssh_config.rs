@@ -948,6 +948,48 @@ mod tests {
         assert_eq!(cfg.ssh_algorithms, algs);
         assert_eq!(cfg.environment, env);
     }
+
+    #[test]
+    fn legacy_algorithms_round_trip_and_reenable_legacy_on_import() {
+        use crate::shorthand::SshAlgorithms;
+        let algs = SshAlgorithms {
+            ciphers: "aes128-ctr,aes256-cbc".into(),
+            host_key: "ssh-rsa,ssh-ed25519".into(),
+            ..Default::default()
+        };
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        tree.roots.push(session(
+            "legacy",
+            SessionOverride {
+                host: Some("legacy.example.com".into()),
+                ssh_algorithms: Some(algs.clone()),
+                allow_legacy_ssh_algorithms: Some(true),
+                ..Default::default()
+            },
+        ));
+        let out = export_ssh_config(&tree, &ExportScope::All);
+        assert!(
+            out.text.contains("    Ciphers aes128-ctr,aes256-cbc\n"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("    HostKeyAlgorithms ssh-rsa,ssh-ed25519\n")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, &out.text).unwrap();
+        let bundle = SshConfigImporter.import(&path).unwrap();
+        let mut imported = SessionTree::default();
+        imported.roots.clear();
+        merge_bundle(&mut imported, &bundle, None, "", DuplicatePolicy::Skip);
+        let id = imported.find_session_by_name("legacy").unwrap();
+        let cfg = imported.resolve_session(id).unwrap().1;
+        assert_eq!(cfg.ssh_algorithms, algs);
+        assert!(cfg.allow_legacy_ssh_algorithms);
+    }
 }
 
 #[cfg(test)]

@@ -679,7 +679,7 @@ fn session_from_host(h: &ResolvedHost) -> ImportedSession {
         }
     }
     {
-        use super::algorithms::{ListSyntax, import_algorithm_list};
+        use super::algorithms::{ListSyntax, enable_legacy_if_listed, import_algorithm_list};
         use crate::shorthand::AlgKind;
         let mut algs = crate::shorthand::SshAlgorithms::default();
         for (idx, kind, label) in [
@@ -689,19 +689,14 @@ fn session_from_host(h: &ResolvedHost) -> ImportedSession {
             (3, AlgKind::HostKey, "HostKeyAlgorithms"),
         ] {
             if let Some(spec) = &h.algorithms[idx]
-                && let Some(v) = import_algorithm_list(
-                    kind,
-                    label,
-                    spec,
-                    ListSyntax::OpenSsh,
-                    false,
-                    &mut warnings,
-                )
+                && let Some(v) =
+                    import_algorithm_list(kind, label, spec, ListSyntax::OpenSsh, &mut warnings)
             {
                 *algs.get_mut(kind) = v;
             }
         }
         if !algs.is_empty() {
+            enable_legacy_if_listed(&algs, &mut o.allow_legacy_ssh_algorithms, &mut warnings);
             o.ssh_algorithms = Some(algs);
         }
     }
@@ -1013,7 +1008,7 @@ Host *
             algs.kex
                 .starts_with("ecdh-sha2-nistp521,mlkem768x25519-sha256")
         );
-        assert_eq!(algs.host_key, "ssh-ed25519");
+        assert_eq!(algs.host_key, "ssh-ed25519,ssh-rsa");
         assert!(
             a.warnings.iter().any(|w| w.contains("twofish-cbc")),
             "{:?}",
@@ -1022,9 +1017,9 @@ Host *
         assert!(
             a.warnings
                 .iter()
-                .any(|w| w.contains("legacy") && w.contains("ssh-rsa"))
+                .any(|w| w.contains("legacy algorithm(s) kept") && w.contains("ssh-rsa"))
         );
-        assert_eq!(a.overrides.allow_legacy_ssh_algorithms, None);
+        assert_eq!(a.overrides.allow_legacy_ssh_algorithms, Some(true));
         // "+" that adds nothing supported leaves the list inherited.
         let b_algs = find(&b, "b").overrides.ssh_algorithms.unwrap();
         assert!(b_algs.ciphers.is_empty());
