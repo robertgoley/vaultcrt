@@ -45,9 +45,87 @@ Run the app:
 cargo run -p vaultcrt-app --bin vaultcrt
 ```
 
-## Configuration
+## Configuration, Stored Files & Filename Patterns
 
-Settings live in the platform config directory: `~/.config/vaultcrt` on Linux (or `$XDG_CONFIG_HOME/vaultcrt`) and `%APPDATA%\VaultCRT` on Windows. Use `--config-dir <path>` for portable installs or isolated test runs. On Unix, the config directory is created with `0700` permissions and `sessions.toml` / `vault.enc` are written atomically with `0600` permissions.
+### Config directory
+
+VaultCRT keeps its own files in one platform config directory:
+
+| Platform | Default config directory |
+| --- | --- |
+| Linux | `$XDG_CONFIG_HOME/vaultcrt` if `XDG_CONFIG_HOME` is set and non-empty, otherwise `~/.config/vaultcrt` |
+| Windows | `%APPDATA%\VaultCRT` |
+| Any | `--config-dir <path>` (also `--config-dir=<path>`) overrides the default, for portable installs or isolated test runs. The `vaultcrt vault` CLI accepts the same flag. |
+
+On Unix the config directory is created (or reset) with `0700` permissions whenever VaultCRT writes `sessions.toml` or `vault.enc`. Writing `known_hosts` creates the directory if it is missing, but with default permissions. If the home directory cannot be determined, the default falls back to the current directory (`./vaultcrt` on Linux, `./VaultCRT` on Windows).
+
+### Files VaultCRT reads and writes
+
+`<config-dir>` below is the directory from the table above. On Windows, `~` means the user profile directory (`%USERPROFILE%`).
+
+| File / pattern | Linux | Windows | `--config-dir` | Unix permissions | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| `sessions.toml` | `~/.config/vaultcrt/sessions.toml` | `%APPDATA%\VaultCRT\sessions.toml` | `<config-dir>/sessions.toml` | `0600`, atomic | All saved configuration (see below). Created on the first save; if it does not exist, VaultCRT starts with a built-in sample tree that is not written until something is saved. |
+| `.sessions.toml.<pid>.<seq>.tmp` | same directory | same directory | same directory | `0600` | Temporary sibling file used while saving `sessions.toml`; fsynced and renamed over `sessions.toml`. Removed if the write fails; may be left behind only if the process is killed mid-save. |
+| `vault.enc` | `~/.config/vaultcrt/vault.enc` | `%APPDATA%\VaultCRT\vault.enc` | `<config-dir>/vault.enc` (CLI: `--vault <path>` selects any file) | `0600`, atomic | Local encrypted credential vault (Argon2id + XChaCha20-Poly1305). Used when OpenBao is not configured and the OS keyring is unavailable or the user chose **Local Encrypted Vault**. Created when the vault is first created in the GUI, or by the first `vaultcrt vault set` if the file does not exist yet. See [Offline Vault Access (CLI)](#offline-vault-access-cli). |
+| `.vault.enc.<pid>.<seq>.tmp` | same directory | same directory | same directory | `0600` | Temporary sibling file used while saving `vault.enc`. |
+| `known_hosts` | `~/.config/vaultcrt/known_hosts` | `%APPDATA%\VaultCRT\known_hosts` | `<config-dir>/known_hosts` | `0600` | VaultCRT's own OpenSSH-format host-key file. Read on every SSH2 connection; written when you choose **Accept & Save** for an unknown or changed host key (entries previously written by VaultCRT for the same host are replaced). |
+| `known_hosts.tmp` | same directory | same directory | same directory | `0600` | Temporary file used while rewriting `known_hosts`, then renamed into place. |
+| `logs/%S-%Y%M%D-%h%m%s.log` | `~/.config/vaultcrt/logs/` | `%APPDATA%\VaultCRT\logs\` | `<config-dir>/logs/` | default umask (not forced to `0600`) | Default session log location and filename when no log path template is configured. Parent directories are created as needed. A configured template can place logs anywhere (see tokens below). |
+| `~/.ssh/known_hosts` | `~/.ssh/known_hosts` | `%USERPROFILE%\.ssh\known_hosts` | not affected | read-only | Your OpenSSH known_hosts file, consulted read-only in addition to VaultCRT's own `known_hosts`. VaultCRT never writes to it. |
+| `~/.ssh/config` | `~/.ssh/config` | `%USERPROFILE%\.ssh\config` | not affected | read-only | Read at SSH2 connect time to resolve `ProxyJump` aliases; relative `Include` paths are resolved under `~/.ssh`. Also the default source suggested by **File → Import Profiles...** for the OpenSSH importer. |
+| SSH private keys | path set per session (`IdentityFile`) | same | same | read-only | Only the key file configured on the session (or on a jump hop / imported `IdentityFile`) is read, with a leading `~` expanded. VaultCRT does not scan for default keys such as `~/.ssh/id_ed25519`. |
+| `vaultcrt_ssh_config` | `~/vaultcrt_ssh_config` | `%USERPROFILE%\vaultcrt_ssh_config` | not affected | default umask | Default save path pre-filled in **File → Export Profiles...** (OpenSSH `ssh_config` export). You can change it before saving; an existing file is only replaced after overwrite confirmation. |
+| `.<name>.<pid>.tmp` | next to the export file | next to the export file | next to the export file | default umask | Temporary file used while saving an export, then renamed into place. |
+| SFTP downloads | OS download directory (`XDG_DOWNLOAD_DIR`, usually `~/Downloads`), else `~` | Windows Downloads known folder | not affected | default umask | Default local download directory in the SFTP panel; editable per panel. Downloaded files keep the remote file name, which is rejected if it is not a safe single file name. Not persisted. |
+
+Import sources are only read, never written: the SecureCRT importer reads a `Config/Sessions` folder tree (session `.ini` files, `Default.ini`, `__FolderData__.ini`) or a SecureCRT `.xml` export, and has no default path. The OpenSSH importer defaults to `~/.ssh/config`.
+
+Not stored: VaultCRT does not save window size, position, or layout. `eframe` is built without its `persistence` feature and `persist_window` is `false`. Diagnostic logs go to stderr only. An asciinema v2 (`.cast`) recorder exists in `vaultcrt-net`, but the application does not currently start recordings, so no `.cast` files are written.
+
+### What `sessions.toml` contains
+
+- `[default_session]` and the session tree (`roots`): folders and sessions, with `Default → folder → session` inheritance, including per-session port forwards, logon actions (hidden steps store only a `send_secret_ref` key), logging options, and credential references (`credential_ref`).
+- `[preferences]`: app-wide preferences such as middle-click tab close, close confirmation, and the credential storage backend.
+- `[[color_schemes]]`: custom terminal color schemes.
+- `[[highlight_sets]]`: named keyword highlight sets.
+- `[button_bar]`: Button Bar groups and buttons.
+- `[[command_groups]]`: Command Manager folders and saved commands.
+- `[keymap]`: keyboard shortcut overrides.
+
+Hidden Logon Action payloads and SOCKS5 (`-D`) authentication passwords are never written to `sessions.toml`; only their secret keys are.
+
+### Session log template tokens
+
+Log path templates are set per session, folder, or `Default` (Session Properties) and support SecureCRT-style tokens. A leading `~/` is expanded to the home directory. `%H` and `%S` are sanitized: `/ \ : * ? " < > |` and control characters are replaced with `_`, and an empty result becomes `session`.
+
+| Token | Meaning | Format |
+| --- | --- | --- |
+| `%Y` | Year | 4 digits |
+| `%M` | Month | 2 digits |
+| `%D` | Day | 2 digits |
+| `%h` | Hour (local time) | 2 digits |
+| `%m` | Minute | 2 digits |
+| `%s` | Second | 2 digits |
+| `%H` | Host | sanitized |
+| `%S` | Session name (tab title) | sanitized |
+| `%%` | Literal `%` | |
+
+Default when no template is set: `<config-dir>/logs/%S-%Y%M%D-%h%m%s.log`.
+
+### Secret key patterns
+
+Secrets live in the OS keyring under the service name `vaultcrt` or in `vault.enc`, depending on the Credential Storage setting. The same key names are used in both.
+
+| Key pattern | Meaning |
+| --- | --- |
+| `<session-uuid>/password`, `<session-uuid>/passphrase`, `<session-uuid>/private_key` | Canonical per-session credential key names. A session's `credential_ref` is looked up as a key (a `local://` prefix is stripped); `openbao://` references are reserved for the planned OpenBao backend. |
+| `<owner-uuid>/logon_action/<uuid>` | Hidden (`hide_echo`) Logon Action payload defined on a session or folder. `<owner-uuid>` is that session's or folder's UUID; the last part is a UUID generated when the secret is first stored. |
+| `default/logon_action/<uuid>` | Hidden Logon Action payload defined on the root `Default` session. |
+| `<owner-uuid>/socks_forward/<uuid>` | RFC 1929 SOCKS5 password for a `-D` forward defined on a session or folder. |
+| `default/socks_forward/<uuid>` | RFC 1929 SOCKS5 password for a `-D` forward defined on the root `Default` session. |
+
+The key actually used is recorded in `sessions.toml` (`send_secret_ref` or `socks_password_secret_ref`), so use `vaultcrt vault list` to see the exact keys.
 
 ## Offline Vault Access (CLI)
 
@@ -57,11 +135,7 @@ Hidden Logon Action secrets (and other local credentials) are never written in p
 - **Local Encrypted Vault**: explicitly opts out of the OS keyring/keystore and always stores secrets in `vault.enc`.
 - **OS Keyring only**: uses the OS Keyring only (falling back to session-only memory if unavailable).
 
-The local vault file lives at:
-
-- **Linux:** `~/.config/vaultcrt/vault.enc` (or `$XDG_CONFIG_HOME/vaultcrt/vault.enc`)
-- **Windows:** `%APPDATA%\VaultCRT\vault.enc`
-- **Custom config dir:** `<config-dir>/vault.enc` (via `--config-dir <dir>` or `--vault <path>`)
+The local vault file is `<config-dir>/vault.enc` (see [Configuration, Stored Files & Filename Patterns](#configuration-stored-files--filename-patterns) for the exact Linux, Windows, and `--config-dir` paths, and `--vault <path>` to point the CLI at another file). Secret key names are listed in [Secret key patterns](#secret-key-patterns).
 
 It is encrypted with **Argon2id** (key derivation) + **XChaCha20-Poly1305** (authenticated encryption) and written atomically with `0600` permissions on Unix.
 
