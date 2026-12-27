@@ -261,6 +261,10 @@ pub fn custom_algorithms(
         k.resolve(custom.get(k), allow_legacy)
             .map_err(|e| anyhow!(e))
     };
+    // Public-key signature algorithms are not negotiated; they are applied during
+    // authentication (see pubkey_plan). Validate them here so a bad list fails the
+    // connection like the other lists.
+    list(AlgKind::Pubkey)?;
     let mut kex = pick(&list(AlgKind::Kex)?, &base.kex, |n| n.as_ref().to_string());
     kex.extend(base.kex.iter().filter(|n| is_kex_marker(n)).copied());
     Ok(russh::Preferred {
@@ -662,8 +666,9 @@ async fn connect_local_agent() -> Result<
 /// Authenticates with keys held by the running SSH agent.
 async fn authenticate_with_agent(
     handle: &mut Handle<ClientHandler>,
-    username: &str,
+    ctx: &HopCtx<'_>,
 ) -> Result<bool> {
+    let username = ctx.username;
     use russh::keys::agent::AgentIdentity;
 
     let mut agent = connect_local_agent().await?;
@@ -684,17 +689,45 @@ async fn authenticate_with_agent(
     }
     let rsa_hash = handle.best_supported_rsa_hash().await?.flatten();
     for key in keys.into_iter().take(5) {
-        let hash = if key.algorithm().is_rsa() {
-            rsa_hash.or(Some(russh::keys::HashAlg::Sha256))
-        } else {
-            None
+        let hashes: Vec<Option<russh::keys::HashAlg>> = match pubkey_plan(
+            ctx.pubkey,
+            ctx.allow_legacy,
+            &key.algorithm(),
+            false,
+        )? {
+            Some(plan) if plan.is_empty() => {
+                log::warn!(
+                    "SSH agent key ({}) skipped for {}@{}:{}: ssh_algorithms.pubkey ({}) allows no signature algorithm usable with this key",
+                    key.algorithm(),
+                    username,
+                    ctx.host,
+                    ctx.port,
+                    ctx.pubkey
+                );
+                continue;
+            }
+            Some(plan) => {
+                log::debug!(
+                    "SSH agent key ({}): trying {}",
+                    key.algorithm(),
+                    plan_names(&plan)
+                );
+                plan.iter().map(|p| p.hash).collect()
+            }
+            None => vec![if key.algorithm().is_rsa() {
+                rsa_hash.or(Some(russh::keys::HashAlg::Sha256))
+            } else {
+                None
+            }],
         };
-        let result = handle
-            .authenticate_publickey_with(username, key, hash, &mut agent)
-            .await
-            .map_err(|e| anyhow!("SSH agent could not sign: {e}"))?;
-        if result.success() {
-            return Ok(true);
+        for hash in hashes {
+            let result = handle
+                .authenticate_publickey_with(username, key.clone(), hash, &mut agent)
+                .await
+                .map_err(|e| anyhow!("SSH agent could not sign: {e}"))?;
+            if result.success() {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -802,9 +835,130 @@ struct HopCtx<'a> {
     total: usize,
     is_destination: bool,
     allow_legacy: bool,
+    /// ssh_algorithms.pubkey of this hop (empty keeps VaultCRT's default behavior).
+    pubkey: &'a str,
     explicit_cert: Option<PathBuf>,
     ssh_config_cert: Option<PathBuf>,
     clock: &'a PromptClock,
+}
+
+/// One public-key signature algorithm to try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PubkeySig {
+    /// Algorithm name as in PubkeyAcceptedAlgorithms (certificate variant for certificates).
+    name: &'static str,
+    /// RSA hash: Some(Sha512)/Some(Sha256) for rsa-sha2-*, None for ssh-rsa (SHA-1)
+    /// and for non-RSA keys.
+    hash: Option<russh::keys::HashAlg>,
+}
+
+/// Signature algorithms usable with the key algorithm, in VaultCRT's preference order.
+/// cert selects the OpenSSH certificate variant names.
+fn pubkey_candidates(algorithm: &russh::keys::Algorithm, cert: bool) -> Vec<PubkeySig> {
+    use russh::keys::ssh_key::Algorithm as A;
+    use russh::keys::{EcdsaCurve, HashAlg};
+    let plain: Vec<(&'static str, Option<HashAlg>)> = match algorithm {
+        A::Rsa { .. } => vec![
+            ("rsa-sha2-512", Some(HashAlg::Sha512)),
+            ("rsa-sha2-256", Some(HashAlg::Sha256)),
+            ("ssh-rsa", None),
+        ],
+        A::Ed25519 => vec![("ssh-ed25519", None)],
+        A::Ecdsa { curve } => vec![(
+            match curve {
+                EcdsaCurve::NistP256 => "ecdsa-sha2-nistp256",
+                EcdsaCurve::NistP384 => "ecdsa-sha2-nistp384",
+                EcdsaCurve::NistP521 => "ecdsa-sha2-nistp521",
+            },
+            None,
+        )],
+        A::Dsa => vec![("ssh-dss", None)],
+        A::SkEd25519 => vec![("sk-ssh-ed25519@openssh.com", None)],
+        A::SkEcdsaSha2NistP256 => vec![("sk-ecdsa-sha2-nistp256@openssh.com", None)],
+        A::MlDsa44Ed25519 => vec![("ssh-mldsa44-ed25519", None)],
+        A::MlDsa87P384 => vec![("ssh-mldsa87-p384", None)],
+        _ => vec![],
+    };
+    const CERT_NAMES: &[(&str, &str)] = &[
+        ("rsa-sha2-512", "rsa-sha2-512-cert-v01@openssh.com"),
+        ("rsa-sha2-256", "rsa-sha2-256-cert-v01@openssh.com"),
+        ("ssh-rsa", "ssh-rsa-cert-v01@openssh.com"),
+        ("ssh-ed25519", "ssh-ed25519-cert-v01@openssh.com"),
+        (
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        ),
+        (
+            "ecdsa-sha2-nistp384",
+            "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+        ),
+        (
+            "ecdsa-sha2-nistp521",
+            "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+        ),
+        ("ssh-dss", "ssh-dss-cert-v01@openssh.com"),
+        (
+            "sk-ssh-ed25519@openssh.com",
+            "sk-ssh-ed25519-cert-v01@openssh.com",
+        ),
+        (
+            "sk-ecdsa-sha2-nistp256@openssh.com",
+            "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        ),
+    ];
+    plain
+        .into_iter()
+        .filter_map(|(name, hash)| {
+            let name = if cert {
+                CERT_NAMES
+                    .iter()
+                    .find(|(p, _)| *p == name)
+                    .map(|(_, c)| *c)?
+            } else {
+                name
+            };
+            Some(PubkeySig { name, hash })
+        })
+        .collect()
+}
+
+fn is_legacy_pubkey_sig(name: &str) -> bool {
+    vaultcrt_core::shorthand::AlgKind::Pubkey
+        .legacy()
+        .contains(&name)
+}
+
+/// Signature algorithms to try for one key (or its certificate), in order.
+///
+/// With an empty pubkey list, Ok(None) keeps VaultCRT's previous behavior.
+/// Otherwise the resolved list filters and orders the algorithms usable with the key;
+/// legacy SHA-1 algorithms are dropped unless legacy algorithms are allowed. An empty
+/// result means publickey authentication must be skipped for this key.
+fn pubkey_plan(
+    ctx_pubkey: &str,
+    allow_legacy: bool,
+    algorithm: &russh::keys::Algorithm,
+    cert: bool,
+) -> Result<Option<Vec<PubkeySig>>> {
+    use vaultcrt_core::shorthand::AlgKind;
+    if ctx_pubkey.trim().is_empty() {
+        return Ok(None);
+    }
+    let list = AlgKind::Pubkey
+        .resolve(ctx_pubkey, allow_legacy)
+        .map_err(|e| anyhow!(e))?;
+    let candidates = pubkey_candidates(algorithm, cert);
+    let mut plan: Vec<PubkeySig> = list
+        .iter()
+        .filter_map(|n| candidates.iter().find(|c| c.name == *n).copied())
+        .filter(|c| allow_legacy || !is_legacy_pubkey_sig(c.name))
+        .collect();
+    plan.dedup();
+    Ok(Some(plan))
+}
+
+fn plan_names(plan: &[PubkeySig]) -> String {
+    plan.iter().map(|p| p.name).collect::<Vec<_>>().join(",")
 }
 
 /// RSA hash to use: never SHA-1 unless legacy algorithms are enabled.
@@ -825,6 +979,9 @@ async fn rsa_hash_for(
 }
 
 /// Tries key authentication: the certificate first when one is available, then the plain key.
+///
+/// The session's public-key algorithm list (see pubkey_plan) limits and orders the signature
+/// algorithms. For RSA keys each allowed hash is tried in list order until one logs in.
 async fn try_key_auth(
     handle: &mut Handle<ClientHandler>,
     ctx: &HopCtx<'_>,
@@ -834,12 +991,15 @@ async fn try_key_auth(
     let raw = keys::read_key_file(path).map_err(|e| anyhow!("read key {}: {e}", path.display()))?;
     let key = keys::decode_key(&raw, passphrase)
         .map_err(|e| anyhow!("decode key {}: {e}", path.display()))?;
+    let is_rsa = key.algorithm().is_rsa();
     let is_dsa = matches!(key.algorithm(), russh::keys::Algorithm::Dsa);
-    let hash_alg = if key.algorithm().is_rsa() {
+    let default_hash = if is_rsa {
         rsa_hash_for(handle, ctx.allow_legacy).await
     } else {
         None
     };
+    let cert_plan = pubkey_plan(ctx.pubkey, ctx.allow_legacy, &key.algorithm(), true)?;
+    let key_plan = pubkey_plan(ctx.pubkey, ctx.allow_legacy, &key.algorithm(), false)?;
     let mut last = AuthAttempt::default();
     // Legacy certificate algorithms (ssh-dss certificates) are only offered when legacy
     // algorithms are enabled.
@@ -851,34 +1011,77 @@ async fn try_key_auth(
         )
         && let Some(cert) = load_user_certificate(&cert_path, &key)
     {
-        let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash_alg);
-        match handle
-            .authenticate_openssh_cert(ctx.username, key_with_alg, cert)
-            .await
-        {
-            Ok(r) => {
-                last = AuthAttempt::from_result(r);
-                if last.success || last.partial_success {
-                    return Ok(last);
-                }
-                log::info!(
-                    "certificate {} rejected by {}:{}; falling back to the plain key",
+        let hashes: Vec<Option<russh::keys::HashAlg>> = match &cert_plan {
+            Some(plan) if plan.is_empty() => {
+                log::warn!(
+                    "certificate {} skipped for {}@{}:{}: ssh_algorithms.pubkey ({}) allows no certificate signature algorithm usable with this key",
                     cert_path.display(),
+                    ctx.username,
                     ctx.host,
-                    ctx.port
+                    ctx.port,
+                    ctx.pubkey
                 );
+                Vec::new()
             }
-            Err(e) => {
-                log::info!("certificate authentication error: {e}; falling back to the plain key")
+            Some(plan) => plan.iter().map(|p| p.hash).collect(),
+            None => vec![default_hash],
+        };
+        for hash in hashes {
+            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash);
+            match handle
+                .authenticate_openssh_cert(ctx.username, key_with_alg, cert.clone())
+                .await
+            {
+                Ok(r) => {
+                    last = AuthAttempt::from_result(r);
+                    if last.success || last.partial_success {
+                        return Ok(last);
+                    }
+                    log::info!(
+                        "certificate {} rejected by {}:{}; trying the next signature algorithm or the plain key",
+                        cert_path.display(),
+                        ctx.host,
+                        ctx.port
+                    );
+                }
+                Err(e) => {
+                    log::info!(
+                        "certificate authentication error: {e}; trying the next signature algorithm or the plain key"
+                    )
+                }
             }
         }
     }
-    let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
-    let r = handle
-        .authenticate_publickey(ctx.username, key_with_alg)
-        .await
-        .context("SSH publickey auth")?;
-    let attempt = AuthAttempt::from_result(r);
+    let hashes: Vec<Option<russh::keys::HashAlg>> = match &key_plan {
+        Some(plan) if plan.is_empty() => {
+            log::warn!(
+                "publickey authentication with {} skipped for {}@{}:{}: ssh_algorithms.pubkey ({}) allows no signature algorithm usable with this key; trying the next authentication method",
+                path.display(),
+                ctx.username,
+                ctx.host,
+                ctx.port,
+                ctx.pubkey
+            );
+            return Ok(probe_methods(handle, ctx.username).await);
+        }
+        Some(plan) => {
+            log::debug!("publickey {}: trying {}", path.display(), plan_names(plan));
+            plan.iter().map(|p| p.hash).collect()
+        }
+        None => vec![default_hash],
+    };
+    let mut attempt = AuthAttempt::default();
+    for hash in hashes {
+        let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash);
+        let r = handle
+            .authenticate_publickey(ctx.username, key_with_alg)
+            .await
+            .context("SSH publickey auth")?;
+        attempt = AuthAttempt::from_result(r);
+        if attempt.success || attempt.partial_success {
+            return Ok(attempt);
+        }
+    }
     if !attempt.success && !attempt.partial_success && last.partial_success {
         return Ok(last);
     }
@@ -903,10 +1106,7 @@ async fn attempt_auth(
             .await
             .unwrap_or_default(),
         SshAuth::Agent => {
-            if authenticate_with_agent(handle, ctx.username)
-                .await
-                .unwrap_or(false)
-            {
+            if authenticate_with_agent(handle, ctx).await.unwrap_or(false) {
                 AuthAttempt {
                     success: true,
                     ..Default::default()
@@ -1349,6 +1549,11 @@ async fn authenticate_jump_hop(
         allow_legacy: hop
             .allow_legacy_ssh_algorithms
             .unwrap_or(params.allow_legacy_ssh_algorithms),
+        pubkey: &hop
+            .ssh_algorithms
+            .as_ref()
+            .unwrap_or(&params.ssh_algorithms)
+            .pubkey,
         explicit_cert,
         ssh_config_cert,
         clock,
@@ -1459,6 +1664,7 @@ async fn authenticate_destination(
         is_destination: true,
 
         allow_legacy: params.allow_legacy_ssh_algorithms,
+        pubkey: &params.ssh_algorithms.pubkey,
         explicit_cert: params.certificate_file.clone(),
         ssh_config_cert: params.ssh_config_certificate_file.clone(),
         clock,
@@ -2321,6 +2527,7 @@ mod security_tests {
             kex: "curve25519-sha256".into(),
             host_key: "ssh-ed25519".into(),
             macs: "-hmac-sha2-512".into(),
+            ..Default::default()
         };
         let p = custom_algorithms(false, &custom).unwrap();
         assert_eq!(names(&p.cipher), ["aes128-ctr"]);

@@ -360,6 +360,10 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
             (crate::shorthand::AlgKind::Macs, "MACs"),
             (crate::shorthand::AlgKind::Kex, "KexAlgorithms"),
             (crate::shorthand::AlgKind::HostKey, "HostKeyAlgorithms"),
+            (
+                crate::shorthand::AlgKind::Pubkey,
+                "PubkeyAcceptedAlgorithms",
+            ),
         ] {
             let list = cfg.ssh_algorithms.get(kind).trim();
             if list.is_empty() {
@@ -914,6 +918,7 @@ mod tests {
             macs: "hmac-sha2-256".into(),
             kex: "curve25519-sha256,ecdh-sha2-nistp256".into(),
             host_key: "ssh-ed25519".into(),
+            ..Default::default()
         };
         let mut tree = SessionTree::default();
         tree.roots.clear();

@@ -931,6 +931,10 @@ pub struct SshAlgorithms {
     pub kex: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub host_key: String,
+    /// Public-key signature algorithms offered for publickey authentication
+    /// (ssh_config `PubkeyAcceptedAlgorithms`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pubkey: String,
 }
 
 /// One algorithm category.
@@ -940,14 +944,16 @@ pub enum AlgKind {
     Macs,
     Kex,
     HostKey,
+    Pubkey,
 }
 
 impl AlgKind {
-    pub const ALL: [AlgKind; 4] = [
+    pub const ALL: [AlgKind; 5] = [
         AlgKind::Ciphers,
         AlgKind::Macs,
         AlgKind::Kex,
         AlgKind::HostKey,
+        AlgKind::Pubkey,
     ];
 
     pub fn label(self) -> &'static str {
@@ -956,6 +962,7 @@ impl AlgKind {
             AlgKind::Macs => "MACs",
             AlgKind::Kex => "Kex",
             AlgKind::HostKey => "Host key",
+            AlgKind::Pubkey => "Public key",
         }
     }
 
@@ -999,6 +1006,28 @@ impl AlgKind {
                 "ssh-mldsa44-ed25519",
                 "ssh-mldsa87-p384",
             ],
+            // OpenSSH's default PubkeyAcceptedAlgorithms order (certificate variants
+            // first), plus the ML-DSA composite keys russh supports.
+            AlgKind::Pubkey => &[
+                "ssh-ed25519-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+                "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+                "sk-ssh-ed25519-cert-v01@openssh.com",
+                "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+                "rsa-sha2-512-cert-v01@openssh.com",
+                "rsa-sha2-256-cert-v01@openssh.com",
+                "ssh-ed25519",
+                "ecdsa-sha2-nistp256",
+                "ecdsa-sha2-nistp384",
+                "ecdsa-sha2-nistp521",
+                "sk-ssh-ed25519@openssh.com",
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                "rsa-sha2-512",
+                "rsa-sha2-256",
+                "ssh-mldsa44-ed25519",
+                "ssh-mldsa87-p384",
+            ],
         }
     }
 
@@ -1013,6 +1042,12 @@ impl AlgKind {
                 "diffie-hellman-group1-sha1",
             ],
             AlgKind::HostKey => &["ssh-rsa", "ssh-dss"],
+            AlgKind::Pubkey => &[
+                "ssh-rsa-cert-v01@openssh.com",
+                "ssh-dss-cert-v01@openssh.com",
+                "ssh-rsa",
+                "ssh-dss",
+            ],
         }
     }
 
@@ -1092,6 +1127,7 @@ impl SshAlgorithms {
             AlgKind::Macs => &self.macs,
             AlgKind::Kex => &self.kex,
             AlgKind::HostKey => &self.host_key,
+            AlgKind::Pubkey => &self.pubkey,
         }
     }
 
@@ -1101,6 +1137,7 @@ impl SshAlgorithms {
             AlgKind::Macs => &mut self.macs,
             AlgKind::Kex => &mut self.kex,
             AlgKind::HostKey => &mut self.host_key,
+            AlgKind::Pubkey => &mut self.pubkey,
         }
     }
 
@@ -1479,12 +1516,18 @@ pub fn parse_ssh_command(input: &str, tree: &SessionTree) -> R<SshCommand> {
                                 env.set.entry(k).or_insert(v);
                             }
                         }
-                        "ciphers" | "macs" | "kexalgorithms" | "hostkeyalgorithms" => {
+                        "ciphers"
+                        | "macs"
+                        | "kexalgorithms"
+                        | "hostkeyalgorithms"
+                        | "pubkeyacceptedalgorithms"
+                        | "pubkeyacceptedkeytypes" => {
                             let k = match lk.as_str() {
                                 "ciphers" => AlgKind::Ciphers,
                                 "macs" => AlgKind::Macs,
                                 "kexalgorithms" => AlgKind::Kex,
-                                _ => AlgKind::HostKey,
+                                "hostkeyalgorithms" => AlgKind::HostKey,
+                                _ => AlgKind::Pubkey,
                             };
                             if !val.is_empty() && k.resolve(val, false).is_ok() {
                                 let slot = algs.get_mut(k);

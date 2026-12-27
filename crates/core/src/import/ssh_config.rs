@@ -135,7 +135,11 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
     let idx = line
         .find(|c: char| c.is_whitespace() || c == '=')
         .unwrap_or(line.len());
-    let key = line[..idx].to_ascii_lowercase();
+    let mut key = line[..idx].to_ascii_lowercase();
+    if key == "pubkeyacceptedkeytypes" {
+        // Deprecated alias of PubkeyAcceptedAlgorithms; same option, first occurrence wins.
+        key = "pubkeyacceptedalgorithms".to_string();
+    }
     let rest = line[idx..].trim_start();
     let rest = rest.strip_prefix('=').unwrap_or(rest).trim();
     Some((key, split_args(rest)))
@@ -313,8 +317,9 @@ pub struct ResolvedHost {
     pub forward_agent: Option<bool>,
     pub preferred_authentications: Option<String>,
     pub password_authentication: Option<bool>,
-    /// Algorithm lists as written (Ciphers, MACs, KexAlgorithms, HostKeyAlgorithms).
-    pub algorithms: [Option<String>; 4],
+    /// Algorithm lists as written (Ciphers, MACs, KexAlgorithms, HostKeyAlgorithms,
+    /// PubkeyAcceptedAlgorithms or PubkeyAcceptedKeyTypes).
+    pub algorithms: [Option<String>; 5],
     /// Arguments of the first SetEnv line.
     pub set_env: Option<Vec<String>>,
     /// `SendEnv` arguments in order, including `-PATTERN` removals.
@@ -435,12 +440,20 @@ fn resolve(blocks: &[Block]) -> Vec<ResolvedHost> {
                     let value = &args[0];
                     let first = seen.insert(key.as_str());
                     match key.as_str() {
-                        "ciphers" | "macs" | "kexalgorithms" | "hostkeyalgorithms" if first => {
+                        "ciphers"
+                        | "macs"
+                        | "kexalgorithms"
+                        | "hostkeyalgorithms"
+                        | "pubkeyacceptedalgorithms"
+                        | "pubkeyacceptedkeytypes"
+                            if first =>
+                        {
                             let idx = match key.as_str() {
                                 "ciphers" => 0,
                                 "macs" => 1,
                                 "kexalgorithms" => 2,
-                                _ => 3,
+                                "hostkeyalgorithms" => 3,
+                                _ => 4,
                             };
                             // Spaces after commas split arguments; rejoin them.
                             h.algorithms[idx] = Some(args.join(""));
@@ -713,6 +726,7 @@ fn session_from_host(h: &ResolvedHost) -> ImportedSession {
             (1, AlgKind::Macs, "MACs"),
             (2, AlgKind::Kex, "KexAlgorithms"),
             (3, AlgKind::HostKey, "HostKeyAlgorithms"),
+            (4, AlgKind::Pubkey, "PubkeyAcceptedAlgorithms"),
         ] {
             if let Some(spec) = &h.algorithms[idx]
                 && let Some(v) =

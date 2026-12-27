@@ -20,5 +20,13 @@ Full `ssh_algorithms.pubkey` support: model, connect path (russh publickey/cert/
 - Non-empty list: candidates for the key filtered/ordered by the list; RSA tries each allowed hash in list order; cert uses cert-variant names; none usable -> skip with log, fall through.
 - SecureCRT: no per-session public-key signature algorithm list found.
 
+## Progress
+- Model: SshAlgorithms.pubkey + AlgKind::Pubkey (modern = OpenSSH default order incl. cert variants, sk, mldsa; legacy = ssh-rsa/ssh-dss and their cert variants).
+- ssh_config importer: PubkeyAcceptedAlgorithms and alias PubkeyAcceptedKeyTypes (alias normalized so first occurrence of either wins).
+- Exporter writes PubkeyAcceptedAlgorithms.
+- Pasted ssh command -o PubkeyAcceptedAlgorithms= / PubkeyAcceptedKeyTypes= (same rules as other -o lists: legacy rejected there).
+- Connect path: pubkey_plan filters/orders signature algorithms; RSA tries each allowed hash; certs use cert-variant names; agent keys too; skip logs warning and probes methods so Auto/kbd-interactive fallback continues. Empty list = previous behavior. custom_algorithms validates the pubkey list.
+- Clippy clean on workspace.
+
 ## Next steps
 - Implement model, connect path, importers, exporter, tests, docs. Push WIP often.
