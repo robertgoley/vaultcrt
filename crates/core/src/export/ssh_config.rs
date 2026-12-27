@@ -25,20 +25,26 @@ impl ProfileExporter for SshConfigExporter {
     }
 }
 
-/// Turns a session name into a valid `Host` alias: whitespace becomes `_`, and characters
-/// that are special in ssh patterns or separate tokens (`* ? ! # " ' =`, control chars) are
-/// replaced with `_`.
+/// Turns a session name into a valid `Host` alias made only of `[A-Za-z0-9._-]`:
+/// every other character (whitespace, ssh pattern characters `* ? !`, `#`, quotes,
+/// `=`, path separators, control characters, non-ASCII) becomes `_`. Leading `-`
+/// characters become `_` too, so the alias can never be mistaken for an `ssh`
+/// command-line option (`ssh -oProxyCommand=...`).
 pub fn sanitize_alias(name: &str) -> String {
-    let mut out = String::new();
-    for c in name.trim().chars() {
-        if c.is_whitespace()
-            || matches!(c, '*' | '?' | '!' | '#' | '"' | '\'' | '=' | '/' | '\\')
-            || c.is_control()
-        {
-            out.push('_');
-        } else {
-            out.push(c);
-        }
+    let mut out: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let leading = out.len() - out.trim_start_matches('-').len();
+    if leading > 0 {
+        out.replace_range(..leading, &"_".repeat(leading));
     }
     if out.is_empty() {
         out.push_str("session");
@@ -46,12 +52,69 @@ pub fn sanitize_alias(name: &str) -> String {
     out
 }
 
+/// Why a value cannot be written as a single `ssh_config` directive argument, if it can't.
+///
+/// Control characters (`\r`, `\n`, `\0`, ESC, ...) would end or corrupt the line and let the
+/// rest of the value start a new directive. A `"` cannot be represented either: OpenSSH has
+/// no escape for a double quote inside a quoted argument, and an unquoted `"` starts a
+/// quoted string.
+fn unsafe_reason(value: &str) -> Option<&'static str> {
+    if value.chars().any(char::is_control) {
+        Some("contains a line break or control character")
+    } else if value.contains('"') {
+        Some("contains a double quote, which ssh_config cannot represent")
+    } else {
+        None
+    }
+}
+
+/// Quotes a directive argument that contains whitespace. Callers must only pass values
+/// that passed [`unsafe_reason`], so the result is always one well-formed argument.
 fn quote(value: &str) -> String {
-    if value.chars().any(char::is_whitespace) || value.contains('"') {
-        format!("\"{}\"", value.replace('"', ""))
+    debug_assert!(unsafe_reason(value).is_none());
+    if value.chars().any(char::is_whitespace) {
+        format!("\"{value}\"")
     } else {
         value.to_string()
     }
+}
+
+/// Makes user-controlled text safe inside a `# ...` comment line: control characters
+/// (including line breaks) become spaces so the text cannot start a new line.
+fn sanitize_comment(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Checks every user-controlled value a session's `Host` block would emit. Returns the
+/// first problem found, as `(field, reason)`.
+fn unsafe_field(cfg: &crate::config::SessionConfig) -> Option<(&'static str, &'static str)> {
+    let mut fields: Vec<(&'static str, &str)> =
+        vec![("HostName", cfg.host.trim()), ("User", cfg.username.trim())];
+    if let Some(idf) = cfg.identity_file.as_deref() {
+        fields.push(("IdentityFile", idf.trim()));
+    }
+    let jumps = SessionTree::effective_jump_entries(cfg);
+    for entry in &jumps {
+        if let JumpHostEntry::Spec { spec } = entry {
+            fields.push(("ProxyJump", spec.trim()));
+        }
+    }
+    for f in &cfg.forwards {
+        let label = match f.kind {
+            ForwardKind::Local => "LocalForward",
+            ForwardKind::Remote => "RemoteForward",
+            ForwardKind::Dynamic => "DynamicForward",
+        };
+        fields.push((label, f.bind_host_or_loopback()));
+        if f.kind != ForwardKind::Dynamic {
+            fields.push((label, f.target_host.as_str()));
+        }
+    }
+    fields
+        .into_iter()
+        .find_map(|(field, value)| unsafe_reason(value).map(|reason| (field, reason)))
 }
 
 fn host_port(host: &str, port: u16) -> String {
@@ -62,24 +125,20 @@ fn host_port(host: &str, port: u16) -> String {
     }
 }
 
-fn forward_lines(f: &PortForward) -> Option<String> {
+fn forward_lines(f: &PortForward) -> String {
     let bind = f.bind_host_or_loopback();
     let listen = if bind.contains(':') && !bind.starts_with('[') {
         format!("[{bind}]:{}", f.bind_port)
     } else {
         format!("{bind}:{}", f.bind_port)
     };
-    Some(match f.kind {
-        ForwardKind::Local => format!(
-            "    LocalForward {listen} {}",
-            host_port(&f.target_host, f.target_port)
-        ),
-        ForwardKind::Remote => format!(
-            "    RemoteForward {listen} {}",
-            host_port(&f.target_host, f.target_port)
-        ),
+    let listen = quote(&listen);
+    let target = quote(&host_port(&f.target_host, f.target_port));
+    match f.kind {
+        ForwardKind::Local => format!("    LocalForward {listen} {target}"),
+        ForwardKind::Remote => format!("    RemoteForward {listen} {target}"),
         ForwardKind::Dynamic => format!("    DynamicForward {listen}"),
-    })
+    }
 }
 
 /// Exports SSH2 sessions in `scope` as `ssh_config` `Host` blocks.
@@ -96,7 +155,8 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
         } else {
             out.skipped.push(format!(
                 "{} ({:?} sessions are not exported to ssh_config)",
-                s.path, s.config.protocol
+                sanitize_comment(&s.path),
+                s.config.protocol
             ));
         }
     }
@@ -120,7 +180,10 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
             n += 1;
         }
         if alias != name {
-            warnings.push(format!("session \"{name}\" exported as Host {alias}"));
+            warnings.push(format!(
+                "session \"{}\" exported as Host {alias}",
+                sanitize_comment(name)
+            ));
         }
         used.insert(alias.to_ascii_lowercase());
         alias_of.insert(id, alias);
@@ -158,7 +221,7 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
     }
     extra.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
 
-    let mut text = String::from("# Exported by VaultCRT\n");
+    let mut text = format!("# {}\n", sanitize_comment("Exported by VaultCRT"));
     let mut blocks: Vec<(Uuid, String, crate::config::SessionConfig, String)> = ssh
         .iter()
         .map(|s| (s.id, s.name.clone(), s.config.clone(), s.path.clone()))
@@ -166,12 +229,60 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
     for (id, name, cfg) in extra {
         let path = tree.node_path(id).unwrap_or_else(|| name.clone());
         out.warnings.push(format!(
-            "jump host {path} is outside the export scope and was included"
+            "jump host {} is outside the export scope and was included",
+            sanitize_comment(&path)
         ));
         blocks.push((id, name, cfg, path));
     }
 
+    // Reject sessions whose emitted values could break out of their directive line
+    // (line breaks, control characters, unrepresentable quotes). Dropping only the bad
+    // directive could silently change where or how the session connects (e.g. a missing
+    // HostName or ProxyJump), so the whole session is skipped and reported.
+    let mut rejected: HashMap<Uuid, String> = HashMap::new();
+    for (id, _name, cfg, path) in &blocks {
+        if let Some((field, reason)) = unsafe_field(cfg) {
+            rejected.insert(
+                *id,
+                format!(
+                    "{}: skipped: {field} {reason}; not exported to ssh_config",
+                    sanitize_comment(path)
+                ),
+            );
+        }
+    }
+    // Sessions that jump through a rejected session are skipped too, rather than
+    // exporting them with the jump host silently omitted.
+    loop {
+        let mut changed = false;
+        for (id, _name, cfg, path) in &blocks {
+            if rejected.contains_key(id) {
+                continue;
+            }
+            let depends_on_rejected = SessionTree::effective_jump_entries(cfg)
+                .iter()
+                .any(|e| matches!(e, JumpHostEntry::Session { session_id } if rejected.contains_key(session_id)));
+            if depends_on_rejected {
+                rejected.insert(
+                    *id,
+                    format!(
+                        "{}: skipped: a jump host session was skipped because it contains an unsafe ssh_config value",
+                        sanitize_comment(path)
+                    ),
+                );
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     for (id, _name, cfg, path) in blocks {
+        if let Some(reason) = rejected.get(&id) {
+            out.skipped.push(reason.clone());
+            continue;
+        }
         let alias = alias_of
             .get(&id)
             .cloned()
@@ -180,7 +291,8 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
         text.push_str(&format!("Host {alias}\n"));
         let host = cfg.host.trim();
         if host.is_empty() {
-            out.warnings.push(format!("{path}: empty hostname"));
+            out.warnings
+                .push(format!("{}: empty hostname", sanitize_comment(&path)));
         } else if host != alias {
             text.push_str(&format!("    HostName {}\n", quote(host)));
         }
@@ -212,20 +324,20 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
                         hops.push(a.clone());
                     } else {
                         out.warnings.push(format!(
-                            "{path}: jump host session could not be exported; omitted"
+                            "{}: jump host session could not be exported; omitted",
+                            sanitize_comment(&path)
                         ));
                     }
                 }
             }
         }
         if !hops.is_empty() {
-            text.push_str(&format!("    ProxyJump {}\n", hops.join(",")));
+            text.push_str(&format!("    ProxyJump {}\n", quote(&hops.join(","))));
         }
         for f in &cfg.forwards {
-            if let Some(line) = forward_lines(f) {
-                text.push_str(&line);
-                text.push('\n');
-            }
+            let line = forward_lines(f);
+            text.push_str(&line);
+            text.push('\n');
         }
         if cfg.keepalive_secs > 0 {
             text.push_str(&format!("    ServerAliveInterval {}\n", cfg.keepalive_secs));
@@ -393,5 +505,345 @@ mod tests {
         std::fs::write(&path, &again.text).unwrap();
         let bundle2 = SshConfigImporter.import(&path).unwrap();
         assert_eq!(bundle2.session_count(), 3);
+    }
+
+    fn fwd(kind: ForwardKind, bind: &str, target: &str) -> PortForward {
+        PortForward {
+            kind,
+            bind_host: bind.into(),
+            bind_port: 1000,
+            target_host: target.into(),
+            target_port: 2000,
+            enabled: true,
+        }
+    }
+
+    fn export_one(name: &str, o: SessionOverride) -> (SessionTree, crate::export::ExportOutput) {
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        tree.roots.push(session(name, o));
+        let out = export_ssh_config(&tree, &ExportScope::All);
+        (tree, out)
+    }
+
+    /// Every non-comment output line is a single directive: no injected lines.
+    fn assert_no_injected_directives(text: &str) {
+        for line in text.lines() {
+            assert!(
+                !line.chars().any(char::is_control),
+                "control char in {line:?}"
+            );
+            let t = line.trim_start();
+            if t.is_empty()
+                || t.starts_with('#')
+                || !line.starts_with(char::is_whitespace) && t.starts_with("Host ")
+            {
+                continue;
+            }
+            let kw = t.split_whitespace().next().unwrap_or("");
+            assert!(
+                matches!(
+                    kw,
+                    "HostName"
+                        | "Port"
+                        | "User"
+                        | "IdentityFile"
+                        | "ProxyJump"
+                        | "LocalForward"
+                        | "RemoteForward"
+                        | "DynamicForward"
+                        | "ServerAliveInterval"
+                ),
+                "unexpected directive line {line:?} in:\n{text}"
+            );
+        }
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.trim_start().starts_with("ProxyCommand")),
+            "{text}"
+        );
+    }
+
+    const INJECTIONS: [&str; 6] = [
+        "good\n    ProxyCommand touch /tmp/pwned",
+        "good\r\nProxyCommand evil",
+        "good\rProxyCommand evil",
+        "good\0ProxyCommand evil",
+        "good\u{1b}]0;evil\u{7}",
+        "good\u{7f}",
+    ];
+
+    #[test]
+    fn rejects_control_characters_in_hostname_user_and_identity_file() {
+        for bad in INJECTIONS {
+            for (field, o) in [
+                (
+                    "HostName",
+                    SessionOverride {
+                        host: Some(bad.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "User",
+                    SessionOverride {
+                        host: Some("h.example".into()),
+                        username: Some(bad.into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "IdentityFile",
+                    SessionOverride {
+                        host: Some("h.example".into()),
+                        identity_file: Some(bad.into()),
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let (_, out) = export_one("web", o);
+                assert_eq!(out.exported, 0, "{field} {bad:?}: {}", out.text);
+                assert_eq!(out.skipped.len(), 1, "{field} {bad:?}: {:?}", out.skipped);
+                assert!(out.skipped[0].contains(field), "{:?}", out.skipped);
+                assert!(!out.text.contains("Host web"), "{}", out.text);
+                assert_no_injected_directives(&out.text);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_control_characters_in_proxyjump_specs() {
+        for bad in INJECTIONS {
+            let (_, out) = export_one(
+                "web",
+                SessionOverride {
+                    host: Some("h.example".into()),
+                    jump_hosts: Some(vec![JumpHostEntry::Spec { spec: bad.into() }]),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(out.exported, 0, "{bad:?}: {}", out.text);
+            assert!(out.skipped[0].contains("ProxyJump"), "{:?}", out.skipped);
+            assert_no_injected_directives(&out.text);
+
+            // Legacy raw proxy_jump string is checked the same way.
+            let (_, out) = export_one(
+                "web",
+                SessionOverride {
+                    host: Some("h.example".into()),
+                    proxy_jump: Some(format!("bastion,{bad}")),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(out.exported, 0, "{bad:?}: {}", out.text);
+            assert_no_injected_directives(&out.text);
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_session_referenced_jump_hosts_and_dependents() {
+        for bad in INJECTIONS {
+            let mut tree = SessionTree::default();
+            tree.roots.clear();
+            let jump = session(
+                "bastion\nProxyCommand evil",
+                SessionOverride {
+                    host: Some(bad.into()),
+                    ..Default::default()
+                },
+            );
+            let jump_id = jump.id();
+            let app = session(
+                "app",
+                SessionOverride {
+                    host: Some("10.0.0.5".into()),
+                    jump_hosts: Some(vec![JumpHostEntry::Session {
+                        session_id: jump_id,
+                    }]),
+                    ..Default::default()
+                },
+            );
+            tree.roots.push(SessionNode::Folder {
+                id: Uuid::new_v4(),
+                name: "Folder\nProxyCommand evil".into(),
+                defaults: SessionOverride::default(),
+                children: vec![jump],
+            });
+            tree.roots.push(app);
+            let out = export_ssh_config(&tree, &ExportScope::All);
+            assert_eq!(out.exported, 0, "{bad:?}: {}", out.text);
+            assert_eq!(out.skipped.len(), 2, "{:?}", out.skipped);
+            assert!(
+                out.skipped
+                    .iter()
+                    .any(|s| s.contains("jump host session was skipped")),
+                "{:?}",
+                out.skipped
+            );
+            for s in &out.skipped {
+                assert!(!s.chars().any(char::is_control), "{s:?}");
+            }
+            assert!(!out.text.contains("ProxyJump"), "{}", out.text);
+            assert_no_injected_directives(&out.text);
+        }
+    }
+
+    #[test]
+    fn session_referenced_jump_with_hostile_name_gets_safe_alias() {
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        let jump = session(
+            "bastion\n    ProxyCommand evil",
+            SessionOverride {
+                host: Some("bastion.example".into()),
+                ..Default::default()
+            },
+        );
+        let jump_id = jump.id();
+        tree.roots.push(jump);
+        tree.roots.push(session(
+            "app",
+            SessionOverride {
+                host: Some("10.0.0.5".into()),
+                jump_hosts: Some(vec![JumpHostEntry::Session {
+                    session_id: jump_id,
+                }]),
+                ..Default::default()
+            },
+        ));
+        let out = export_ssh_config(&tree, &ExportScope::All);
+        assert_eq!(out.exported, 2);
+        assert!(
+            out.text.contains("Host bastion_____ProxyCommand_evil\n"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("ProxyJump bastion_____ProxyCommand_evil\n"),
+            "{}",
+            out.text
+        );
+        assert_no_injected_directives(&out.text);
+    }
+
+    #[test]
+    fn rejects_control_characters_in_forwards() {
+        for bad in INJECTIONS {
+            for kind in [
+                ForwardKind::Local,
+                ForwardKind::Remote,
+                ForwardKind::Dynamic,
+            ] {
+                for (bind, target) in [(bad, "localhost"), ("127.0.0.1", bad)] {
+                    if kind == ForwardKind::Dynamic && target == bad {
+                        continue;
+                    }
+                    let (_, out) = export_one(
+                        "web",
+                        SessionOverride {
+                            host: Some("h.example".into()),
+                            forwards: Some(vec![fwd(kind, bind, target)]),
+                            ..Default::default()
+                        },
+                    );
+                    assert_eq!(out.exported, 0, "{kind:?} {bad:?}: {}", out.text);
+                    assert!(out.skipped[0].contains("Forward"), "{:?}", out.skipped);
+                    assert_no_injected_directives(&out.text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_double_quotes_that_ssh_config_cannot_represent() {
+        let (_, out) = export_one(
+            "web",
+            SessionOverride {
+                host: Some("h.example".into()),
+                identity_file: Some("/keys/a\"b".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.exported, 0);
+        assert!(out.skipped[0].contains("double quote"), "{:?}", out.skipped);
+        assert_eq!(quote("my key"), "\"my key\"");
+        assert_eq!(quote("plain"), "plain");
+    }
+
+    #[test]
+    fn hostile_session_and_folder_names_cannot_escape_aliases_or_comments() {
+        assert_eq!(sanitize_alias("-oProxyCommand=evil"), "_oProxyCommand_evil");
+        assert_eq!(sanitize_alias("--flag"), "__flag");
+        assert_eq!(sanitize_alias("*"), "_");
+        assert_eq!(sanitize_alias("a?b"), "a_b");
+        assert_eq!(sanitize_alias("!neg"), "_neg");
+        assert_eq!(sanitize_alias("web\nHost *"), "web_Host__");
+        assert_eq!(sanitize_alias("caf\u{e9} host"), "caf__host");
+        assert_eq!(sanitize_comment("a\r\nb\0c"), "a  b c");
+
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        for name in ["-oProxyCommand=evil", "*", "wild?card", "line\nbreak"] {
+            tree.roots.push(SessionNode::Folder {
+                id: Uuid::new_v4(),
+                name: "f\nProxyCommand evil".into(),
+                defaults: SessionOverride::default(),
+                children: vec![session(
+                    name,
+                    SessionOverride {
+                        host: Some("h.example".into()),
+                        ..Default::default()
+                    },
+                )],
+            });
+        }
+        let out = export_ssh_config(&tree, &ExportScope::All);
+        assert_eq!(out.exported, 4);
+        let aliases: Vec<&str> = out
+            .text
+            .lines()
+            .filter_map(|l| l.strip_prefix("Host "))
+            .collect();
+        assert_eq!(aliases.len(), 4);
+        for a in &aliases {
+            assert!(!a.starts_with('-'), "{a}");
+            assert!(
+                a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+                "{a}"
+            );
+        }
+        for w in out.warnings.iter().chain(out.skipped.iter()) {
+            assert!(!w.chars().any(char::is_control), "{w:?}");
+        }
+        assert_no_injected_directives(&out.text);
+    }
+
+    #[test]
+    fn valid_sessions_with_spaces_and_ipv6_export_unchanged() {
+        let (_, out) = export_one(
+            "v6",
+            SessionOverride {
+                host: Some("2001:db8::1".into()),
+                username: Some("ops user".into()),
+                identity_file: Some("~/.ssh/my key".into()),
+                jump_hosts: Some(vec![JumpHostEntry::Spec {
+                    spec: "ops@jump.example:2222".into(),
+                }]),
+                forwards: Some(vec![
+                    fwd(ForwardKind::Local, "::1", "db.internal"),
+                    fwd(ForwardKind::Dynamic, "127.0.0.1", ""),
+                ]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.exported, 1);
+        assert!(out.skipped.is_empty());
+        assert_eq!(
+            out.text,
+            "# Exported by VaultCRT\n\nHost v6\n    HostName 2001:db8::1\n    User \"ops user\"\n    IdentityFile \"~/.ssh/my key\"\n    ProxyJump ops@jump.example:2222\n    LocalForward [::1]:1000 db.internal:2000\n    DynamicForward 127.0.0.1:1000\n    ServerAliveInterval 30\n"
+        );
     }
 }
