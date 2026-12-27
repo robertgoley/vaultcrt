@@ -32,6 +32,11 @@ pub struct PortForward {
     pub target_port: u16,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Permit a `-L`/`-D` listener on a non-loopback bind address (for example
+    /// `0.0.0.0`, `::`, or a LAN IP). Defaults to `false`: such listeners are refused
+    /// unless the user explicitly opts in, because the SOCKS5 proxy is unauthenticated.
+    #[serde(default)]
+    pub allow_non_loopback: bool,
 }
 
 fn default_true() -> bool {
@@ -51,7 +56,58 @@ impl Default for PortForward {
             target_host: String::new(),
             target_port: 0,
             enabled: true,
+            allow_non_loopback: false,
         }
+    }
+}
+
+/// Splits a bind-host field into individual bind addresses.
+///
+/// Like repeating OpenSSH `-L`/`-R`/`-D`, one field may list several local addresses
+/// separated by commas (for example `127.0.0.1, ::1`). Surrounding brackets on IPv6
+/// literals (`[::1]`) are removed. A blank field means `127.0.0.1`.
+pub fn split_bind_hosts(bind_host: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in bind_host.split(',') {
+        let part = part.trim();
+        let part = part
+            .strip_prefix('[')
+            .and_then(|p| p.strip_suffix(']'))
+            .unwrap_or(part)
+            .trim();
+        if part.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|h| h == part) {
+            out.push(part.to_string());
+        }
+    }
+    if out.is_empty() {
+        out.push("127.0.0.1".to_string());
+    }
+    out
+}
+
+/// Returns true when `host` names only the local machine: blank (defaults to
+/// `127.0.0.1`), `localhost`, or any loopback IP (`127.0.0.0/8`, `::1`, including
+/// bracketed or IPv4-mapped forms). Wildcards (`0.0.0.0`, `::`, `*`) and any other
+/// address or hostname are treated as non-loopback.
+pub fn is_loopback_bind_host(host: &str) -> bool {
+    let h = host.trim();
+    let h = h
+        .strip_prefix('[')
+        .and_then(|p| p.strip_suffix(']'))
+        .unwrap_or(h)
+        .trim();
+    if h.is_empty() || h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match h.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
     }
 }
 
@@ -62,6 +118,38 @@ impl PortForward {
         } else {
             self.bind_host.trim()
         }
+    }
+
+    /// Individual bind addresses of this rule (comma-separated lists expanded).
+    pub fn bind_hosts(&self) -> Vec<String> {
+        split_bind_hosts(&self.bind_host)
+    }
+
+    /// True when every bind address of this rule is loopback.
+    pub fn binds_loopback_only(&self) -> bool {
+        self.bind_hosts().iter().all(|h| is_loopback_bind_host(h))
+    }
+
+    /// True when this `-L`/`-D` rule would listen on a non-loopback address without
+    /// the explicit opt-in, so starting it will be refused.
+    pub fn needs_non_loopback_opt_in(&self) -> bool {
+        self.kind != ForwardKind::Remote && !self.binds_loopback_only() && !self.allow_non_loopback
+    }
+
+    /// Expands a comma-separated bind-host list into one rule per bind address.
+    /// Rules with a single bind address are returned unchanged.
+    pub fn expand_bind_hosts(&self) -> Vec<PortForward> {
+        let hosts = self.bind_hosts();
+        if hosts.len() == 1 && hosts[0] == self.bind_host {
+            return vec![self.clone()];
+        }
+        hosts
+            .into_iter()
+            .map(|h| PortForward {
+                bind_host: h,
+                ..self.clone()
+            })
+            .collect()
     }
 
     /// OpenSSH-style description, e.g. "-D 127.0.0.1:1080".
@@ -2525,5 +2613,69 @@ mod logon_action_tests {
         let a = &partial.default_session.logon_actions[0];
         assert!(a.enabled);
         assert_eq!(a.timeout_ms, DEFAULT_LOGON_TIMEOUT_MS);
+    }
+}
+
+#[cfg(test)]
+mod f04_forward_tests {
+    use super::*;
+
+    #[test]
+    fn older_sessions_toml_without_allow_non_loopback_loads_as_false() {
+        let old = r#"
+kind = "dynamic"
+bind_host = "0.0.0.0"
+bind_port = 1080
+"#;
+        let f: PortForward = toml::from_str(old).unwrap();
+        assert!(!f.allow_non_loopback);
+        assert!(f.enabled);
+        assert!(f.needs_non_loopback_opt_in());
+
+        let opted: PortForward =
+            toml::from_str(&format!("{old}allow_non_loopback = true\n")).unwrap();
+        assert!(opted.allow_non_loopback);
+        assert!(!opted.needs_non_loopback_opt_in());
+        let text = toml::to_string(&opted).unwrap();
+        assert_eq!(toml::from_str::<PortForward>(&text).unwrap(), opted);
+    }
+
+    #[test]
+    fn bind_host_lists_split_and_expand_per_address() {
+        assert_eq!(split_bind_hosts(""), vec!["127.0.0.1"]);
+        assert_eq!(
+            split_bind_hosts("127.0.0.1, ::1,[::1] , 127.0.0.1"),
+            vec!["127.0.0.1", "::1"]
+        );
+        let rule = PortForward {
+            kind: ForwardKind::Local,
+            bind_host: "127.0.0.1, ::1".into(),
+            bind_port: 8080,
+            target_host: "intranet".into(),
+            target_port: 80,
+            enabled: true,
+            allow_non_loopback: false,
+        };
+        let expanded = rule.expand_bind_hosts();
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].bind_host, "127.0.0.1");
+        assert_eq!(expanded[1].bind_host, "::1");
+        assert!(
+            expanded
+                .iter()
+                .all(|f| f.bind_port == 8080 && f.target_port == 80)
+        );
+        let single = PortForward {
+            bind_host: "127.0.0.1".into(),
+            ..rule.clone()
+        };
+        assert_eq!(single.expand_bind_hosts(), vec![single.clone()]);
+        // -R binds on the server; the local opt-in does not gate it.
+        let remote = PortForward {
+            kind: ForwardKind::Remote,
+            bind_host: "0.0.0.0".into(),
+            ..rule
+        };
+        assert!(!remote.needs_non_loopback_opt_in());
     }
 }

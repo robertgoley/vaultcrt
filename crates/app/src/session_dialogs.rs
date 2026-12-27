@@ -72,6 +72,8 @@ pub struct ForwardRow {
     pub target_host: String,
     pub target_port: String,
     pub enabled: bool,
+    /// Explicit opt-in for binding a `-L`/`-D` listener on a non-loopback address.
+    pub allow_non_loopback: bool,
 }
 
 impl Default for ForwardRow {
@@ -83,6 +85,34 @@ impl Default for ForwardRow {
             target_host: String::new(),
             target_port: String::new(),
             enabled: true,
+            allow_non_loopback: false,
+        }
+    }
+}
+
+/// True when a bind-host field (possibly a comma-separated list) names any
+/// non-loopback address, i.e. the non-loopback opt-in is relevant.
+pub fn bind_field_has_non_loopback(bind_host: &str) -> bool {
+    vaultcrt_core::config::split_bind_hosts(bind_host)
+        .iter()
+        .any(|h| !vaultcrt_core::config::is_loopback_bind_host(h))
+}
+
+/// True when the "Allow non-loopback bind" opt-in applies to this row: `-L`/`-D`
+/// listeners with at least one non-loopback bind address. (`-R` binds on the server,
+/// which decides exposure via its own GatewayPorts setting.)
+pub fn forward_row_shows_non_loopback_opt_in(row: &ForwardRow) -> bool {
+    row.kind != ForwardKind::Remote && bind_field_has_non_loopback(&row.bind_host)
+}
+
+/// Inline warning shown when a non-loopback bind is allowed.
+pub fn non_loopback_warning(kind: ForwardKind) -> &'static str {
+    match kind {
+        ForwardKind::Dynamic => {
+            "Warning: SOCKS5 has no authentication; binding to a non-loopback address exposes this proxy to your network."
+        }
+        _ => {
+            "Warning: binding to a non-loopback address exposes this forwarded port to your network."
         }
     }
 }
@@ -97,6 +127,7 @@ impl ForwardRow {
             target_host: f.target_host.clone(),
             target_port: port(f.target_port),
             enabled: f.enabled,
+            allow_non_loopback: f.allow_non_loopback,
         }
     }
 
@@ -123,11 +154,8 @@ impl ForwardRow {
                 parse(&self.target_port, "destination port")?,
             )
         };
-        let bind_host = if self.bind_host.trim().is_empty() {
-            "127.0.0.1".to_string()
-        } else {
-            self.bind_host.trim().to_string()
-        };
+        let hosts = vaultcrt_core::config::split_bind_hosts(&self.bind_host);
+        let bind_host = hosts.join(", ");
         Ok(PortForward {
             kind: self.kind,
             bind_host,
@@ -135,6 +163,8 @@ impl ForwardRow {
             target_host,
             target_port,
             enabled: self.enabled,
+            allow_non_loopback: self.allow_non_loopback
+                && forward_row_shows_non_loopback_opt_in(self),
         })
     }
 }
@@ -301,7 +331,9 @@ impl SessionForm {
         if self.protocol == ProtocolKind::Ssh2 || !self.forwards.is_empty() {
             let mut forwards = Vec::with_capacity(self.forwards.len());
             for (i, row) in self.forwards.iter().enumerate() {
-                forwards.push(row.to_forward(i)?);
+                // A comma-separated bind list becomes one saved rule per bind address,
+                // like repeating OpenSSH -L/-R/-D.
+                forwards.extend(row.to_forward(i)?.expand_bind_hosts());
             }
             // Keep "inherit" (None) when nothing was configured and nothing was inherited.
             if !forwards.is_empty() || base.forwards.is_some() {
@@ -1414,8 +1446,16 @@ fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
         return;
     }
     let mut remove = None;
+    ui.label(
+        RichText::new(
+            "Bind host accepts several local addresses separated by commas (e.g. 127.0.0.1, ::1), like repeating -L/-R/-D; each is saved as its own forward. Blank means 127.0.0.1.",
+        )
+        .small()
+        .weak(),
+    );
+    let mut warnings: Vec<&'static str> = Vec::new();
     egui::Grid::new("session_forwards_grid")
-        .num_columns(7)
+        .num_columns(8)
         .spacing([6.0, 4.0])
         .striped(true)
         .show(ui, |ui| {
@@ -1425,6 +1465,7 @@ fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
             ui.label("Listen port");
             ui.label("Destination host");
             ui.label("Dest. port");
+            ui.label("Non-loopback");
             ui.label("");
             ui.end_row();
             for (i, row) in rows.iter_mut().enumerate() {
@@ -1442,8 +1483,8 @@ fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
                     });
                 ui.add(
                     egui::TextEdit::singleline(&mut row.bind_host)
-                        .desired_width(90.0)
-                        .hint_text("127.0.0.1"),
+                        .desired_width(120.0)
+                        .hint_text("127.0.0.1 or 127.0.0.1, ::1"),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut row.bind_port)
@@ -1461,6 +1502,20 @@ fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
                     ui.add(egui::TextEdit::singleline(&mut row.target_host).desired_width(120.0));
                     ui.add(egui::TextEdit::singleline(&mut row.target_port).desired_width(60.0));
                 }
+                if forward_row_shows_non_loopback_opt_in(row) {
+                    ui.checkbox(&mut row.allow_non_loopback, "Allow")
+                        .on_hover_text(
+                            "Allow this listener to bind a non-loopback address (off by default).",
+                        );
+                    if row.allow_non_loopback {
+                        let w = non_loopback_warning(row.kind);
+                        if !warnings.contains(&w) {
+                            warnings.push(w);
+                        }
+                    }
+                } else {
+                    ui.label("");
+                }
                 if ui.small_button("Remove").clicked() {
                     remove = Some(i);
                 }
@@ -1469,6 +1524,26 @@ fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
         });
     if let Some(i) = remove {
         rows.remove(i);
+    }
+    for w in warnings {
+        ui.label(
+            RichText::new(w)
+                .small()
+                .color(Color32::from_rgb(230, 170, 60)),
+        );
+    }
+    let refused = rows
+        .iter()
+        .filter(|r| forward_row_shows_non_loopback_opt_in(r) && !r.allow_non_loopback && r.enabled)
+        .count();
+    if refused > 0 {
+        ui.label(
+            RichText::new(format!(
+                "{refused} enabled forward(s) bind a non-loopback address without 'Allow'; they will be refused when started."
+            ))
+            .small()
+            .weak(),
+        );
     }
 }
 
@@ -1589,6 +1664,7 @@ mod tests {
             target_host: "intranet".into(),
             target_port: "80".into(),
             enabled: false,
+            allow_non_loopback: false,
         });
         let (_, o) = f.to_overrides(&SessionOverride::default()).unwrap();
         let fw = o.forwards.clone().unwrap();

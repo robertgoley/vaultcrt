@@ -170,12 +170,108 @@ struct ClientHandler {
     known_hosts_path: PathBuf,
     user_known_hosts: Option<PathBuf>,
     prompt: Option<HostKeyPrompt>,
-    /// Remote (-R) forwards: server listen port -> local (host, port) to deliver to.
+    /// Remote (-R) forwards: server listen port -> rules listening on that port.
     remote_targets: RemoteTargets,
 }
 
+/// One active remote (-R) forward: the requested server bind address and the local
+/// (host, port) to deliver connections to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteTarget {
+    pub bind_host: String,
+    pub target_host: String,
+    pub target_port: u16,
+}
+
 /// Shared table of active remote forwards keyed by the port the server listens on.
-pub type RemoteTargets = Arc<Mutex<HashMap<u16, (String, u16)>>>;
+/// Several rules may share a port when they bind different server addresses
+/// (for example `-R 127.0.0.1:9000` and `-R 192.168.1.5:9000`).
+pub type RemoteTargets = Arc<Mutex<HashMap<u16, Vec<RemoteTarget>>>>;
+
+fn normalize_bind(addr: &str) -> String {
+    let a = addr.trim();
+    let a = a
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(a);
+    if a.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1".to_string()
+    } else {
+        a.to_ascii_lowercase()
+    }
+}
+
+fn is_wildcard_bind(addr: &str) -> bool {
+    matches!(normalize_bind(addr).as_str(), "" | "*" | "0.0.0.0" | "::")
+}
+
+/// Picks the remote-forward target for a `forwarded-tcpip` channel.
+pub fn select_remote_target(
+    map: &HashMap<u16, Vec<RemoteTarget>>,
+    connected_address: &str,
+    connected_port: u32,
+) -> Option<(String, u16)> {
+    let pick = |t: &RemoteTarget| Some((t.target_host.clone(), t.target_port));
+    if let Some(rules) = map.get(&(connected_port as u16)) {
+        if rules.len() == 1 {
+            return pick(&rules[0]);
+        }
+        let want = normalize_bind(connected_address);
+        if let Some(t) = rules.iter().find(|t| normalize_bind(&t.bind_host) == want) {
+            return pick(t);
+        }
+        // The server may report the concrete address a wildcard listener accepted on.
+        if let Some(t) = rules.iter().find(|t| is_wildcard_bind(&t.bind_host)) {
+            return pick(t);
+        }
+        // Ambiguous: every rule delivers to the same place anyway.
+        if let Some(first) = rules.first()
+            && rules
+                .iter()
+                .all(|t| t.target_host == first.target_host && t.target_port == first.target_port)
+        {
+            return pick(first);
+        }
+        return None;
+    }
+    // Server-assigned ports (requested 0): fall back to the only rule.
+    let mut all = map.values().flatten();
+    if let Some(only) = all.next()
+        && all.next().is_none()
+    {
+        return pick(only);
+    }
+    None
+}
+
+fn register_remote_target(
+    map: &RemoteTargets,
+    port: u16,
+    bind_host: &str,
+    target_host: &str,
+    target_port: u16,
+) {
+    if let Ok(mut map) = map.lock() {
+        let rules = map.entry(port).or_default();
+        rules.retain(|t| normalize_bind(&t.bind_host) != normalize_bind(bind_host));
+        rules.push(RemoteTarget {
+            bind_host: bind_host.to_string(),
+            target_host: target_host.to_string(),
+            target_port,
+        });
+    }
+}
+
+fn unregister_remote_target(map: &RemoteTargets, port: u16, bind_host: &str) {
+    if let Ok(mut map) = map.lock()
+        && let Some(rules) = map.get_mut(&port)
+    {
+        rules.retain(|t| normalize_bind(&t.bind_host) != normalize_bind(bind_host));
+        if rules.is_empty() {
+            map.remove(&port);
+        }
+    }
+}
 
 impl Handler for ClientHandler {
     type Error = anyhow::Error;
@@ -240,14 +336,14 @@ impl Handler for ClientHandler {
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: russh::Channel<russh::client::Msg>,
-        _connected_address: &str,
+        connected_address: &str,
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
         reply: russh::client::ChannelOpenHandle,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
-        let Some((host, port)) = self.remote_target(connected_port) else {
+        let Some((host, port)) = self.remote_target(connected_address, connected_port) else {
             return Ok(()); // dropped reply rejects the channel
         };
         reply.accept().await;
@@ -262,16 +358,9 @@ impl Handler for ClientHandler {
 }
 
 impl ClientHandler {
-    fn remote_target(&self, connected_port: u32) -> Option<(String, u16)> {
+    fn remote_target(&self, connected_address: &str, connected_port: u32) -> Option<(String, u16)> {
         let map = self.remote_targets.lock().ok()?;
-        if let Some(t) = map.get(&(connected_port as u16)) {
-            return Some(t.clone());
-        }
-        // Server-assigned ports (requested 0): fall back to the only rule.
-        if map.len() == 1 {
-            return map.values().next().cloned();
-        }
-        None
+        select_remote_target(&map, connected_address, connected_port)
     }
 }
 
@@ -612,9 +701,13 @@ impl SshClient {
                             } else {
                                 rule.bind_port
                             };
-                            if let Ok(mut map) = self.remote_targets.lock() {
-                                map.insert(key, (rule.target_host.clone(), rule.target_port));
-                            }
+                            register_remote_target(
+                                &self.remote_targets,
+                                key,
+                                &bind,
+                                &rule.target_host,
+                                rule.target_port,
+                            );
                             set.remote.push((bind.clone(), u32::from(key)));
                             let shown = if rule.bind_port == 0 {
                                 assigned
@@ -676,9 +769,13 @@ impl SshClient {
                 } else {
                     rule.bind_port
                 };
-                if let Ok(mut map) = self.remote_targets.lock() {
-                    map.insert(key, (rule.target_host.clone(), rule.target_port));
-                }
+                register_remote_target(
+                    &self.remote_targets,
+                    key,
+                    &bind,
+                    &rule.target_host,
+                    rule.target_port,
+                );
                 Ok(RunningForward::Remote {
                     bind_host: bind,
                     port: u32::from(key),
@@ -695,9 +792,7 @@ impl SshClient {
                 Ok(())
             }
             RunningForward::Remote { bind_host, port } => {
-                if let Ok(mut map) = self.remote_targets.lock() {
-                    map.remove(&(port as u16));
-                }
+                unregister_remote_target(&self.remote_targets, port as u16, &bind_host);
                 self.handle
                     .cancel_tcpip_forward(bind_host, port)
                     .await
@@ -813,7 +908,7 @@ pub enum RunningForward {
 impl RunningForward {
     pub fn bound_summary(&self) -> String {
         match self {
-            RunningForward::Local(a) => format!("listening on {}", a.bound_addr),
+            RunningForward::Local(a) => format!("listening on {}", a.bound_summary()),
             RunningForward::Remote { bind_host, port } => {
                 format!("server listening on {bind_host}:{port}")
             }

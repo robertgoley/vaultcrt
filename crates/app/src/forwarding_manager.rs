@@ -3,7 +3,9 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use uuid::Uuid;
-use vaultcrt_core::config::PortForward;
+use vaultcrt_core::config::{ForwardKind, PortForward, is_loopback_bind_host};
+
+use crate::session_dialogs::non_loopback_warning;
 
 /// Live runtime status of a managed port forward.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,18 +23,28 @@ pub struct ManagedForward {
     pub tab_title: String,
     pub rule: PortForward,
     pub state: ForwardState,
+    /// Draft bind address typed into this row's "Add bind" field.
+    pub add_bind_draft: String,
 }
 
-/// Action emitted when the user clicks Start or Stop in the Forwarding Manager.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Action emitted by the Forwarding Manager.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForwardAction {
     Start(Uuid),
     Stop(Uuid),
+    /// The user added another bind address for an existing forward (live tab only;
+    /// saved session rules are edited in Session Properties).
+    Added {
+        tab_id: Uuid,
+        id: Uuid,
+    },
 }
 
 #[derive(Default)]
 pub struct ForwardingManagerState {
     entries: Vec<ManagedForward>,
+    /// Last "Add bind address" problem, shown under the table.
+    notice: Option<String>,
 }
 
 impl ForwardingManagerState {
@@ -45,7 +57,9 @@ impl ForwardingManagerState {
     ) -> Vec<(Uuid, PortForward)> {
         self.remove_tab(tab_id);
         let mut assigned = Vec::with_capacity(rules.len());
-        for rule in rules {
+        // A comma-separated bind list (e.g. "127.0.0.1, ::1") becomes one managed
+        // forward per bind address, so each can be started and stopped separately.
+        for rule in rules.iter().flat_map(PortForward::expand_bind_hosts) {
             let id = Uuid::new_v4();
             self.entries.push(ManagedForward {
                 id,
@@ -53,8 +67,9 @@ impl ForwardingManagerState {
                 tab_title: tab_title.to_string(),
                 rule: rule.clone(),
                 state: ForwardState::Stopped,
+                add_bind_draft: String::new(),
             });
-            assigned.push((id, rule.clone()));
+            assigned.push((id, rule));
         }
         assigned
     }
@@ -93,8 +108,93 @@ impl ForwardingManagerState {
         removed
     }
 
+    /// True when this entry is a `-L`/`-D` listener on a non-loopback bind address.
+    pub fn shows_non_loopback_opt_in(entry: &ManagedForward) -> bool {
+        entry.rule.kind != ForwardKind::Remote
+            && entry
+                .rule
+                .bind_hosts()
+                .iter()
+                .any(|h| !is_loopback_bind_host(h))
+    }
+
+    /// Sets the non-loopback opt-in on a stopped/failed entry. Returns true if changed.
+    /// Running forwards must be stopped first so the listener is never left exposed
+    /// (or silently refused) out of sync with the checkbox.
+    pub fn set_allow_non_loopback(&mut self, forward_id: Uuid, allow: bool) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == forward_id) else {
+            return false;
+        };
+        if matches!(entry.state, ForwardState::Running(_)) {
+            return false;
+        }
+        let changed = entry.rule.allow_non_loopback != allow;
+        entry.rule.allow_non_loopback = allow;
+        if changed && matches!(entry.state, ForwardState::Error(_)) {
+            entry.state = ForwardState::Stopped;
+        }
+        changed
+    }
+
+    /// Adds a copy of forward `forward_id` bound to `bind_host` (one address or a
+    /// comma-separated list) on the same tab, port, type and destination.
+    ///
+    /// The same port on a different bind address is allowed (e.g. `127.0.0.1:1080`
+    /// and `::1:1080`); only an identical kind + bind address + port on the same tab
+    /// is rejected. New entries start stopped and never inherit a non-loopback opt-in
+    /// unless the source had one.
+    pub fn add_bind_address(
+        &mut self,
+        forward_id: Uuid,
+        bind_host: &str,
+    ) -> Result<Vec<Uuid>, String> {
+        let Some(index) = self.entries.iter().position(|e| e.id == forward_id) else {
+            return Err("forward not found".into());
+        };
+        if bind_host.trim().is_empty() {
+            return Err("enter a bind address".into());
+        }
+        let source = self.entries[index].clone();
+        let mut added = Vec::new();
+        let mut insert_at = index + 1;
+        for host in vaultcrt_core::config::split_bind_hosts(bind_host) {
+            let duplicate = self.entries.iter().any(|e| {
+                e.tab_id == source.tab_id
+                    && e.rule.kind == source.rule.kind
+                    && e.rule.bind_port == source.rule.bind_port
+                    && e.rule.bind_host_or_loopback() == host
+            });
+            if duplicate {
+                continue;
+            }
+            let mut rule = source.rule.clone();
+            rule.bind_host = host.clone();
+            if is_loopback_bind_host(&host) {
+                rule.allow_non_loopback = false;
+            }
+            let id = Uuid::new_v4();
+            self.entries.insert(
+                insert_at,
+                ManagedForward {
+                    id,
+                    tab_id: source.tab_id,
+                    tab_title: source.tab_title.clone(),
+                    rule,
+                    state: ForwardState::Stopped,
+                    add_bind_draft: String::new(),
+                },
+            );
+            insert_at += 1;
+            added.push(id);
+        }
+        if added.is_empty() {
+            return Err("that bind address is already listed for this port".into());
+        }
+        Ok(added)
+    }
+
     /// Renders the dockable Forwarding Manager panel.
-    pub fn show(&self, ui: &mut Ui) -> Option<ForwardAction> {
+    pub fn show(&mut self, ui: &mut Ui) -> Option<ForwardAction> {
         let mut action = None;
         ui.horizontal(|ui| {
             ui.heading("Forwarding Manager");
@@ -121,19 +221,23 @@ impl ForwardingManagerState {
             return None;
         }
 
+        let mut pending_add: Option<(Uuid, String)> = None;
+        let mut warnings: Vec<&'static str> = Vec::new();
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("forwarding_manager_grid")
-                .num_columns(4)
+                .num_columns(6)
                 .spacing([12.0, 6.0])
                 .striped(true)
                 .show(ui, |ui| {
                     ui.label(RichText::new("Session").strong());
                     ui.label(RichText::new("Rule").strong());
                     ui.label(RichText::new("Status").strong());
+                    ui.label(RichText::new("Non-loopback").strong());
+                    ui.label(RichText::new("Add bind address").strong());
                     ui.label(RichText::new("Control").strong());
                     ui.end_row();
 
-                    for entry in &self.entries {
+                    for entry in &mut self.entries {
                         ui.label(&entry.tab_title);
                         ui.monospace(entry.rule.describe());
                         match &entry.state {
@@ -153,6 +257,48 @@ impl ForwardingManagerState {
                                 );
                             }
                         }
+                        let running = matches!(entry.state, ForwardState::Running(_));
+                        if Self::shows_non_loopback_opt_in(entry) {
+                            let mut allow = entry.rule.allow_non_loopback;
+                            let resp = ui
+                                .add_enabled(!running, egui::Checkbox::new(&mut allow, "Allow"))
+                                .on_hover_text(if running {
+                                    "Stop this forward to change the non-loopback opt-in."
+                                } else {
+                                    "Allow this listener to bind a non-loopback address (off by default)."
+                                });
+                            if resp.changed() {
+                                entry.rule.allow_non_loopback = allow;
+                                if matches!(entry.state, ForwardState::Error(_)) {
+                                    entry.state = ForwardState::Stopped;
+                                }
+                            }
+                            if allow {
+                                let w = non_loopback_warning(entry.rule.kind);
+                                if !warnings.contains(&w) {
+                                    warnings.push(w);
+                                }
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut entry.add_bind_draft)
+                                    .desired_width(110.0)
+                                    .hint_text("e.g. ::1"),
+                            );
+                            if ui
+                                .small_button("Add")
+                                .on_hover_text(
+                                    "Add this forward again on another local bind address (same port allowed on a different address). Applies to this live tab; edit Session Properties to save.",
+                                )
+                                .clicked()
+                            {
+                                pending_add =
+                                    Some((entry.id, std::mem::take(&mut entry.add_bind_draft)));
+                            }
+                        });
                         match &entry.state {
                             ForwardState::Running(_) => {
                                 if ui.small_button("Stop").clicked() {
@@ -169,6 +315,36 @@ impl ForwardingManagerState {
                     }
                 });
         });
+        for w in warnings {
+            ui.label(
+                RichText::new(w)
+                    .small()
+                    .color(Color32::from_rgb(230, 170, 60)),
+            );
+        }
+        if let Some((id, draft)) = pending_add {
+            match self.add_bind_address(id, &draft) {
+                Ok(ids) => {
+                    self.notice = None;
+                    if let Some(tab_id) = self.get(id).map(|e| e.tab_id) {
+                        action = Some(ForwardAction::Added { tab_id, id: ids[0] });
+                    }
+                }
+                Err(e) => {
+                    self.notice = Some(e);
+                    if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+                        entry.add_bind_draft = draft;
+                    }
+                }
+            }
+        }
+        if let Some(notice) = &self.notice {
+            ui.label(
+                RichText::new(notice)
+                    .small()
+                    .color(Color32::from_rgb(220, 90, 90)),
+            );
+        }
         action
     }
 }
@@ -192,6 +368,7 @@ mod tests {
                 target_host: "intranet".into(),
                 target_port: 80,
                 enabled: true,
+                allow_non_loopback: false,
             },
         ];
         let assigned = mgr.register_tab_forwards(tab_a, "prod-jump", &rules_a);
@@ -216,5 +393,180 @@ mod tests {
         assert_eq!(removed.len(), 2);
         assert_eq!(mgr.entries().len(), 1);
         assert_eq!(mgr.running_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod f04_tests {
+    use super::*;
+    use crate::session_dialogs::{ForwardRow, forward_row_shows_non_loopback_opt_in};
+
+    fn fwd(kind: ForwardKind, bind: &str, port: u16) -> PortForward {
+        PortForward {
+            kind,
+            bind_host: bind.into(),
+            bind_port: port,
+            target_host: "localhost".into(),
+            target_port: 80,
+            enabled: true,
+            allow_non_loopback: false,
+        }
+    }
+
+    #[test]
+    fn manager_supports_multiple_bind_ips_and_non_loopback_opt_in() {
+        let mut mgr = ForwardingManagerState::default();
+        let tab = Uuid::new_v4();
+        // A comma-separated list registers one entry per bind address.
+        let assigned = mgr.register_tab_forwards(
+            tab,
+            "jump",
+            &[
+                fwd(ForwardKind::Dynamic, "127.0.0.1, ::1", 1080),
+                fwd(ForwardKind::Local, "127.0.0.1", 8080),
+                fwd(ForwardKind::Remote, "127.0.0.1", 9000),
+            ],
+        );
+        assert_eq!(assigned.len(), 4);
+        let binds: Vec<_> = mgr
+            .entries()
+            .iter()
+            .map(|e| e.rule.bind_host.clone())
+            .collect();
+        assert_eq!(binds, vec!["127.0.0.1", "::1", "127.0.0.1", "127.0.0.1"]);
+
+        // Same port on another local IP is allowed.
+        let socks_v4 = assigned[0].0;
+        let added = mgr.add_bind_address(socks_v4, "127.0.0.2").unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(mgr.entries().len(), 5);
+        // Identical kind + bind + port is rejected.
+        assert!(mgr.add_bind_address(socks_v4, "::1").is_err());
+        // Comma list adds several.
+        let local = assigned[2].0;
+        assert_eq!(
+            mgr.add_bind_address(local, "::1, 127.0.0.5").unwrap().len(),
+            2
+        );
+        // Remote forwards can also get extra bind addresses.
+        let remote = assigned[3].0;
+        assert_eq!(
+            mgr.add_bind_address(remote, "192.168.1.5").unwrap().len(),
+            1
+        );
+
+        // Non-loopback opt-in toggle.
+        let lan = mgr.add_bind_address(socks_v4, "0.0.0.0").unwrap()[0];
+        let entry = mgr.get(lan).unwrap().clone();
+        assert!(ForwardingManagerState::shows_non_loopback_opt_in(&entry));
+        assert!(entry.rule.needs_non_loopback_opt_in());
+        assert!(!ForwardingManagerState::shows_non_loopback_opt_in(
+            mgr.get(socks_v4).unwrap()
+        ));
+        mgr.set_state(lan, ForwardState::Error("refused".into()));
+        assert!(mgr.set_allow_non_loopback(lan, true));
+        let entry = mgr.get(lan).unwrap();
+        assert!(entry.rule.allow_non_loopback);
+        assert!(!entry.rule.needs_non_loopback_opt_in());
+        assert_eq!(entry.state, ForwardState::Stopped);
+        // Running forwards cannot change the opt-in underneath the listener.
+        mgr.set_state(lan, ForwardState::Running("0.0.0.0:1080".into()));
+        assert!(!mgr.set_allow_non_loopback(lan, false));
+        assert!(mgr.get(lan).unwrap().rule.allow_non_loopback);
+
+        // Renders without panicking.
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut o = ctx.run_ui(Default::default(), |ui| {
+                mgr.show(ui);
+            });
+            o.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn session_properties_rows_keep_multi_bind_and_opt_in() {
+        let row = ForwardRow {
+            bind_host: " 127.0.0.1 , [::1] ".into(),
+            bind_port: "1080".into(),
+            ..Default::default()
+        };
+        assert!(!forward_row_shows_non_loopback_opt_in(&row));
+        let f = row.to_forward(0).unwrap();
+        let expanded = f.expand_bind_hosts();
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[1].bind_host, "::1");
+
+        let mut lan = ForwardRow {
+            bind_host: "127.0.0.1, 0.0.0.0".into(),
+            bind_port: "1080".into(),
+            allow_non_loopback: true,
+            ..Default::default()
+        };
+        assert!(forward_row_shows_non_loopback_opt_in(&lan));
+        let saved = lan.to_forward(0).unwrap().expand_bind_hosts();
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|f| f.allow_non_loopback));
+        // Round-trips through the form row.
+        assert!(ForwardRow::from_forward(&saved[1]).allow_non_loopback);
+
+        // The opt-in is dropped when it does not apply (loopback-only or -R).
+        lan.bind_host = "127.0.0.1".into();
+        assert!(!lan.to_forward(0).unwrap().allow_non_loopback);
+        lan.bind_host = "0.0.0.0".into();
+        lan.kind = ForwardKind::Remote;
+        lan.target_host = "localhost".into();
+        lan.target_port = "22".into();
+        assert!(!forward_row_shows_non_loopback_opt_in(&lan));
+        assert!(!lan.to_forward(0).unwrap().allow_non_loopback);
+    }
+
+    #[test]
+    fn session_form_saves_comma_bind_list_as_separate_forwards() {
+        use crate::session_dialogs::SessionForm;
+        use vaultcrt_core::config::SessionOverride;
+        let mut f = SessionForm {
+            name: "proxy".into(),
+            host: "jump.example".into(),
+            ..Default::default()
+        };
+        f.forwards.push(ForwardRow {
+            bind_host: "127.0.0.1, ::1".into(),
+            bind_port: "1080".into(),
+            ..Default::default()
+        });
+        f.forwards.push(ForwardRow {
+            kind: ForwardKind::Local,
+            bind_host: "192.168.1.5".into(),
+            bind_port: "8080".into(),
+            target_host: "intranet".into(),
+            target_port: "80".into(),
+            allow_non_loopback: true,
+            ..Default::default()
+        });
+        f.forwards.push(ForwardRow {
+            kind: ForwardKind::Local,
+            bind_host: "192.168.1.6".into(),
+            bind_port: "8080".into(),
+            target_host: "intranet".into(),
+            target_port: "80".into(),
+            ..Default::default()
+        });
+        let (_, o) = f.to_overrides(&SessionOverride::default()).unwrap();
+        let fw = o.forwards.clone().unwrap();
+        let binds: Vec<_> = fw.iter().map(|r| r.bind_host.as_str()).collect();
+        assert_eq!(
+            binds,
+            vec!["127.0.0.1", "::1", "192.168.1.5", "192.168.1.6"]
+        );
+        assert!(
+            fw.iter()
+                .all(|r| r.bind_port == fw[0].bind_port || r.bind_port == 8080)
+        );
+        assert!(fw[2].allow_non_loopback);
+        assert!(!fw[3].allow_non_loopback);
+        let text = toml::to_string(&o).unwrap();
+        let back: SessionOverride = toml::from_str(&text).unwrap();
+        assert_eq!(back.forwards.as_deref(), Some(fw.as_slice()));
     }
 }

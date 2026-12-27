@@ -313,6 +313,7 @@ fn parse_forward_table(table: &str, warnings: &mut Vec<String>) -> Vec<PortForwa
             target_host,
             target_port,
             enabled: true,
+            allow_non_loopback: false,
         });
     }
     out

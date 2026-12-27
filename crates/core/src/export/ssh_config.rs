@@ -334,8 +334,8 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
         if !hops.is_empty() {
             text.push_str(&format!("    ProxyJump {}\n", quote(&hops.join(","))));
         }
-        for f in &cfg.forwards {
-            let line = forward_lines(f);
+        for f in cfg.forwards.iter().flat_map(PortForward::expand_bind_hosts) {
+            let line = forward_lines(&f);
             text.push_str(&line);
             text.push('\n');
         }
@@ -400,6 +400,7 @@ mod tests {
                         target_host: "localhost".into(),
                         target_port: 80,
                         enabled: true,
+                        allow_non_loopback: false,
                     },
                     PortForward {
                         kind: ForwardKind::Remote,
@@ -408,6 +409,7 @@ mod tests {
                         target_host: "localhost".into(),
                         target_port: 9001,
                         enabled: true,
+                        allow_non_loopback: false,
                     },
                     PortForward {
                         kind: ForwardKind::Dynamic,
@@ -416,6 +418,7 @@ mod tests {
                         target_host: String::new(),
                         target_port: 0,
                         enabled: true,
+                        allow_non_loopback: false,
                     },
                 ]),
                 ..Default::default()
@@ -515,6 +518,7 @@ mod tests {
             target_host: target.into(),
             target_port: 2000,
             enabled: true,
+            allow_non_loopback: false,
         }
     }
 

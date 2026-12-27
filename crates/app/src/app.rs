@@ -2856,6 +2856,8 @@ impl eframe::App for VaultCRTApp {
                         match act {
                             ForwardAction::Start(fid) => self.start_managed_forward(fid),
                             ForwardAction::Stop(fid) => self.stop_managed_forward(fid),
+                            // Live-only addition; the new entry is started with its own Start button.
+                            ForwardAction::Added { .. } => {}
                         }
                     }
                 });

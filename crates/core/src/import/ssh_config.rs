@@ -333,6 +333,7 @@ fn forward(key: &str, args: &[String]) -> Option<PortForward> {
             target_host: String::new(),
             target_port: 0,
             enabled: true,
+            allow_non_loopback: false,
         });
     }
     let target = args.get(1)?;
@@ -353,6 +354,7 @@ fn forward(key: &str, args: &[String]) -> Option<PortForward> {
         target_host: host.to_string(),
         target_port,
         enabled: true,
+        allow_non_loopback: false,
     })
 }
 
