@@ -241,6 +241,7 @@ enum ConnEvent {
     },
     SftpStatus(String),
     SftpError(String),
+    SftpTransferStarted(vaultcrt_net::sftp::transfer::SharedTransfer),
     Failed {
         tab_id: Uuid,
         message: String,
@@ -1935,11 +1936,17 @@ impl VaultCRTApp {
                 ConnEvent::SftpListed { path, entries } => {
                     self.sftp_panel.set_listing(path, entries);
                 }
+                ConnEvent::SftpTransferStarted(control) => {
+                    self.sftp_panel.transfer = Some(control);
+                    self.sftp_panel.overwrite_apply_all = false;
+                }
                 ConnEvent::SftpStatus(msg) => {
+                    self.sftp_panel.transfer = None;
                     self.sftp_panel.set_action_status(msg);
                     self.refresh_sftp_listing();
                 }
                 ConnEvent::SftpError(err) => {
+                    self.sftp_panel.transfer = None;
                     self.sftp_panel.set_error(err);
                 }
             }
@@ -2910,47 +2917,12 @@ impl VaultCRTApp {
                         }
                     }
                 }
-                SftpAction::Upload {
-                    local_path,
-                    remote_path,
-                } => {
-                    match vaultcrt_net::sftp::remote::upload_file(&sftp, &local_path, &remote_path)
-                        .await
-                    {
-                        Ok(n) => {
-                            let _ = tx.send(ConnEvent::SftpStatus(format!(
-                                "Uploaded {} ({})",
-                                remote_path,
-                                vaultcrt_net::sftp::entry::human_size(n)
-                            )));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(ConnEvent::SftpError(e));
-                        }
-                    }
-                }
-                SftpAction::Download {
-                    remote_path,
-                    local_path,
-                } => {
-                    match vaultcrt_net::sftp::remote::download_file(
-                        &sftp,
-                        &remote_path,
-                        &local_path,
-                    )
-                    .await
-                    {
-                        Ok(n) => {
-                            let _ = tx.send(ConnEvent::SftpStatus(format!(
-                                "Downloaded to {} ({})",
-                                local_path.display(),
-                                vaultcrt_net::sftp::entry::human_size(n)
-                            )));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(ConnEvent::SftpError(e));
-                        }
-                    }
+                SftpAction::Transfer(roots) => {
+                    let control = vaultcrt_net::sftp::transfer::TransferControl::new();
+                    let _ = tx.send(ConnEvent::SftpTransferStarted(control.clone()));
+                    let summary =
+                        vaultcrt_net::sftp::transfer::run_transfers(&sftp, roots, &control).await;
+                    let _ = tx.send(ConnEvent::SftpStatus(summary.message()));
                 }
                 SftpAction::Mkdir(path) => {
                     match vaultcrt_net::sftp::remote::mkdir(&sftp, &path).await {

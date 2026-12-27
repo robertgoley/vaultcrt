@@ -1,5 +1,6 @@
 //! Dockable SFTP file-transfer panel backed by vaultcrt-net's russh-sftp 4.0 engine.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use vaultcrt_net::sftp::entry::{
     FileEntry, SortKey, format_time, human_size, mode_string, remote_join, remote_parent,
     sort_entries,
 };
+use vaultcrt_net::sftp::transfer::{OverwriteDecision, TransferRoot};
 
 /// Actions emitted by the SFTP panel UI to be executed asynchronously on the tokio runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,14 +20,8 @@ pub enum SftpAction {
     Home,
     Navigate(String),
     Refresh,
-    Upload {
-        local_path: PathBuf,
-        remote_path: String,
-    },
-    Download {
-        remote_path: String,
-        local_path: PathBuf,
-    },
+    /// Upload or download a queue of files and folders (recursive).
+    Transfer(Vec<vaultcrt_net::sftp::transfer::TransferRoot>),
     Mkdir(String),
     Rename {
         from: String,
@@ -54,41 +50,13 @@ pub fn expand_local_path(raw: &str) -> PathBuf {
 }
 
 /// Builds the local path for downloading the remote file `remote_name` into `base_dir`.
-///
-/// `remote_name` comes from the server, so it must be a single safe filename (see
-/// [`vaultcrt_net::sftp::remote::is_safe_entry_name`]): no `..`, path separators,
-/// NUL, or Windows drive prefix, any of which could make `Path::join` escape or
-/// replace `base_dir`. As defense in depth the joined path is also checked to be
-/// exactly `base_dir` plus one normal component.
+/// See [`vaultcrt_net::sftp::transfer::safe_local_download_path`].
 pub fn safe_local_download_path(base_dir: &Path, remote_name: &str) -> Result<PathBuf, String> {
-    if !vaultcrt_net::sftp::remote::is_safe_entry_name(remote_name) {
-        return Err(format!(
-            "Refusing to download {remote_name:?}: the remote filename is not a safe local file name"
-        ));
-    }
-    let joined = base_dir.join(remote_name);
-    let escapes = || {
-        format!(
-            "Refusing to download {remote_name:?}: the destination would leave {}",
-            base_dir.display()
-        )
-    };
-    if joined.parent() != Some(base_dir) {
-        return Err(escapes());
-    }
-    if joined.file_name() != Some(std::ffi::OsStr::new(remote_name)) {
-        return Err(escapes());
-    }
-    let mut rest = joined.components();
-    for base in base_dir.components() {
-        if rest.next() != Some(base) {
-            return Err(escapes());
-        }
-    }
-    match (rest.next(), rest.next()) {
-        (Some(std::path::Component::Normal(_)), None) => Ok(joined),
-        _ => Err(escapes()),
-    }
+    vaultcrt_net::sftp::transfer::safe_local_download_path(base_dir, remote_name)
+}
+
+fn allotted_hint(ui: &egui::Ui) -> egui::Rect {
+    ui.max_rect()
 }
 
 pub struct SftpPanelState {
@@ -100,6 +68,13 @@ pub struct SftpPanelState {
     pub path_input: String,
     pub entries: Vec<FileEntry>,
     pub selected: Option<String>,
+    /// All selected entries (multi-selection); `selected` is the last clicked one.
+    pub selected_many: BTreeSet<String>,
+    selection_anchor: Option<String>,
+    /// Control for the running transfer queue, if any.
+    pub transfer: Option<vaultcrt_net::sftp::transfer::SharedTransfer>,
+    /// "Apply to all" checkbox in the overwrite prompt.
+    pub overwrite_apply_all: bool,
     pub sort_key: SortKey,
     pub sort_desc: bool,
     pub show_hidden: bool,
@@ -130,6 +105,10 @@ impl Default for SftpPanelState {
             path_input: "/".into(),
             entries: Vec::new(),
             selected: None,
+            selected_many: BTreeSet::new(),
+            selection_anchor: None,
+            transfer: None,
+            overwrite_apply_all: false,
             sort_key: SortKey::Name,
             sort_desc: false,
             show_hidden: false,
@@ -154,6 +133,7 @@ impl SftpPanelState {
         self.session = None;
         self.entries.clear();
         self.selected = None;
+        self.selected_many.clear();
         self.confirm_delete = None;
         self.busy = true;
         self.error = None;
@@ -167,6 +147,7 @@ impl SftpPanelState {
         self.path_input = path;
         self.entries = entries;
         self.selected = None;
+        self.selected_many.clear();
         self.confirm_delete = None;
         self.busy = false;
         self.error = None;
@@ -184,6 +165,7 @@ impl SftpPanelState {
         self.path_input = path;
         self.entries.clear();
         self.selected = None;
+        self.selected_many.clear();
         self.confirm_delete = None;
         self.busy = false;
         self.error = Some(message);
@@ -221,8 +203,12 @@ impl SftpPanelState {
             self.session = None;
             self.entries.clear();
             self.selected = None;
+            self.selected_many.clear();
             self.confirm_delete = None;
             self.busy = false;
+            if let Some(t) = self.transfer.take() {
+                t.cancel();
+            }
             self.last_action = None;
             self.status = "SSH session closed.".into();
         }
@@ -231,6 +217,54 @@ impl SftpPanelState {
     pub fn selected_entry(&self) -> Option<&FileEntry> {
         let name = self.selected.as_deref()?;
         self.entries.iter().find(|e| e.name == name)
+    }
+
+    /// True while a transfer queue is running.
+    pub fn transferring(&self) -> bool {
+        self.transfer.is_some()
+    }
+
+    /// Download action for every selected entry (files and folders, recursively).
+    fn download_selection_action(&mut self) -> Option<SftpAction> {
+        let base = expand_local_path(&self.download_local_input);
+        let mut roots = Vec::new();
+        for name in &self.selected_many {
+            if let Err(e) = safe_local_download_path(&base, name) {
+                self.error = Some(e);
+                return None;
+            }
+            roots.push(TransferRoot::Download {
+                remote: remote_join(&self.current_path, name),
+                local_dir: base.clone(),
+            });
+        }
+        (!roots.is_empty()).then_some(SftpAction::Transfer(roots))
+    }
+
+    /// Applies a click on `name` with the current modifiers to the multi-selection.
+    fn click_select(&mut self, name: &str, ctrl: bool, shift: bool, visible: &[String]) {
+        if shift
+            && let Some(anchor) = self.selection_anchor.clone()
+            && let (Some(a), Some(b)) = (
+                visible.iter().position(|n| *n == anchor),
+                visible.iter().position(|n| n == name),
+            )
+        {
+            let (lo, hi) = (a.min(b), a.max(b));
+            if !ctrl {
+                self.selected_many.clear();
+            }
+            self.selected_many.extend(visible[lo..=hi].iter().cloned());
+        } else if ctrl {
+            if !self.selected_many.remove(name) {
+                self.selected_many.insert(name.to_string());
+            }
+            self.selection_anchor = Some(name.to_string());
+        } else {
+            self.selected_many.clear();
+            self.selected_many.insert(name.to_string());
+            self.selection_anchor = Some(name.to_string());
+        }
     }
 
     /// Renders the dockable SFTP panel and returns any requested async action.
@@ -388,7 +422,7 @@ impl SftpPanelState {
 
         // Upload row (fits comfortably at default 460px panel width)
         ui.horizontal(|ui| {
-            ui.label("Upload file:");
+            ui.label("Upload:");
             let upload_clicked = ui
                 .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let clicked = ui
@@ -407,23 +441,17 @@ impl SftpPanelState {
                 .inner;
             if upload_clicked {
                 let local = expand_local_path(&self.upload_local_input);
-                if let Some(fname) = local.file_name().map(|n| n.to_string_lossy().to_string()) {
-                    let remote = remote_join(&self.current_path, &fname);
-                    action = Some(SftpAction::Upload {
-                        local_path: local,
-                        remote_path: remote,
-                    });
-                }
+                action = Some(SftpAction::Transfer(vec![TransferRoot::Upload {
+                    local,
+                    remote_dir: self.current_path.clone(),
+                }]));
             }
         });
 
         // Download row
         ui.horizontal(|ui| {
             ui.label("Download to:");
-            let selected_file = self
-                .selected_entry()
-                .filter(|e| !e.is_dir)
-                .map(|e| e.name.clone());
+            let selected_file = (!self.selected_many.is_empty()).then_some(());
             let download_clicked = ui
                 .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let clicked = ui
@@ -440,18 +468,8 @@ impl SftpPanelState {
                     clicked
                 })
                 .inner;
-            if download_clicked && let Some(fname) = selected_file {
-                let remote = remote_join(&self.current_path, &fname);
-                let base = expand_local_path(&self.download_local_input);
-                match safe_local_download_path(&base, &fname) {
-                    Ok(local) => {
-                        action = Some(SftpAction::Download {
-                            remote_path: remote,
-                            local_path: local,
-                        });
-                    }
-                    Err(e) => self.error = Some(e),
-                }
+            if download_clicked {
+                action = self.download_selection_action();
             }
         });
 
@@ -532,14 +550,87 @@ impl SftpPanelState {
                 }
             });
         }
+        if let Some(control) = self.transfer.clone() {
+            let p = control.progress();
+            let frac = if p.bytes_total > 0 {
+                (p.bytes_done as f32 / p.bytes_total as f32).clamp(0.0, 1.0)
+            } else if p.finished {
+                1.0
+            } else {
+                0.0
+            };
+            ui.horizontal(|ui| {
+                let text = format!(
+                    "{} / {} ({} of {} files)",
+                    human_size(p.bytes_done),
+                    human_size(p.bytes_total),
+                    p.files_done,
+                    p.files_total
+                );
+                let cancel = ui
+                    .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cancel = ui.button("Cancel").clicked();
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(text)
+                                .desired_width(ui.available_width()),
+                        );
+                        cancel
+                    })
+                    .inner;
+                if cancel {
+                    control.cancel();
+                }
+            });
+            if !p.current.is_empty() {
+                ui.label(RichText::new(&p.current).small().weak());
+            }
+            if let Some(prompt) = control.pending_prompt() {
+                ui.group(|ui| {
+                    let what = match prompt.direction {
+                        vaultcrt_net::sftp::transfer::Direction::Upload => "remote",
+                        vaultcrt_net::sftp::transfer::Direction::Download => "local",
+                    };
+                    ui.colored_label(
+                        Color32::from_rgb(230, 180, 80),
+                        format!("The {what} file already exists:"),
+                    );
+                    ui.label(RichText::new(&prompt.destination).monospace());
+                    ui.checkbox(&mut self.overwrite_apply_all, "Apply to all");
+                    ui.horizontal(|ui| {
+                        let all = self.overwrite_apply_all;
+                        if ui.button("Overwrite").clicked() {
+                            control.answer(OverwriteDecision::Overwrite, all);
+                            self.overwrite_apply_all = false;
+                        }
+                        if ui.button("Skip").clicked() {
+                            control.answer(OverwriteDecision::Skip, all);
+                            self.overwrite_apply_all = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            control.answer(OverwriteDecision::Cancel, false);
+                        }
+                    });
+                });
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
         ui.separator();
 
         // Directory table
         let mut sort_click = None;
         let mut nav_dir = None;
         let mut select_name = None;
-        let mut ctx_action: Option<SftpAction> = None;
-        let mut ctx_error: Option<String> = None;
+        let mut click_mods: Option<(bool, bool)> = None;
+        let visible_names: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| self.show_hidden || !e.is_hidden())
+            .map(|e| e.name.clone())
+            .collect();
+        let mut ctx_download = false;
         let mut ctx_delete: Option<String> = None;
         let can_go_up = connected && self.current_path != "/";
 
@@ -589,7 +680,7 @@ impl SftpPanelState {
                             if !self.show_hidden && entry.is_hidden() {
                                 continue;
                             }
-                            let is_selected = self.selected.as_deref() == Some(entry.name.as_str());
+                            let is_selected = self.selected_many.contains(&entry.name);
                             let display = if entry.is_dir {
                                 format!("{}/", entry.name)
                             } else {
@@ -598,6 +689,10 @@ impl SftpPanelState {
                             let resp = ui.selectable_label(is_selected, display);
                             if resp.clicked() {
                                 select_name = Some(entry.name.clone());
+                                let (ctrl, shift) = ui.input(|i| {
+                                    (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift)
+                                });
+                                click_mods = Some((ctrl, shift));
                             }
                             if resp.double_clicked() && entry.is_dir && connected && !self.busy {
                                 nav_dir = Some(remote_join(&self.current_path, &entry.name));
@@ -605,25 +700,18 @@ impl SftpPanelState {
                             let entry_name = entry.name.clone();
                             let entry_is_dir = entry.is_dir;
                             let current_path = self.current_path.clone();
-                            let download_dir = self.download_local_input.clone();
                             resp.context_menu(|ui| {
-                                if entry_is_dir {
-                                    if ui.button("Open Folder").clicked() {
-                                        nav_dir = Some(remote_join(&current_path, &entry_name));
-                                        ui.close();
+                                if entry_is_dir && ui.button("Open Folder").clicked() {
+                                    nav_dir = Some(remote_join(&current_path, &entry_name));
+                                    ui.close();
+                                }
+                                if ui.button("Download").clicked() {
+                                    if !self.selected_many.contains(&entry_name) {
+                                        self.selected_many.clear();
+                                        self.selected_many.insert(entry_name.clone());
+                                        self.selected = Some(entry_name.clone());
                                     }
-                                } else if ui.button("Download").clicked() {
-                                    let remote = remote_join(&current_path, &entry_name);
-                                    let base = expand_local_path(&download_dir);
-                                    match safe_local_download_path(&base, &entry_name) {
-                                        Ok(local) => {
-                                            ctx_action = Some(SftpAction::Download {
-                                                remote_path: remote,
-                                                local_path: local,
-                                            });
-                                        }
-                                        Err(e) => ctx_error = Some(e),
-                                    }
+                                    ctx_download = true;
                                     ui.close();
                                 }
                                 if ui.button("Select for Rename").clicked() {
@@ -659,19 +747,58 @@ impl SftpPanelState {
         }
         if let Some(name) = select_name {
             self.rename_input = name.clone();
-            self.selected = Some(name);
+            let (ctrl, shift) = click_mods.unwrap_or((false, false));
+            self.click_select(&name, ctrl, shift, &visible_names);
+            self.selected = if self.selected_many.contains(&name) {
+                Some(name)
+            } else {
+                self.selected_many.iter().next().cloned()
+            };
             self.confirm_delete = None;
         }
         if let Some(target) = ctx_delete {
             self.confirm_delete = Some(target);
         }
-        if let Some(e) = ctx_error {
-            self.error = Some(e);
-        }
         if let Some(dir) = nav_dir {
             action = Some(SftpAction::Navigate(dir));
-        } else if let Some(act) = ctx_action {
-            action = Some(act);
+        }
+        if ctx_download && action.is_none() {
+            action = self.download_selection_action();
+        }
+        // Drag-and-drop: local files and folders dropped onto the panel are uploaded into
+        // the current remote directory.
+        let dropped: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            if connected && self.transfer.is_none() {
+                let remote_dir = self.current_path.clone();
+                action = Some(SftpAction::Transfer(
+                    dropped
+                        .into_iter()
+                        .map(|local| TransferRoot::Upload {
+                            local,
+                            remote_dir: remote_dir.clone(),
+                        })
+                        .collect(),
+                ));
+            } else if self.transfer.is_some() {
+                self.error = Some(
+                    "Wait for the current transfer to finish before dropping more files".into(),
+                );
+            }
+        } else if connected && ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.painter().rect_stroke(
+                allotted_hint(ui),
+                4.0,
+                egui::Stroke::new(2.0, Color32::from_rgb(110, 170, 240)),
+                egui::StrokeKind::Inside,
+            );
         }
         action
     }
@@ -1007,5 +1134,61 @@ mod tests {
                 "expected rejection: {bad:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn names() -> Vec<String> {
+        ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn clicks_build_multi_selection_with_ctrl_and_shift() {
+        let mut st = SftpPanelState::default();
+        let v = names();
+        st.click_select("b", false, false, &v);
+        assert_eq!(st.selected_many.iter().cloned().collect::<Vec<_>>(), ["b"]);
+        st.click_select("d", true, false, &v);
+        assert_eq!(
+            st.selected_many.iter().cloned().collect::<Vec<_>>(),
+            ["b", "d"]
+        );
+        st.click_select("d", true, false, &v);
+        assert_eq!(st.selected_many.iter().cloned().collect::<Vec<_>>(), ["b"]);
+        st.click_select("a", false, false, &v);
+        st.click_select("c", false, true, &v);
+        assert_eq!(
+            st.selected_many.iter().cloned().collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+    }
+
+    #[test]
+    fn download_selection_refuses_unsafe_names_and_includes_folders() {
+        let mut st = SftpPanelState {
+            current_path: "/".into(),
+            download_local_input: "/tmp/dl".into(),
+            ..Default::default()
+        };
+        st.selected_many.insert("folder".into());
+        st.selected_many.insert("file.txt".into());
+        match st.download_selection_action() {
+            Some(SftpAction::Transfer(roots)) => {
+                assert_eq!(roots.len(), 2);
+                assert!(
+                    roots.contains(&vaultcrt_net::sftp::transfer::TransferRoot::Download {
+                        remote: "/folder".into(),
+                        local_dir: PathBuf::from("/tmp/dl"),
+                    })
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        st.selected_many.insert("C:".into());
+        assert!(st.download_selection_action().is_none());
+        assert!(st.error.is_some());
     }
 }

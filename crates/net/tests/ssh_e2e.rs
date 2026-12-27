@@ -71,7 +71,13 @@ impl TestSftpHandler {
     fn attrs_for(meta: &std::fs::Metadata) -> FileAttributes {
         let mut a = FileAttributes::empty();
         a.size = Some(meta.len());
-        let perm = if meta.is_dir() { 0o040755 } else { 0o100644 };
+        let perm = if meta.file_type().is_symlink() {
+            0o120777
+        } else if meta.is_dir() {
+            0o040755
+        } else {
+            0o100644
+        };
         a.permissions = Some(perm);
         a
     }
@@ -1786,4 +1792,323 @@ async fn with_agent_env(forward: bool) -> Option<bool> {
     let _ = agent.kill();
     let _ = agent.wait();
     result
+}
+
+// ----- Queued SFTP transfers (progress, cancel, recursion, overwrite prompts) -----
+
+use vaultcrt_net::sftp::transfer::{
+    OverwriteDecision, SharedTransfer, TransferControl, TransferRoot, run_transfers,
+};
+
+async fn connect_sftp(
+    addr: SocketAddr,
+    kh: PathBuf,
+) -> (SshClient, Arc<russh_sftp::client::SftpSession>) {
+    let client = SshClient::connect(&base_params(addr, kh, None))
+        .await
+        .expect("SSH connect");
+    let sftp = client.open_sftp().await.expect("open SFTP");
+    (client, sftp)
+}
+
+fn write_tree(root: &std::path::Path) {
+    std::fs::create_dir_all(root.join("tree/sub/deep")).unwrap();
+    std::fs::write(root.join("tree/a.txt"), b"aaaa").unwrap();
+    std::fs::write(root.join("tree/sub/b.txt"), vec![b'b'; 200_000]).unwrap();
+    std::fs::write(root.join("tree/sub/deep/c.txt"), b"cc").unwrap();
+}
+
+#[tokio::test]
+async fn queued_upload_and_download_recurse_and_report_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sftp_root = tmp.path().join("remote_root");
+    std::fs::create_dir_all(&sftp_root).unwrap();
+    let (addr, server_task) = start_test_ssh_server(sftp_root.clone()).await;
+    let (client, sftp) = connect_sftp(addr, tmp.path().join("known_hosts")).await;
+
+    let src = tmp.path().join("src");
+    write_tree(&src);
+    std::fs::write(src.join("single.txt"), b"single").unwrap();
+    let control = TransferControl::new();
+    let summary = run_transfers(
+        &sftp,
+        vec![
+            TransferRoot::Upload {
+                local: src.join("tree"),
+                remote_dir: "/".into(),
+            },
+            TransferRoot::Upload {
+                local: src.join("single.txt"),
+                remote_dir: "/".into(),
+            },
+        ],
+        &control,
+    )
+    .await;
+    assert_eq!(summary.uploaded, 4, "{summary:?}");
+    assert!(!summary.cancelled);
+    let p = control.progress();
+    assert!(p.finished);
+    assert_eq!(p.bytes_total, 4 + 200_000 + 2 + 6);
+    assert_eq!(p.bytes_done, p.bytes_total);
+    assert_eq!(p.files_done, 4);
+    assert_eq!(
+        std::fs::read(sftp_root.join("tree/sub/deep/c.txt")).unwrap(),
+        b"cc"
+    );
+    assert_eq!(
+        std::fs::read(sftp_root.join("single.txt")).unwrap(),
+        b"single"
+    );
+
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let control = TransferControl::new();
+    let summary = run_transfers(
+        &sftp,
+        vec![TransferRoot::Download {
+            remote: "/tree".into(),
+            local_dir: dst.clone(),
+        }],
+        &control,
+    )
+    .await;
+    assert_eq!(summary.downloaded, 3, "{summary:?}");
+    assert_eq!(
+        std::fs::read(dst.join("tree/sub/b.txt")).unwrap(),
+        vec![b'b'; 200_000]
+    );
+    assert_eq!(
+        std::fs::read(dst.join("tree/sub/deep/c.txt")).unwrap(),
+        b"cc"
+    );
+    let p = control.progress();
+    assert_eq!(p.bytes_done, 200_006);
+    assert_eq!(p.files_total, 3);
+
+    let _ = client.disconnect().await;
+    server_task.abort();
+}
+
+async fn wait_for_prompt_after(
+    control: &SharedTransfer,
+    previous: Option<&str>,
+) -> vaultcrt_net::sftp::transfer::OverwritePrompt {
+    for _ in 0..500 {
+        if let Some(p) = control.pending_prompt()
+            && previous != Some(p.destination.as_str())
+        {
+            return p;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no overwrite prompt appeared");
+}
+
+#[tokio::test]
+async fn overwrite_prompt_skip_overwrite_and_apply_to_all() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sftp_root = tmp.path().join("remote_root");
+    std::fs::create_dir_all(&sftp_root).unwrap();
+    let (addr, server_task) = start_test_ssh_server(sftp_root.clone()).await;
+    let (client, sftp) = connect_sftp(addr, tmp.path().join("known_hosts")).await;
+
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    for n in ["x.txt", "y.txt", "z.txt"] {
+        std::fs::write(src.join(n), format!("new {n}")).unwrap();
+        std::fs::write(sftp_root.join(n), format!("old {n}")).unwrap();
+    }
+    let control = TransferControl::new();
+    let task = {
+        let (sftp, control) = (sftp.clone(), control.clone());
+        let roots = ["x.txt", "y.txt", "z.txt"]
+            .iter()
+            .map(|n| TransferRoot::Upload {
+                local: src.join(n),
+                remote_dir: "/".into(),
+            })
+            .collect();
+        tokio::spawn(async move { run_transfers(&sftp, roots, &control).await })
+    };
+    let prompt = wait_for_prompt_after(&control, None).await;
+    assert!(prompt.destination.ends_with("x.txt"), "{prompt:?}");
+    control.answer(OverwriteDecision::Skip, false);
+    let prompt = wait_for_prompt_after(&control, Some("/x.txt")).await;
+    assert!(prompt.destination.ends_with("y.txt"), "{prompt:?}");
+    // Overwrite y and z without asking again.
+    control.answer(OverwriteDecision::Overwrite, true);
+    let summary = task.await.unwrap();
+    assert_eq!(summary.uploaded, 2, "{summary:?}");
+    assert_eq!(summary.skipped, 1, "{summary:?}");
+    assert_eq!(
+        std::fs::read(sftp_root.join("x.txt")).unwrap(),
+        b"old x.txt"
+    );
+    assert_eq!(
+        std::fs::read(sftp_root.join("y.txt")).unwrap(),
+        b"new y.txt"
+    );
+    assert_eq!(
+        std::fs::read(sftp_root.join("z.txt")).unwrap(),
+        b"new z.txt"
+    );
+    // No temporary partial files left behind.
+    for e in std::fs::read_dir(&sftp_root).unwrap() {
+        let name = e.unwrap().file_name().to_string_lossy().to_string();
+        assert!(!name.contains("vaultcrt-part"), "{name}");
+    }
+
+    // Download overwrite: cancel from the prompt stops the queue and keeps originals.
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(dst.join("y.txt"), b"local y").unwrap();
+    let control = TransferControl::new();
+    let task = {
+        let (sftp, control, dst) = (sftp.clone(), control.clone(), dst.clone());
+        tokio::spawn(async move {
+            run_transfers(
+                &sftp,
+                vec![TransferRoot::Download {
+                    remote: "/y.txt".into(),
+                    local_dir: dst,
+                }],
+                &control,
+            )
+            .await
+        })
+    };
+    wait_for_prompt_after(&control, None).await;
+    control.answer(OverwriteDecision::Cancel, false);
+    let summary = task.await.unwrap();
+    assert!(summary.cancelled, "{summary:?}");
+    assert_eq!(std::fs::read(dst.join("y.txt")).unwrap(), b"local y");
+
+    let _ = client.disconnect().await;
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn cancel_stops_queue_and_removes_partial_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sftp_root = tmp.path().join("remote_root");
+    std::fs::create_dir_all(&sftp_root).unwrap();
+    let (addr, server_task) = start_test_ssh_server(sftp_root.clone()).await;
+    let (client, sftp) = connect_sftp(addr, tmp.path().join("known_hosts")).await;
+
+    let src = tmp.path().join("big.bin");
+    std::fs::write(&src, vec![7u8; 64 * 1024 * 1024]).unwrap();
+    std::fs::write(sftp_root.join("big.bin"), b"original").unwrap();
+    let control = TransferControl::new();
+    let task = {
+        let (sftp, control, src) = (sftp.clone(), control.clone(), src.clone());
+        tokio::spawn(async move {
+            run_transfers(
+                &sftp,
+                vec![TransferRoot::Upload {
+                    local: src,
+                    remote_dir: "/".into(),
+                }],
+                &control,
+            )
+            .await
+        })
+    };
+    // Existing destination: approve overwrite, then cancel mid-transfer.
+    wait_for_prompt_after(&control, None).await;
+    control.answer(OverwriteDecision::Overwrite, false);
+    for _ in 0..1000 {
+        if control.progress().bytes_done > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    control.cancel();
+    let summary = task.await.unwrap();
+    assert!(summary.cancelled, "{summary:?}");
+    assert_eq!(
+        std::fs::read(sftp_root.join("big.bin")).unwrap(),
+        b"original"
+    );
+    for e in std::fs::read_dir(&sftp_root).unwrap() {
+        let name = e.unwrap().file_name().to_string_lossy().to_string();
+        assert!(!name.contains("vaultcrt-part"), "partial left: {name}");
+    }
+
+    let _ = client.disconnect().await;
+    server_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recursive_transfers_skip_symlinks_and_never_write_through_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sftp_root = tmp.path().join("remote_root");
+    std::fs::create_dir_all(&sftp_root).unwrap();
+    let (addr, server_task) = start_test_ssh_server(sftp_root.clone()).await;
+    let (client, sftp) = connect_sftp(addr, tmp.path().join("known_hosts")).await;
+
+    // Upload: a folder containing a symlink to a file and to a folder.
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(src.join("d/inner")).unwrap();
+    std::fs::write(src.join("d/ok.txt"), b"ok").unwrap();
+    std::fs::write(src.join("outside.txt"), b"outside").unwrap();
+    std::os::unix::fs::symlink(src.join("outside.txt"), src.join("d/link.txt")).unwrap();
+    std::os::unix::fs::symlink(src.join("d/inner"), src.join("d/linkdir")).unwrap();
+    let control = TransferControl::new();
+    let summary = run_transfers(
+        &sftp,
+        vec![TransferRoot::Upload {
+            local: src.join("d"),
+            remote_dir: "/".into(),
+        }],
+        &control,
+    )
+    .await;
+    assert_eq!(summary.uploaded, 1, "{summary:?}");
+    assert!(summary.notes.iter().any(|n| n.contains("Skipped symlink")));
+    assert!(!sftp_root.join("d/link.txt").exists());
+    assert!(!sftp_root.join("d/linkdir").exists());
+
+    // Download: remote symlinks are skipped; a local symlink at the destination is replaced
+    // itself rather than written through.
+    std::os::unix::fs::symlink(sftp_root.join("d/ok.txt"), sftp_root.join("d/rlink")).unwrap();
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(dst.join("d")).unwrap();
+    let victim = tmp.path().join("victim.txt");
+    std::fs::write(&victim, b"victim").unwrap();
+    std::os::unix::fs::symlink(&victim, dst.join("d/ok.txt")).unwrap();
+    let control = TransferControl::new();
+    let task = {
+        let (sftp, control, dst) = (sftp.clone(), control.clone(), dst.clone());
+        tokio::spawn(async move {
+            run_transfers(
+                &sftp,
+                vec![TransferRoot::Download {
+                    remote: "/d".into(),
+                    local_dir: dst,
+                }],
+                &control,
+            )
+            .await
+        })
+    };
+    wait_for_prompt_after(&control, None).await;
+    control.answer(OverwriteDecision::Overwrite, true);
+    let summary = task.await.unwrap();
+    assert_eq!(summary.downloaded, 1, "{summary:?}");
+    assert!(summary.notes.iter().any(|n| n.contains("Skipped symlink")));
+    assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+    assert!(
+        !dst.join("d/ok.txt")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read(dst.join("d/ok.txt")).unwrap(), b"ok");
+    assert!(!dst.join("d/rlink").exists());
+
+    let _ = client.disconnect().await;
+    server_task.abort();
 }

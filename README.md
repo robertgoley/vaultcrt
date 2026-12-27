@@ -132,6 +132,14 @@ Keyboard-interactive login: sessions whose authentication method is **Keyboard-I
 
 **Options -> Host Key Manager...** lists the entries in VaultCRT's own `known_hosts` (marker such as `@cert-authority` or `@revoked`, host patterns, key type, SHA-256 fingerprint). **Remove** deletes an entry after confirmation, rewriting the file atomically with `0600` permissions on Unix. **Add CA** appends an `@cert-authority <host pattern> <key type> <base64 key>` line after validating the host pattern and the CA public key. Entries from `~/.ssh/known_hosts` are shown read-only.
 
+SFTP transfers (SFTP panel):
+
+- The **Upload** field accepts a local file or folder (folders are uploaded recursively), and local files and folders can be dropped onto the SFTP panel to upload them into the current remote directory. Click, Ctrl+click, and Shift+click select several remote entries; **Download** (or the right-click **Download**) downloads every selected file or folder recursively into the **Download to** folder.
+- Transfers run as a queue with a progress bar showing bytes transferred, total bytes, and files completed, plus a **Cancel** button that stops the current file and the rest of the queue.
+- Each file is written to a hidden temporary sibling named `.NAME.vaultcrt-part-XXXXXXXXXXXX` (12 random hex digits) in the destination folder, locally or on the server, and moved into place only when complete. Cancelling or a failed transfer removes the temporary file, and an existing destination file is left unchanged until the new copy is complete. A temporary file can remain only if VaultCRT or the connection is killed mid-transfer.
+- If a destination file already exists, the panel asks **Overwrite**, **Skip**, or **Cancel**, with an **Apply to all** checkbox for the rest of the queue.
+- Symbolic links are not followed during recursive transfers: they are skipped and reported in the status line. Folder recursion stops at 32 levels. Every downloaded entry, including entries inside folders, must be a single safe file name (`safe_local_download_path`); names containing path separators, `..`, or a Windows drive prefix are refused. Windows OpenSSH drive roots (`C:`, `D:`, ...) can still be browsed from the virtual root `/`, but a drive root itself is not downloaded as a folder because `C:` is not a safe local folder name.
+
 ### SSH host key verification
 
 VaultCRT verifies SSH host keys against its own `known_hosts` file in the config directory and against your `~/.ssh/known_hosts` (read-only). Both raw host keys and OpenSSH host certificates are supported.
