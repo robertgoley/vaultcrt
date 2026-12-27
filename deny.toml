@@ -1,0 +1,85 @@
+# cargo-deny configuration for VaultCRT (https://embarkstudios.github.io/cargo-deny/)
+#
+# Run locally:  cargo deny check advisories licenses bans sources
+# CI runs the same command on pushes to main, pull requests, and daily
+# (see .github/workflows/audit.yml).
+#
+# Policy summary:
+# - advisories: vulnerabilities and yanked crates fail; unmaintained crates are
+#   reported by cargo audit (see [advisories] below).
+# - licenses: only licenses compatible with distributing an MIT binary are allowed.
+# - bans: duplicate crate versions warn.
+# - sources: crates.io only (the workspace uses no git dependencies).
+
+[graph]
+# Only the two platforms VaultCRT supports.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+# Include optional dependencies (for example the mcp-test inspection crates) so
+# the check covers everything in Cargo.lock, like cargo audit does.
+all-features = true
+
+[advisories]
+# Vulnerability advisories always fail the check.
+# Yanked crate versions fail the check.
+yanked = "deny"
+# Unmaintained crates: cargo-deny has no "warn" level for this lint. The
+# default "workspace" only fails for unmaintained direct dependencies of the
+# workspace; transitive ones (all four current findings) are not errors.
+# `cargo audit` in CI reports every unmaintained crate as a warning.
+unmaintained = "workspace"
+ignore = [
+    # RUSTSEC-2026-0724 (zbus 5.19.0, medium, CVSS 5.5, denial of service):
+    # a D-Bus message with an unknown header field stops zbus reading from the
+    # bus. Linux only (zbus is not built for Windows). It reaches VaultCRT
+    # through eframe -> egui-winit -> accesskit_winit -> accesskit_unix (AT-SPI
+    # accessibility) and through keyring -> secret-service (Linux keychain).
+    # The fix is zbus >= 6.9.0, a new major version; every dependent requires
+    # zbus ^5, and eframe 0.38.1 and keyring 4.2.0 are the latest stable
+    # releases, so no semver-compatible update fixes it. Ignored for now so CI
+    # can pass; Robert to decide whether to keep the ignore, wait for upstream,
+    # or take a different route.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 DoS; fix is zbus >= 6.9.0 (major bump), blocked by accesskit_unix/atspi/secret-service requiring zbus ^5; pending Robert's decision" },
+]
+
+[licenses]
+# Permissive licenses compatible with distributing an MIT-licensed binary.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    # Weak, file-level copyleft: allowed for unmodified use as a dependency.
+    "MPL-2.0",
+    # Font licenses on the fonts bundled by epaint_default_fonts (egui default
+    # fonts). Both permit bundling the fonts with software.
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+# GPL-2.0-only and LGPL-2.1-or-later are deliberately NOT allowed. They appear
+# only as alternatives in dual/triple-licensed crates (self_cell:
+# "Apache-2.0 OR GPL-2.0-only"; r-efi: "MIT OR Apache-2.0 OR LGPL-2.1-or-later"),
+# which pass through their permissive option. If a crate ever requires GPL or
+# LGPL outright, the check fails so it can be reviewed.
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# No git dependencies are used. List any future git source here explicitly.
+allow-git = []

@@ -66,6 +66,18 @@ scripts/wayland-test.sh
 
 Requires `sway`, `wl-clipboard`, `wtype`, and Mesa software rendering (`LIBGL_ALWAYS_SOFTWARE=1`). The script keeps a virtual keyboard connected so the headless seat retains keyboard capability for Wayland clipboard binding.
 
+### Dependency audit (advisories and licenses)
+
+CI runs these checks on pushes to `main`, on pull requests, and daily (`.github/workflows/audit.yml`). To run them locally:
+
+```sh
+cargo install cargo-audit cargo-deny --locked
+cargo deny check advisories licenses bans sources
+cargo audit
+```
+
+`cargo deny` uses [`deny.toml`](deny.toml): vulnerabilities and yanked crates fail the check, duplicate crate versions warn, only licenses compatible with distributing an MIT binary are allowed, and dependencies must come from crates.io. `cargo audit` reports RustSec advisories and lists unmaintained crates as warnings. Accepted exceptions are listed with their reasons in `deny.toml` (`[advisories] ignore`) and [`.cargo/audit.toml`](.cargo/audit.toml); keep the two lists in sync.
+
 ## Configuration, Stored Files & Filename Patterns
 
 ### Config directory
