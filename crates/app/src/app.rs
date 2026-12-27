@@ -147,6 +147,8 @@ struct SessionTab {
     bell_marker: bool,
     /// Until when the active terminal shows the bell flash.
     bell_flash_until: Option<std::time::Instant>,
+    /// Last user input sent to this tab (anti-idle timer).
+    last_user_input: std::time::Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +172,43 @@ fn bell_alert(
         BellAlert::Flash
     } else {
         BellAlert::Mark
+    }
+}
+
+/// Anti-idle decision for a Telnet / Raw TCP tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AntiIdleAction {
+    /// Not applicable or not due; `check_in` is when to look again, if ever.
+    Wait(Option<std::time::Duration>),
+    Send,
+}
+
+/// Whether an anti-idle string should be sent now.
+///
+/// Only Telnet and Raw TCP sessions with anti-idle enabled, a non-zero interval, a non-empty
+/// string, and a live connection qualify. The string is sent once the session has had no user
+/// input for `interval_secs`, and again after each further idle interval.
+pub fn anti_idle_action(
+    protocol: ProtocolKind,
+    enabled: bool,
+    interval_secs: u64,
+    string_empty: bool,
+    connected: bool,
+    idle: std::time::Duration,
+) -> AntiIdleAction {
+    if !enabled
+        || interval_secs == 0
+        || string_empty
+        || !connected
+        || !matches!(protocol, ProtocolKind::Telnet | ProtocolKind::Raw)
+    {
+        return AntiIdleAction::Wait(None);
+    }
+    let interval = std::time::Duration::from_secs(interval_secs);
+    if idle >= interval {
+        AntiIdleAction::Send
+    } else {
+        AntiIdleAction::Wait(Some(interval - idle))
     }
 }
 
@@ -1332,6 +1371,7 @@ impl VaultCRTApp {
                 bell_seen: None,
                 bell_marker: false,
                 bell_flash_until: None,
+                last_user_input: std::time::Instant::now(),
             },
         );
         self.dock_state.push_to_focused_leaf(id);
@@ -1992,6 +2032,48 @@ impl VaultCRTApp {
         }
     }
 
+    /// Sends anti-idle strings on idle Telnet / Raw TCP sessions.
+    fn poll_anti_idle(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        let mut next_check: Option<std::time::Duration> = None;
+        for tab in self.tabs.values_mut() {
+            let Some(spec) = tab.connect_spec.as_ref() else {
+                continue;
+            };
+            let cfg = &spec.cfg;
+            let (enabled, interval, empty) = (
+                cfg.anti_idle,
+                cfg.anti_idle_interval_secs,
+                cfg.anti_idle_string.is_empty(),
+            );
+            let idle = now.saturating_duration_since(tab.last_user_input);
+            match anti_idle_action(
+                tab.protocol,
+                enabled,
+                interval,
+                empty,
+                tab.transport.is_connected(),
+                idle,
+            ) {
+                AntiIdleAction::Send => {
+                    // Telnet transports double IAC (0xFF) bytes per RFC 854.
+                    let bytes = vaultcrt_core::buttons::parse_send_escapes(&cfg.anti_idle_string);
+                    let _ = tab.transport.send_bytes(&bytes);
+                    tab.last_user_input = now;
+                    let wait = std::time::Duration::from_secs(interval);
+                    next_check = Some(next_check.map_or(wait, |n| n.min(wait)));
+                }
+                AntiIdleAction::Wait(Some(wait)) => {
+                    next_check = Some(next_check.map_or(wait, |n| n.min(wait)));
+                }
+                AntiIdleAction::Wait(None) => {}
+            }
+        }
+        if let Some(wait) = next_check {
+            ctx.request_repaint_after(wait.max(std::time::Duration::from_millis(250)));
+        }
+    }
+
     /// Detects new terminal bells. A bell on the active tab starts a brief flash; a bell on a
     /// background tab marks its title until the tab is focused.
     fn poll_bells(&mut self, ctx: &egui::Context) {
@@ -2252,6 +2334,9 @@ impl VaultCRTApp {
                 // markers, and control-character sanitizing in bracketed mode.
                 let bytes = vaultcrt_term::input::encode_paste(&text, bracketed);
                 let _ = tab.transport.send_bytes(&bytes);
+            }
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                tab.last_user_input = std::time::Instant::now();
             }
             self.pending_paste = None;
         } else if cancel {
@@ -3309,14 +3394,17 @@ impl VaultCRTApp {
             self.start_tab_logging(id);
         }
     }
-    fn send_to_targets(&self, bytes: &[u8], broadcast: bool) {
+    fn send_to_targets(&mut self, bytes: &[u8], broadcast: bool) {
+        let now = std::time::Instant::now();
         if broadcast {
-            for tab in self.tabs.values() {
+            for tab in self.tabs.values_mut() {
+                tab.last_user_input = now;
                 let _ = tab.transport.send_bytes(bytes);
             }
         } else if let Some(active) = self.active_tab
-            && let Some(tab) = self.tabs.get(&active)
+            && let Some(tab) = self.tabs.get_mut(&active)
         {
+            tab.last_user_input = now;
             let _ = tab.transport.send_bytes(bytes);
         }
     }
@@ -4155,6 +4243,7 @@ impl TabViewer for TermTabViewer<'_> {
             self.registry.set_active(*tab_id);
         }
         if !resp.input.is_empty() {
+            tab.last_user_input = std::time::Instant::now();
             let _ = tab.transport.send_bytes(&resp.input);
         }
         if let Some(paste) = resp.pending_paste {
@@ -4340,6 +4429,7 @@ impl eframe::App for VaultCRTApp {
         self.poll_events();
         self.poll_vault_auto_lock(ui.ctx());
         self.poll_bells(ui.ctx());
+        self.poll_anti_idle(ui.ctx());
         self.poll_osc52_clipboard(ui.ctx());
         let mut button_event: Option<ButtonBarEvent> = None;
 
@@ -4444,8 +4534,10 @@ impl eframe::App for VaultCRTApp {
                     self.send_to_targets(&bytes, false);
                 }
                 Some(crate::command_manager::CommandManagerAction::SendAll(bytes)) => {
-                    for tab in self.tabs.values() {
+                    let now = std::time::Instant::now();
+                    for tab in self.tabs.values_mut() {
                         if tab.transport.is_connected() {
+                            tab.last_user_input = now;
                             let _ = tab.transport.send_bytes(&bytes);
                         }
                     }
@@ -4891,5 +4983,59 @@ mod bell_alert_tests {
         // Disabled alerts never flash or mark.
         assert_eq!(bell_alert(Some(t0), None, true, false), BellAlert::None);
         assert_eq!(bell_alert(Some(t0), None, false, false), BellAlert::None);
+    }
+}
+
+#[cfg(test)]
+mod anti_idle_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn anti_idle_sends_only_for_idle_connected_telnet_or_raw() {
+        let idle = Duration::from_secs(60);
+        assert_eq!(
+            anti_idle_action(ProtocolKind::Telnet, true, 60, false, true, idle),
+            AntiIdleAction::Send
+        );
+        assert_eq!(
+            anti_idle_action(ProtocolKind::Raw, true, 60, false, true, idle),
+            AntiIdleAction::Send
+        );
+        // Not yet idle: wait for the remainder.
+        assert_eq!(
+            anti_idle_action(
+                ProtocolKind::Telnet,
+                true,
+                60,
+                false,
+                true,
+                Duration::from_secs(20)
+            ),
+            AntiIdleAction::Wait(Some(Duration::from_secs(40)))
+        );
+        for (proto, enabled, interval, empty, connected) in [
+            (ProtocolKind::Ssh2, true, 60, false, true),
+            (ProtocolKind::Telnet, false, 60, false, true),
+            (ProtocolKind::Telnet, true, 0, false, true),
+            (ProtocolKind::Telnet, true, 60, true, true),
+            (ProtocolKind::Raw, true, 60, false, false),
+        ] {
+            assert_eq!(
+                anti_idle_action(proto, enabled, interval, empty, connected, idle),
+                AntiIdleAction::Wait(None),
+                "{proto:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn anti_idle_string_escapes_are_decoded_and_telnet_iac_is_doubled() {
+        let bytes = vaultcrt_core::buttons::parse_send_escapes(r"\r\xff");
+        assert_eq!(bytes, vec![b'\r', 0xff]);
+        assert_eq!(
+            vaultcrt_net::telnet::TelnetCodec::escape_outgoing(&bytes),
+            vec![b'\r', 0xff, 0xff]
+        );
     }
 }

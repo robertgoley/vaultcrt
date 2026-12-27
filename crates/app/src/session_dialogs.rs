@@ -80,6 +80,12 @@ pub struct SessionForm {
     pub auto_reconnect_max_attempts: String,
     /// Forward the local SSH agent to the destination (None = inherit).
     pub forward_agent: Option<bool>,
+    /// Anti-idle for Telnet / Raw TCP (None = inherit).
+    pub anti_idle: Option<bool>,
+    /// Anti-idle interval seconds (empty = inherit).
+    pub anti_idle_interval_secs: String,
+    /// Anti-idle string (empty = inherit).
+    pub anti_idle_string: String,
 }
 
 /// Editable row of the session dialog's Port Forwarding list (ports kept as text while typing).
@@ -358,6 +364,9 @@ impl Default for SessionForm {
             auto_reconnect: None,
             auto_reconnect_max_attempts: String::new(),
             forward_agent: None,
+            anti_idle: None,
+            anti_idle_interval_secs: String::new(),
+            anti_idle_string: String::new(),
         }
     }
 }
@@ -436,6 +445,12 @@ impl SessionForm {
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
             forward_agent: o.forward_agent,
+            anti_idle: o.anti_idle,
+            anti_idle_interval_secs: o
+                .anti_idle_interval_secs
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            anti_idle_string: o.anti_idle_string.clone().unwrap_or_default(),
         }
     }
 
@@ -536,6 +551,10 @@ impl SessionForm {
         o.auto_reconnect = self.auto_reconnect;
         o.auto_reconnect_max_attempts = self.auto_reconnect_max_attempts.trim().parse::<u32>().ok();
         o.forward_agent = self.forward_agent;
+        o.anti_idle = self.anti_idle;
+        o.anti_idle_interval_secs = self.anti_idle_interval_secs.trim().parse::<u64>().ok();
+        o.anti_idle_string =
+            (!self.anti_idle_string.is_empty()).then(|| self.anti_idle_string.clone());
         Ok((name, o))
     }
 }
@@ -1010,6 +1029,33 @@ fn session_form_ui(
                     )
                     .small()
                     .color(egui::Color32::from_rgb(220, 160, 60)),
+                );
+            });
+            ui.end_row();
+
+            ui.label("Anti-idle (Telnet / Raw TCP):");
+            ui.vertical(|ui| {
+                tristate_bool(ui, "sf_anti_idle", "Send anti-idle string", &mut form.anti_idle);
+                ui.horizontal(|ui| {
+                    ui.label("Interval (s):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.anti_idle_interval_secs)
+                            .hint_text("inherit (60)")
+                            .desired_width(80.0),
+                    );
+                    ui.label("String:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.anti_idle_string)
+                            .hint_text(r"inherit / e.g. \r")
+                            .desired_width(160.0),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new(
+                        r"Off by default. When on, the string is sent after this many seconds without user input, and again after each further idle interval. Escapes (\r, \n, \t, \xHH, \\) are decoded. The string is stored in plain text in sessions.toml; do not use a secret.",
+                    )
+                    .small()
+                    .weak(),
                 );
             });
             ui.end_row();

@@ -785,6 +785,25 @@ pub struct SessionConfig {
     /// Default false.
     #[serde(default)]
     pub forward_agent: bool,
+    /// Send an anti-idle string on Telnet and Raw TCP sessions after a period without user
+    /// input. Default false. Ignored for other protocols.
+    #[serde(default)]
+    pub anti_idle: bool,
+    /// Seconds without user input before the anti-idle string is sent (and between repeats
+    /// while idle). Default 60.
+    #[serde(default = "default_anti_idle_interval_secs")]
+    pub anti_idle_interval_secs: u64,
+    /// Anti-idle string, with Button Bar send-string escapes (`\r`, `\n`, `\xHH`, ...).
+    /// Stored in plain text in `sessions.toml`; it must not be a secret. Default empty.
+    #[serde(default)]
+    pub anti_idle_string: String,
+}
+
+/// Default anti-idle interval in seconds.
+pub const DEFAULT_ANTI_IDLE_INTERVAL_SECS: u64 = 60;
+
+fn default_anti_idle_interval_secs() -> u64 {
+    DEFAULT_ANTI_IDLE_INTERVAL_SECS
 }
 
 /// Default SSH connect timeout in seconds.
@@ -832,6 +851,9 @@ impl Default for SessionConfig {
             auto_reconnect: false,
             auto_reconnect_max_attempts: DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS,
             forward_agent: false,
+            anti_idle: false,
+            anti_idle_interval_secs: DEFAULT_ANTI_IDLE_INTERVAL_SECS,
+            anti_idle_string: String::new(),
         }
     }
 }
@@ -913,6 +935,15 @@ pub struct SessionOverride {
     /// Agent forwarding override; None inherits.
     #[serde(default)]
     pub forward_agent: Option<bool>,
+    /// Anti-idle override; None inherits.
+    #[serde(default)]
+    pub anti_idle: Option<bool>,
+    /// Anti-idle interval override (seconds); None inherits.
+    #[serde(default)]
+    pub anti_idle_interval_secs: Option<u64>,
+    /// Anti-idle string override; None inherits.
+    #[serde(default)]
+    pub anti_idle_string: Option<String>,
 }
 
 impl SessionOverride {
@@ -1013,6 +1044,15 @@ impl SessionOverride {
         }
         if let Some(v) = self.forward_agent {
             base.forward_agent = v;
+        }
+        if let Some(v) = self.anti_idle {
+            base.anti_idle = v;
+        }
+        if let Some(v) = self.anti_idle_interval_secs {
+            base.anti_idle_interval_secs = v;
+        }
+        if let Some(ref v) = self.anti_idle_string {
+            base.anti_idle_string = v.clone();
         }
         base
     }
@@ -3367,5 +3407,39 @@ mod bell_pref_tests {
         assert!(legacy.bell_alerts);
         let off: AppPreferences = toml::from_str("bell_alerts = false").unwrap();
         assert!(!off.bell_alerts);
+    }
+}
+
+#[cfg(test)]
+mod anti_idle_config_tests {
+    use super::*;
+
+    #[test]
+    fn anti_idle_defaults_inherits_and_round_trips() {
+        let d = SessionConfig::default();
+        assert!(!d.anti_idle);
+        assert_eq!(d.anti_idle_interval_secs, 60);
+        assert!(d.anti_idle_string.is_empty());
+        let folder = SessionOverride {
+            anti_idle: Some(true),
+            anti_idle_interval_secs: Some(30),
+            anti_idle_string: Some(r"\r".into()),
+            ..Default::default()
+        };
+        let merged = folder.apply_onto(SessionConfig::default());
+        assert!(merged.anti_idle);
+        assert_eq!(merged.anti_idle_interval_secs, 30);
+        assert_eq!(merged.anti_idle_string, r"\r");
+        let session = SessionOverride {
+            anti_idle: Some(false),
+            ..Default::default()
+        };
+        let merged = session.apply_onto(merged);
+        assert!(!merged.anti_idle);
+        assert_eq!(merged.anti_idle_interval_secs, 30);
+        let text = toml::to_string(&merged).unwrap();
+        assert!(text.contains("anti_idle_interval_secs = 30"));
+        let back: SessionConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.anti_idle_string, r"\r");
     }
 }

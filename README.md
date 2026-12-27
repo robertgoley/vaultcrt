@@ -148,6 +148,13 @@ Terminal bell alerts (Options -> Global Options -> General -> Terminal bell; sto
 
 - `bell_alerts` (default `true`): when a program rings the terminal bell (BEL) in the active terminal, the terminal flashes briefly (about 300 ms). A bell in a background tab adds a `●` marker to that tab's title, which clears when the tab becomes active. Set `false` to ignore bells visually. Bell alerts do not play a sound, and VaultCRT does not keep repainting while idle after a flash ends.
 
+Anti-idle for Telnet and Raw TCP (Session Properties -> Anti-idle (Telnet / Raw TCP); inheritable `Default → folder → session`):
+
+- `anti_idle` (default `false`): when `true`, a Telnet or Raw TCP session sends `anti_idle_string` after `anti_idle_interval_secs` seconds without user input, and again after each further idle interval. Any user input (typing, paste, Button Bar, Command Window) restarts the timer. Nothing is sent after the session ends or disconnects. The setting has no effect on SSH or local shell sessions.
+- `anti_idle_interval_secs` (default `60`): idle time in seconds before the string is sent. `0` disables sending.
+- `anti_idle_string` (default empty): the string to send. Button Bar send-string escapes are decoded (`\r`, `\n`, `\t`, `\e`, `\0`, `\\`, `\xHH`). On Telnet, literal `0xFF` (IAC) bytes are doubled per RFC 854. An empty string sends nothing.
+- `anti_idle_string` is stored in plain text in `sessions.toml`. Do not put a password or other secret in it.
+
 ### SSH host key verification
 
 VaultCRT verifies SSH host keys against its own `known_hosts` file in the config directory and against your `~/.ssh/known_hosts` (read-only). Both raw host keys and OpenSSH host certificates are supported.
