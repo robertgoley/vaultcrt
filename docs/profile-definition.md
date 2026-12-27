@@ -13,6 +13,7 @@
 | Date | Revision | Summary |
 |---|---|---|
 | 2026-12-27 | 0.1 | Initial version. Documents the `sessions.toml` schema at `e8906db`, import/export mappings, the gap list, recommended schema additions, and shorthand UI candidates pending Robert's choice. |
+| 2026-12-27 | 0.1.1 | Corrected the SecureCRT protocol and ssh_config jump-host mapping notes against the code, and pointed to §19 of the companion import definitions now on `main`. |
 
 ## Contents
 
@@ -104,7 +105,7 @@ Mapping columns describe **what the current code does** at `e8906db`: "SecureCRT
 
 | Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
 |---|---|---|---|---|---|---|
-| `protocol` | `ssh2`, `telnet`, `raw`, `local-shell`, `mock`, `serial` (stub) | `ssh2` | Replace; also resets port to protocol default unless port is set too | `Protocol Name`: SSH2; SSH1 → SSH2 with warning; Telnet/Telnet-S → Telnet; Raw; Local Shell/Local; anything else → SSH2 with warning | Always `ssh2` | Only SSH2 sessions are exported; others are skipped and listed |
+| `protocol` | `ssh2`, `telnet`, `raw`, `local-shell`, `mock`, `serial` (stub) | `ssh2` | Replace; also resets port to protocol default unless port is set too | `Protocol Name`: SSH2; SSH1 → SSH2 with warning; `Telnet`/`telnets` → Telnet; Raw; Local Shell/Local; anything else (including `Telnet/SSL`, Serial, RDP) → SSH2 with warning | Always `ssh2` | Only SSH2 sessions are exported; others are skipped and listed |
 | `host` | string | `""` | Replace | `Hostname` | `HostName` (`%h` → alias), else the alias | `HostName` (omitted when equal to the alias) |
 | `port` | u16 | 22 | Replace | `[SSH2] Port`, `[TELNET] Port`, `[RAW] Port`; else protocol default for non-SSH2 | `Port`, else 22 | `Port` when not 22 |
 | `username` | string | `""` | Replace | `Username` | `User` | `User` when non-empty |
@@ -126,7 +127,7 @@ Passwords and key passphrases are never stored in `sessions.toml`. `credential_r
 
 | Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
 |---|---|---|---|---|---|---|
-| `jump_hosts` | list of `{ kind = "session", session_id = "…" }` or `{ kind = "spec", spec = "[user@]host[:port]" }`, outermost hop first | `[]` | Whole-list replace | `Firewall Name` = `Session:<path>` with `Use Firewall` ≠ 0 → `session` reference resolved after insertion; named firewalls → warning | `ProxyJump` tokens: bare imported alias → `session`; tokens with user/port → `spec` | `ProxyJump`, session references written as their exported alias |
+| `jump_hosts` | list of `{ kind = "session", session_id = "…" }` or `{ kind = "spec", spec = "[user@]host[:port]" }`, outermost hop first | `[]` | Whole-list replace | `Firewall Name` = `Session:<path>` with `Use Firewall` ≠ 0 → `session` reference resolved after insertion; named firewalls → warning | `ProxyJump` tokens: a bare imported alias → `session`; a token whose host part (after stripping a port or a backtick-separated user) uniquely names an imported alias → `session` at merge, which drops a hop port override; `user@alias` tokens are not linked and stay `spec` | `ProxyJump`, session references written as their exported alias |
 | `proxy_jump` | optional string, legacy comma-separated specs | unset | Replace | — | — | Used only when `jump_hosts` is empty (legacy fallback) |
 | `reuse_auth_on_jump_hosts` | bool | `false` | Replace | — | — | — |
 
@@ -148,7 +149,7 @@ Passwords and key passphrases are never stored in `sessions.toml`. `credential_r
 | `socks_username` | optional string | unset | RFC 1929 username for a `-D` listener |
 | `socks_password_secret_ref` | optional string | unset | Credential-store key for the SOCKS5 password; the password itself is never written |
 
-Import/export mapping:
+Import/export mapping (the SecureCRT forward parser has suspected layout bugs; see §19.5 of the SecureCRT definition):
 
 | Source | Behavior |
 |---|---|
@@ -255,7 +256,7 @@ These are not per-session profile fields, but they are stored in the same file a
 | Character encoding | SecureCRT `Output Transformer Name` | No field (terminal is UTF-8) |
 | Login scripts | SecureCRT `Login Script*` | Warning only; native `logon_actions` exist but scripts are encrypted and not imported |
 
-Several rows are **importer gaps, not schema gaps**: `forward_agent`, `certificate_file`, `keepalive_secs`, `ssh_connect_timeout_secs`, `color_scheme` and `logging.timestamp_lines` already exist. Mapping them needs no schema change.
+Implementation differences and suspected importer bugs are listed in §19 of each companion definition. Several rows are **importer gaps, not schema gaps**: `forward_agent`, `certificate_file`, `keepalive_secs`, `ssh_connect_timeout_secs`, `color_scheme` and `logging.timestamp_lines` already exist. Mapping them needs no schema change.
 
 ### 5.2 Recommended additions
 
