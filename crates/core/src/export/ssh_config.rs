@@ -351,9 +351,8 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
                 ));
             }
         }
-        if cfg.keepalive_secs > 0 {
-            text.push_str(&format!("    ServerAliveInterval {}\n", cfg.keepalive_secs));
-        }
+        // 0 is written too, so a disabled keepalive survives a round trip.
+        text.push_str(&format!("    ServerAliveInterval {}\n", cfg.keepalive_secs));
         out.exported += 1;
     }
     out.text = text;

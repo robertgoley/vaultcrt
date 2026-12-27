@@ -172,8 +172,45 @@ fn read_text_limited(path: &Path, limit: u64) -> Result<String, String> {
     Ok(text.trim_start_matches('\u{feff}').to_string())
 }
 
-/// Parsed SecureCRT ini: option name -> value.
-pub type IniMap = BTreeMap<String, String>;
+/// Parsed SecureCRT settings from an .ini file or an XML key: option name -> value.
+///
+/// Dwords are stored as hexadecimal text whichever format they came from. List settings
+/// (ini `Z:` lines, XML `<array>`) are kept as separate items and read with
+/// [`IniMap::list`]; their text value is the items joined by newlines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IniMap {
+    values: BTreeMap<String, String>,
+    lists: BTreeMap<String, Vec<String>>,
+}
+
+impl std::ops::Deref for IniMap {
+    type Target = BTreeMap<String, String>;
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl IniMap {
+    fn insert(&mut self, name: String, value: String) {
+        self.lists.remove(&name);
+        self.values.insert(name, value);
+    }
+
+    fn insert_list(&mut self, name: String, items: Vec<String>) {
+        self.values.insert(name.clone(), items.join("\n"));
+        self.lists.insert(name, items);
+    }
+
+    /// Items of a list setting. A plain string value counts as one item per line.
+    pub fn list(&self, key: &str) -> Option<Vec<String>> {
+        if let Some(items) = self.lists.get(key) {
+            return Some(items.clone());
+        }
+        self.values
+            .get(key)
+            .map(|v| v.lines().map(str::to_string).collect())
+    }
+}
 
 fn read_ini(path: &Path) -> Result<IniMap, String> {
     Ok(parse_ini(&read_text(path)?))
@@ -190,57 +227,50 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Parses SecureCRT's typed ini lines: `S:"Name"=value`, `D:"Name"=00000016`,
-/// `Z:"Name"=00000008,hex...`. Continuation lines (Z values spanning lines) are joined.
+/// Splits a typed ini line `T:"Name"=value` into (type, name, value).
+fn typed_line(line: &str) -> Option<(&str, &str, &str)> {
+    let (kind, rest) = line.split_once(':')?;
+    let kind = kind.trim();
+    if !matches!(kind, "S" | "D" | "Z" | "A" | "B") {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let value = rest[end + 1..].trim_start().strip_prefix('=')?;
+    Some((kind, &rest[..end], value))
+}
+
+/// Parses SecureCRT's typed ini lines: `S:"Name"=value`, `D:"Name"=00000016` (hex) and
+/// `Z:"Name"=00000002` followed by that many item lines, each starting with one space.
+/// A list ends after its count or at the next typed line.
 pub fn parse_ini(text: &str) -> IniMap {
-    let mut map = IniMap::new();
-    let mut lines = text.lines().peekable();
+    let mut map = IniMap::default();
+    let mut lines = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .peekable();
     while let Some(line) = lines.next() {
-        let line = line.trim_end_matches('\r');
-        let Some((kind, rest)) = line.split_once(':') else {
+        let Some((kind, name, value)) = typed_line(line) else {
             continue;
         };
-        let kind = kind.trim();
-        if !matches!(kind, "S" | "D" | "Z" | "A" | "B") {
-            continue;
-        }
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('"') else {
-            continue;
-        };
-        let Some(end) = rest.find('"') else {
-            continue;
-        };
-        let name = rest[..end].to_string();
-        let Some(value) = rest[end + 1..].trim_start().strip_prefix('=') else {
-            continue;
-        };
-        let mut value = value.to_string();
         if kind == "Z" {
-            while let Some(next) = lines.peek() {
-                let n = next.trim();
-                if n.is_empty()
-                    || n.contains(':')
-                        && n.contains('=')
-                        && n.starts_with(['S', 'D', 'Z', 'A', 'B'])
-                        && n.split_once(':')
-                            .is_some_and(|(_, r)| r.trim_start().starts_with('"'))
-                {
+            let count = u32::from_str_radix(value.trim(), 16).unwrap_or(0);
+            let mut items = Vec::new();
+            while items.len() < count as usize {
+                let Some(next) = lines.peek() else {
+                    break;
+                };
+                if next.is_empty() || (!next.starts_with(' ') && typed_line(next).is_some()) {
                     break;
                 }
-                value.push_str(n);
+                items.push(next.strip_prefix(' ').unwrap_or(next).to_string());
                 lines.next();
             }
-            let hex = value.split_once(',').map(|(_, h)| h).unwrap_or("");
-            value = hex_decode(hex)
-                .map(|b| {
-                    String::from_utf8_lossy(&b)
-                        .trim_end_matches('\0')
-                        .to_string()
-                })
-                .unwrap_or_default();
+            map.insert_list(name.to_string(), items);
+            continue;
         }
-        map.insert(name, value.trim().to_string());
+        map.insert(name.to_string(), value.trim().to_string());
     }
     map
 }
@@ -248,6 +278,12 @@ pub fn parse_ini(text: &str) -> IniMap {
 fn dword(map: &IniMap, key: &str) -> Option<u32> {
     map.get(key)
         .and_then(|v| u32::from_str_radix(v.trim(), 16).ok())
+}
+
+/// Top-level per-protocol templates such as `Default_RDP.ini`.
+fn is_protocol_template(name: &str) -> bool {
+    name.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("Default_"))
 }
 
 fn read_dir_nodes(
@@ -322,6 +358,12 @@ fn read_dir_nodes(
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            if prefix.is_empty() && is_protocol_template(&name) {
+                bundle.skipped.push(format!(
+                    "{fname}: SecureCRT protocol template, not a session"
+                ));
+                continue;
+            }
             match read_ini(&p) {
                 Ok(ini) => {
                     let path = if prefix.is_empty() {
@@ -359,67 +401,154 @@ fn map_emulation(name: &str) -> Option<Emulation> {
     })
 }
 
-/// Parses a SecureCRT port forward table. Entries look like
-/// `name|bind:port|host:port|app|...` separated by commas/newlines; a leading marker may
-/// indicate reverse forwards. Best effort: unparsable entries are reported.
-fn parse_forward_table(table: &str, warnings: &mut Vec<String>) -> Vec<PortForward> {
+/// Layout of a SecureCRT port forward table entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForwardLayout {
+    /// `name|[listen_host,]listen_port|flag|dest_host|dest_port|…`
+    V2,
+    /// `flag|name|[listen_host,]listen_port|flag|dest_host|dest_port|…`
+    V3,
+}
+
+fn forward_port(s: &str) -> Option<u16> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u16>().ok().filter(|p| *p > 0)
+}
+
+/// A single host name or address from a forward entry, with IPv6 brackets removed.
+fn forward_host(s: &str) -> Option<String> {
+    let h = crate::config::normalize_bind_host(s);
+    if h.contains(['[', ']', ',']) || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(h)
+}
+
+/// Parses one forward entry. Fields are split on `|` first; only the listen field may
+/// then be split on its comma.
+fn parse_forward_entry(
+    entry: &str,
+    layout: ForwardLayout,
+    reverse: bool,
+    warnings: &mut Vec<String>,
+) -> Option<PortForward> {
+    let mut fields: Vec<&str> = entry.split('|').map(str::trim).collect();
+    let mut v3_flag = None;
+    if layout == ForwardLayout::V3 {
+        let flag = fields.remove(0);
+        if flag.is_empty() || !flag.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        v3_flag = Some(flag);
+    }
+    let [_, listen, has_host, dest, dest_port, ..] = fields[..] else {
+        return None;
+    };
+    let (bind, listen_port) = match listen.split_once(',') {
+        Some((h, p)) => (forward_host(h)?, p.trim()),
+        None => (String::new(), listen),
+    };
+    let bind_port = forward_port(listen_port)?;
+    let names_host = match has_host {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let bind_host = match bind.as_str() {
+        "" => "127.0.0.1".to_string(),
+        "*" => "0.0.0.0".to_string(),
+        _ => bind,
+    };
+    let socks = dest.to_ascii_lowercase();
+    let (kind, target_host, target_port) = if socks == "socks" || socks.starts_with("socks,") {
+        if reverse {
+            return None;
+        }
+        (ForwardKind::Dynamic, String::new(), 0)
+    } else {
+        let host = forward_host(dest)?;
+        let host = if names_host && !host.is_empty() {
+            host
+        } else {
+            // The SSH server itself (local) or the client itself (reverse).
+            "127.0.0.1".to_string()
+        };
+        let kind = if reverse {
+            ForwardKind::Remote
+        } else {
+            ForwardKind::Local
+        };
+        (kind, host, forward_port(dest_port)?)
+    };
+    let rule = PortForward {
+        kind,
+        bind_host,
+        bind_port,
+        target_host,
+        target_port,
+        enabled: true,
+        allow_non_loopback: false,
+        ..Default::default()
+    };
+    if let Some(flag) = v3_flag.filter(|f| *f != "0") {
+        warnings.push(format!(
+            "port forward {} has SecureCRT V3 flag {flag}; imported as enabled",
+            rule.describe()
+        ));
+    }
+    if rule.needs_non_loopback_opt_in() {
+        warnings.push(super::non_loopback_warning(&rule));
+    }
+    Some(rule)
+}
+
+/// Parses a SecureCRT port forward table, one entry per list item. Malformed entries are
+/// skipped with a warning.
+fn parse_forward_table(
+    table: &[String],
+    layout: ForwardLayout,
+    reverse: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<PortForward> {
     let mut out = Vec::new();
-    for raw in table.split([',', '\n', '\r']) {
+    for raw in table {
         let entry = raw.trim();
         if entry.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = entry.split('|').map(str::trim).collect();
-        if fields.len() < 3 {
-            warnings.push(format!("unrecognized port forward entry \"{entry}\""));
-            continue;
+        match parse_forward_entry(entry, layout, reverse, warnings) {
+            Some(rule) => out.push(rule),
+            None => warnings.push(format!("unrecognized port forward entry \"{entry}\"")),
         }
-        let split_host_port = |s: &str| -> Option<(String, u16)> {
-            let (h, p) = s.rsplit_once(':')?;
-            let port = p.trim().parse::<u16>().ok().filter(|p| *p > 0)?;
-            Some((h.trim().to_string(), port))
-        };
-        let Some((bind, bind_port)) = split_host_port(fields[1]) else {
-            warnings.push(format!("unrecognized port forward entry \"{entry}\""));
-            continue;
-        };
-        let reverse = fields[0].to_ascii_lowercase().starts_with("reverse")
-            || fields
-                .iter()
-                .skip(3)
-                .any(|f| f.eq_ignore_ascii_case("reverse"));
-        let target = split_host_port(fields[2]);
-        let (target_host, target_port) = match target {
-            Some(t) => t,
-            None if fields[2].is_empty() => (String::new(), 0),
-            None => {
-                warnings.push(format!("unrecognized port forward entry \"{entry}\""));
-                continue;
-            }
-        };
-        let kind = if reverse {
-            ForwardKind::Remote
-        } else if target_host.is_empty() {
-            ForwardKind::Dynamic
-        } else {
-            ForwardKind::Local
-        };
-        out.push(PortForward {
-            kind,
-            bind_host: if bind.is_empty() {
-                "127.0.0.1".into()
-            } else {
-                bind
-            },
-            bind_port,
-            target_host,
-            target_port,
-            enabled: true,
-            allow_non_loopback: false,
-            ..Default::default()
-        });
     }
     out
+}
+
+/// The forward table to use for `prefix` ("Port Forward Table" or "Reverse Forward Table"):
+/// V3 when it has entries, otherwise V2. A session that defines either key does not
+/// inherit the other from `defaults`.
+fn forward_table(
+    ini: &IniMap,
+    defaults: Option<&IniMap>,
+    prefix: &str,
+) -> Option<(ForwardLayout, Vec<String>)> {
+    let v3 = format!("{prefix} V3");
+    let v2 = format!("{prefix} V2");
+    let source = if ini.contains_key(&v3) || ini.contains_key(&v2) {
+        ini
+    } else {
+        defaults?
+    };
+    let filled = |key: &str| {
+        source
+            .list(key)
+            .filter(|items| items.iter().any(|i| !i.trim().is_empty()))
+    };
+    filled(&v3)
+        .map(|t| (ForwardLayout::V3, t))
+        .or_else(|| filled(&v2).map(|t| (ForwardLayout::V2, t)))
 }
 
 /// Builds an imported session from SecureCRT options, using `defaults` (Default.ini) for
@@ -514,13 +643,37 @@ pub fn session_from_ini(
         }
     }
 
-    if let Some(table) = get("Port Forward Table V2")
-        .or_else(|| get("Port Forward Table"))
-        .filter(|s| !s.is_empty())
-    {
-        let forwards = parse_forward_table(&table, &mut warnings);
-        if !forwards.is_empty() {
-            o.forwards = Some(forwards);
+    let mut forwards = Vec::new();
+    for (prefix, reverse) in [
+        ("Port Forward Table", false),
+        ("Reverse Forward Table", true),
+    ] {
+        if let Some((layout, table)) = forward_table(ini, defaults, prefix) {
+            forwards.extend(parse_forward_table(&table, layout, reverse, &mut warnings));
+        }
+    }
+    if !forwards.is_empty() {
+        o.forwards = Some(forwards);
+    }
+
+    // SecureCRT's "Send protocol NO-OP" anti-idle option is off by default, so only an
+    // enabled one overrides VaultCRT's keepalive.
+    if protocol == ProtocolKind::Ssh2 && get_dword("Idle NO-OP Check").is_some_and(|v| v != 0) {
+        let secs = get_dword("Idle NO-OP Timeout")
+            .filter(|s| *s > 0)
+            .unwrap_or(60);
+        o.keepalive_secs = Some(u64::from(secs));
+    }
+    if let Some(scheme) = get("Color Scheme").filter(|s| {
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case("<None>")
+            && !s.eq_ignore_ascii_case("System Color Scheme")
+    }) {
+        match crate::schemes::builtin_scheme_name(&scheme) {
+            Some(name) => o.color_scheme = Some(name.to_string()),
+            None => warnings.push(format!(
+                "color scheme \"{scheme}\" is not available; left inherited"
+            )),
         }
     }
 
@@ -623,8 +776,43 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     Some(xml_unescape(&tag[start..end]))
 }
 
+/// An XML `<dword>` value: decimal, as SecureCRT writes it.
+fn xml_dword(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// The `<string>` children of an XML `<array>` body.
+fn xml_array_items(body: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<string") {
+        rest = &rest[start + "<string".len()..];
+        let Some(close) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..close];
+        rest = &rest[close + 1..];
+        if !(tag.is_empty() || tag.starts_with('/') || tag.starts_with(char::is_whitespace)) {
+            continue;
+        }
+        if tag.ends_with('/') {
+            items.push(String::new());
+            continue;
+        }
+        let Some(end) = rest.find("</string>") else {
+            break;
+        };
+        items.push(xml_unescape(&rest[..end]));
+        rest = &rest[end + "</string>".len()..];
+    }
+    items
+}
+
 /// Minimal parser for SecureCRT's XML export: nested `<key name="...">` elements containing
-/// `<dword>`, `<string>`, `<binary>` values.
+/// `<dword>`, `<string>`, `<array>`, `<binary>` values.
 fn parse_xml_tree(text: &str) -> Result<XmlKey, String> {
     let mut root = XmlKey {
         name: String::new(),
@@ -673,6 +861,21 @@ fn parse_xml_tree(text: &str) -> Result<XmlKey, String> {
             }
             continue;
         }
+        if element == "array" {
+            let name = attr(tag_body, "name").unwrap_or_default();
+            let mut items = Vec::new();
+            if !self_closing {
+                let Some(len) = text[i..].find("</array>") else {
+                    return Err(format!("unterminated <array name=\"{name}\">"));
+                };
+                items = xml_array_items(&text[i..i + len]);
+                i += len + "</array>".len();
+            }
+            if let Some(parent) = stack.last_mut() {
+                parent.values.insert_list(name, items);
+            }
+            continue;
+        }
         if matches!(element, "dword" | "string" | "binary" | "qword") {
             let name = attr(tag_body, "name").unwrap_or_default();
             let value = if self_closing {
@@ -693,6 +896,11 @@ fn parse_xml_tree(text: &str) -> Result<XmlKey, String> {
                             .trim_end_matches('\0')
                             .to_string()
                     })
+                    .unwrap_or_default()
+            } else if element == "dword" {
+                // XML dwords are decimal; IniMap stores them as hex like .ini D: lines.
+                xml_dword(value.trim())
+                    .map(|n| format!("{n:08x}"))
                     .unwrap_or_default()
             } else {
                 xml_unescape(value.trim())
@@ -742,6 +950,13 @@ fn xml_nodes(
             if child.name == "Default" && prefix.is_empty() {
                 continue;
             }
+            if prefix.is_empty() && is_protocol_template(&child.name) {
+                bundle.skipped.push(format!(
+                    "{}: SecureCRT protocol template, not a session",
+                    child.name
+                ));
+                continue;
+            }
             sessions.push(ImportedNode::Session(Box::new(session_from_ini(
                 &child.name,
                 &path,
@@ -756,7 +971,6 @@ fn xml_nodes(
             });
         }
     }
-    let _ = bundle;
     folders.extend(sessions);
     folders
 }
@@ -806,11 +1020,48 @@ mod tests {
             Some("web1.example.com")
         );
         assert_eq!(dword(&m, "[SSH2] Port"), Some(2222));
-        let z = parse_ini("Z:\"Port Forward Table V2\"=0000000c,4c3a3830383000\n");
-        assert_eq!(
-            z.get("Port Forward Table V2").map(String::as_str),
-            Some("L:8080")
+    }
+
+    #[test]
+    fn ini_z_lists_empty_single_and_multi() {
+        let m = parse_ini(
+            "Z:\"Empty\"=00000000\r\nZ:\"One\"=00000001\r\n first\r\nZ:\"Many\"=00000003\r\n a|b\r\n \r\n  c\r\n extra\r\nZ:\"Short\"=0000000a\r\n x\r\nS:\"Hostname\"=h\r\n",
         );
+        assert_eq!(m.list("Empty"), Some(vec![]));
+        assert_eq!(m.list("One"), Some(vec!["first".to_string()]));
+        assert_eq!(
+            m.list("Many"),
+            Some(vec!["a|b".to_string(), String::new(), " c".to_string()])
+        );
+        assert_eq!(m.list("Short"), Some(vec!["x".to_string()]));
+        assert_eq!(m.get("Hostname").map(String::as_str), Some("h"));
+        assert_eq!(m.list("Missing"), None);
+    }
+
+    #[test]
+    fn xml_arrays_empty_single_and_multi() {
+        let root = parse_xml_tree(
+            r#"<VanDyke><key name="s">
+<array name="Empty"/>
+<array name="One"><string>first</string></array>
+<array name="Many">
+	<string>a&amp;b</string>
+	<string/>
+	<string>c</string>
+</array>
+<string name="Hostname">h</string>
+</key></VanDyke>"#,
+        )
+        .unwrap();
+        let m = &root.children[0].values;
+        assert_eq!(m.list("Empty"), Some(vec![]));
+        assert_eq!(m.list("One"), Some(vec!["first".to_string()]));
+        assert_eq!(
+            m.list("Many"),
+            Some(vec!["a&b".to_string(), String::new(), "c".to_string()])
+        );
+        assert_eq!(m.get("Hostname").map(String::as_str), Some("h"));
+        assert!(!m.contains_key(""));
     }
 
     #[test]
@@ -890,21 +1141,24 @@ mod tests {
 		</key>
 		<key name="Prod">
 			<key name="__FolderData__">
-				<dword name="Folder Bitmask">00000000</dword>
+				<dword name="Folder Bitmask">0</dword>
 			</key>
 			<key name="db1">
 				<string name="Protocol Name">SSH2</string>
 				<string name="Hostname">db1.prod</string>
-				<dword name="[SSH2] Port">00000016</dword>
+				<dword name="[SSH2] Port">2222</dword>
+				<array name="Port Forward Table V3">
+					<string>0|web|127.0.0.1,8080|1|intranet|80|</string>
+				</array>
 				<string name="Username">dba</string>
-				<dword name="Use Firewall">00000001</dword>
+				<dword name="Use Firewall">1</dword>
 				<string name="Firewall Name">Session:Prod/gw</string>
 				<string name="Password V2">02:1234</string>
 			</key>
 			<key name="gw">
 				<string name="Protocol Name">SSH2</string>
 				<string name="Hostname">gw.prod</string>
-				<dword name="[SSH2] Port">00000016</dword>
+				<dword name="[SSH2] Port">22</dword>
 			</key>
 		</key>
 	</key>
@@ -926,6 +1180,10 @@ mod tests {
             .clone();
         assert_eq!(db.path, "Prod/db1");
         assert_eq!(db.overrides.host.as_deref(), Some("db1.prod"));
+        assert_eq!(db.overrides.port, Some(2222));
+        let fw = db.overrides.forwards.as_ref().unwrap();
+        assert_eq!(fw.len(), 1);
+        assert_eq!(fw[0].describe(), "-L 127.0.0.1:8080:intranet:80");
         assert_eq!(db.jump_refs, vec![JumpRef::ImportedPath("Prod/gw".into())]);
         assert!(db.warnings.iter().any(|w| w.contains("Password V2")));
         let gw = bundle
@@ -935,11 +1193,139 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(gw.overrides.username.as_deref(), Some("defuser"));
+        assert_eq!(gw.overrides.port, Some(22));
         let mut tree = SessionTree::default();
         let report = merge_bundle(&mut tree, &bundle, None, "", DuplicatePolicy::Skip);
         assert_eq!(report.imported, 2);
         assert_eq!(report.resolved_jumps, 1);
         assert!(matches!(&tree.roots[0], SessionNode::Folder { name, .. } if name == "Prod"));
+    }
+
+    fn session(text: &str) -> ImportedSession {
+        session_from_ini("s", "s", "s", &parse_ini(text), None)
+    }
+
+    fn described(s: &ImportedSession) -> Vec<String> {
+        s.overrides
+            .forwards
+            .iter()
+            .flatten()
+            .map(PortForward::describe)
+            .collect()
+    }
+
+    #[test]
+    fn imports_v2_local_dynamic_and_reverse_forwards() {
+        let s = session(
+            "S:\"Protocol Name\"=SSH2\n\
+Z:\"Port Forward Table V2\"=00000005\n \
+test1|1.1.1.1,22|1|remote|2222||\n \
+test2|2222|1|remote|22||\n \
+test3|3000|0||2222||\n \
+dyn|127.0.0.1,1080|0|socks,|22||\n \
+v6|[::1],4000|1|[2001:db8::1]|443||\n\
+Z:\"Reverse Forward Table V2\"=00000002\n \
+test4|4.4.4.4,9000|1|remote4|2222||\n \
+test6|226|0||226||\n",
+        );
+        assert_eq!(
+            described(&s),
+            vec![
+                "-L 1.1.1.1:22:remote:2222",
+                "-L 127.0.0.1:2222:remote:22",
+                "-L 127.0.0.1:3000:127.0.0.1:2222",
+                "-D 127.0.0.1:1080 (SOCKS5)",
+                "-L ::1:4000:2001:db8::1:443",
+                "-R 4.4.4.4:9000:remote4:2222",
+                "-R 127.0.0.1:226:127.0.0.1:226",
+            ]
+        );
+        let fw = s.overrides.forwards.as_ref().unwrap();
+        assert!(fw.iter().all(|f| !f.allow_non_loopback));
+        assert!(fw[0].needs_non_loopback_opt_in());
+        assert_eq!(s.warnings.len(), 1, "{:?}", s.warnings);
+        assert!(s.warnings[0].contains("non-loopback"), "{:?}", s.warnings);
+    }
+
+    #[test]
+    fn imports_v3_forwards_and_skips_malformed_entries() {
+        let s = session(
+            "Z:\"Port Forward Table V3\"=00000006\n \
+0|web|8080|1|intranet|80|\n \
+0|mail|127.0.0.1,2525|0||25|\n \
+0|v6|::1,5000|1|db|5432|\n \
+0|bad|70000|1|db|5432|\n \
+0|short|80\n \
+0|flag|81|x|db|1|\n\
+Z:\"Port Forward Table V2\"=00000001\n \
+ignored|1|1|old|1||\n\
+Z:\"Reverse Forward Table V3\"=00000001\n \
+0|rev|[::1],9000|1|localhost|9001|\n",
+        );
+        assert_eq!(
+            described(&s),
+            vec![
+                "-L 127.0.0.1:8080:intranet:80",
+                "-L 127.0.0.1:2525:127.0.0.1:25",
+                "-L ::1:5000:db:5432",
+                "-R ::1:9000:localhost:9001",
+            ]
+        );
+        assert_eq!(
+            s.warnings
+                .iter()
+                .filter(|w| w.contains("unrecognized port forward"))
+                .count(),
+            3
+        );
+        // An empty V3 table falls back to V2.
+        let s = session(
+            "Z:\"Port Forward Table V3\"=00000000\nZ:\"Port Forward Table V2\"=00000001\n x|10|1|h|20||\n",
+        );
+        assert_eq!(described(&s), vec!["-L 127.0.0.1:10:h:20"]);
+    }
+
+    #[test]
+    fn skips_top_level_protocol_templates_only() {
+        let dir = fixture();
+        for t in [
+            "Default_RDP.ini",
+            "Default_LocalShell.ini",
+            "Default_Serial.ini",
+        ] {
+            std::fs::write(dir.path().join(t), BASTION).unwrap();
+        }
+        std::fs::write(dir.path().join("Lab").join("Default_x.ini"), BASTION).unwrap();
+        let bundle = SecureCrtImporter.import(dir.path()).unwrap();
+        assert_eq!(bundle.session_count(), 4);
+        assert!(bundle.sessions().iter().any(|s| s.path == "Lab/Default_x"));
+        assert_eq!(bundle.skipped.len(), 3, "{:?}", bundle.skipped);
+        assert!(bundle.skipped.iter().any(|s| s.contains("Default_RDP.ini")));
+
+        let xml = r#"<VanDyke><key name="Sessions">
+<key name="Default_RDP"><string name="Protocol Name">RDP</string></key>
+<key name="F"><key name="Default_x"><string name="Hostname">x</string></key></key>
+</key></VanDyke>"#;
+        let mut bundle = ImportBundle::default();
+        bundle.roots = parse_xml_export(xml, &mut bundle).unwrap();
+        assert_eq!(bundle.session_count(), 1);
+        assert_eq!(bundle.sessions()[0].path, "F/Default_x");
+        assert!(bundle.skipped[0].contains("Default_RDP"));
+    }
+
+    #[test]
+    fn imports_keepalive_and_known_color_schemes() {
+        let s = session(
+            "D:\"Idle NO-OP Check\"=00000001\nD:\"Idle NO-OP Timeout\"=00000078\nS:\"Color Scheme\"=solarized dark\n",
+        );
+        assert_eq!(s.overrides.keepalive_secs, Some(120));
+        assert_eq!(s.overrides.color_scheme.as_deref(), Some("Solarized Dark"));
+        let s = session("D:\"Idle NO-OP Check\"=00000000\nS:\"Color Scheme\"=Espresso\n");
+        assert_eq!(s.overrides.keepalive_secs, None);
+        assert_eq!(s.overrides.color_scheme, None);
+        assert!(s.warnings.iter().any(|w| w.contains("Espresso")));
+        let s = session("S:\"Color Scheme\"=<None>\n");
+        assert!(s.warnings.is_empty());
     }
 
     fn count_sessions(nodes: &[ImportedNode]) -> usize {
@@ -971,7 +1357,7 @@ mod tests {
         let xml_ok = dir.path().join("ok.xml");
         let mut body =
             String::from("<?xml version=\"1.0\"?><VanDyke version=\"3.0\"><key name=\"Sessions\">");
-        body.push_str("<key name=\"web\"><dword name=\"[SSH2] Port\">00000016</dword></key>");
+        body.push_str("<key name=\"web\"><dword name=\"[SSH2] Port\">22</dword></key>");
         body.push_str("<!--");
         body.push_str(&"x".repeat(2 * 1024 * 1024));
         body.push_str("--></key></VanDyke>");

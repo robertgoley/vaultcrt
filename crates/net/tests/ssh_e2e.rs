@@ -574,7 +574,19 @@ fn base_params(
         connect_timeout_secs: 0,
         forward_agent: false,
         ssh_algorithms: Default::default(),
+        auto_key_file: None,
     }
+}
+
+#[tokio::test]
+async fn auto_key_file_falls_back_to_password() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (addr, server_task) = start_test_ssh_server(tmp.path().to_path_buf()).await;
+    let mut params = base_params(addr, tmp.path().join("known_hosts"), None);
+    params.auto_key_file = Some(tmp.path().join("missing_key"));
+    let client = SshClient::connect(&params).await;
+    assert!(client.is_ok(), "{:?}", client.err());
+    server_task.abort();
 }
 
 #[tokio::test]

@@ -205,17 +205,42 @@ fn expand_include(arg: &str) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             p.is_file()
-                && p.file_name()
-                    .is_some_and(|n| glob_match(&name, &n.to_string_lossy()))
+                && p.file_name().is_some_and(|n| {
+                    crate::ssh::known_hosts::wildcard_match(&name, &n.to_string_lossy())
+                })
         })
         .collect();
     files.sort();
     files
 }
 
-/// `*` and `?` wildcard match, as used in `Host` patterns (linear time, no recursion).
+/// Case-sensitive `*` and `?` wildcard match, as OpenSSH uses for `Host` patterns
+/// (linear time, no recursion).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    crate::ssh::known_hosts::wildcard_match(pattern, text)
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn block_matches(block: &Block, alias: &str) -> bool {
@@ -630,13 +655,26 @@ Match host foo
 
     #[test]
     fn glob_and_quotes() {
-        assert!(glob_match("*.lan", "pi.LAN"));
+        assert!(glob_match("*.lan", "pi.lan"));
+        assert!(!glob_match("*.lan", "pi.LAN"));
         assert!(glob_match("web-??", "web-01"));
         assert!(!glob_match("web-??", "web-1"));
         assert_eq!(
             split_args(r#""/path with space/key" x"#),
             ["/path with space/key", "x"]
         );
+    }
+
+    #[test]
+    fn host_patterns_match_case_sensitively() {
+        let hosts = parse_str(
+            "Host WEB*\n User upper\nHost web1\n Port 2200\nHost * !WEB1\n IdentityFile k\n",
+        );
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].alias, "web1");
+        assert_eq!(hosts[0].user, None);
+        assert_eq!(hosts[0].port, Some(2200));
+        assert_eq!(hosts[0].identity_file.as_deref(), Some("k"));
     }
 
     #[test]

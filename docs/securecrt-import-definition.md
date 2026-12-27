@@ -2,7 +2,7 @@
 
 **Purpose.** This is the living reference for how VaultCRT reads and converts SecureCRT session data: the `Config/Sessions` `.ini` folder tree (plus `Default.ini`, `Global.ini`, `SSH2.ini`) and the single-file XML produced by SecureCRT's *Tools → Export Settings*. It is the implementation spec for backlog item **#7 Extensible Profile Import (Type 1 — SecureCRT Profiles)**. It is meant to be self-contained: an implementer who reads only this file should be able to build the importer.
 
-**Status.** Living reference. The SecureCRT importer was implemented in alpha.8 (#7); the support-status table below records what `main` at `e8906db` (alpha.13) actually does, checked against the code for alpha.14. Sections 1–17 describe the format and the intended behavior; where the implementation differs, the status table says so. Originally written from a review of MIT-licensed open-source SecureCRT parsers, importers and converters, plus real SecureCRT `.ini`/`.xml` files found in public repos that were used only as format evidence. Source repos and reviewed commits are in [Appendix A](#appendix-a-sources). Code from those projects is **not** copied here; behavior is described in our own words. Nothing in this document authorizes decrypting saved passwords.
+**Status.** Living reference. The SecureCRT importer was implemented in alpha.8 (#7); the support-status table below records what the alpha.15 importer actually does. Sections 1–17 describe the format and the intended behavior; where the implementation differs, the status table says so. Originally written from a review of MIT-licensed open-source SecureCRT parsers, importers and converters, plus real SecureCRT `.ini`/`.xml` files found in public repos that were used only as format evidence. Source repos and reviewed commits are in [Appendix A](#appendix-a-sources). Code from those projects is **not** copied here; behavior is described in our own words. Nothing in this document authorizes decrypting saved passwords.
 
 **See also.** [ssh_config-import-definition.md](ssh_config-import-definition.md), the companion spec for #7 Type 2 (OpenSSH `ssh_config`). [`profile-definition.md`](profile-definition.md) describes the VaultCRT session schema these imports map into.
 
@@ -15,23 +15,24 @@
 | 2026-12-22 | 0.1 | Initial version from the MIT-licensed source review (25 MIT repos) and format evidence from real SecureCRT 7.x–9.6.x exports. All import features are *Planned*. |
 | 2026-12-22 | 0.1.1 | Added a "See also" link to the new `ssh_config` import definition. No content changes. |
 | 2026-12-27 | 0.2 | Alpha.14: support-status table rewritten against the importer implemented in alpha.8 (`crates/core/src/import/securecrt.rs`, `mod.rs`) as of `e8906db`; added §19 (implementation differences and suspected bugs); marked open questions the implementation touches. |
+| 2026-12-27 | 0.3 | Alpha.15: XML `<dword>` read as decimal; `Z:` lists and XML `<array>` parsed; V2/V3 local and reverse forward tables imported; top-level `Default_*` templates skipped; keepalive and color scheme mapped. Status table and §19 updated. |
 
 ## VaultCRT import support status
 
-Status as of `main` `e8906db` (alpha.13). The SecureCRT importer shipped in alpha.8 (#7) as `crates/core/src/import/securecrt.rs`, with the shared merge logic in `crates/core/src/import/mod.rs` and the dialog `crates/app/src/import_dialog.rs`.
+Status as of alpha.15. The SecureCRT importer shipped in alpha.8 (#7) as `crates/core/src/import/securecrt.rs`, with the shared merge logic in `crates/core/src/import/mod.rs` and the dialog `crates/app/src/import_dialog.rs`.
 
 Legend: **Supported** = implemented as specified in this document (tests noted where they exist); **Partial** = implemented, but differently from or less completely than this document specifies; **Not implemented** = not built; the specified behavior is still the target; **Skipped** = deliberately not imported.
 
 | Area | Key / feature | Specified behavior | Status in current code |
 |---|---|---|---|
 | Container | `Sessions/` `.ini` tree | Walk recursively; folders become VaultCRT folders | **Supported.** `read_dir_nodes` walks recursively (depth limit 32), keeps nested folders, and lists folders before sessions, each sorted by file name. A single session `.ini` file can also be imported; it uses a `Default.ini` beside it, if present. Symlinked folders are followed once per canonical path, so loops end with a warning. Files over 1 MiB are skipped (single files: error). Tested (`imports_folder_tree_with_defaults_jumps_and_password_warning`, `symlink_loops_in_folder_import_terminate`, `oversized_ini_and_xml_files_are_rejected`). |
-| Container | XML export (`<VanDyke version="3.0">`) | Read the `Sessions` key | **Partial.** `parse_xml_export` finds the `Sessions` key and rebuilds the folder tree; `__FolderData__` keys are ignored. Files over 10 MiB are rejected. But XML `<dword>` values are parsed as **hex** (`dword()` uses radix 16), while real exports write decimal (§5.2), so e.g. `<dword name="[SSH2] Port">2222</dword>` becomes 8738 and `22` becomes 34. `<array>` elements are not read, so XML port-forward tables and descriptions are lost. The test fixture writes hex dwords, so it does not catch this. |
+| Container | XML export (`<VanDyke version="3.0">`) | Read the `Sessions` key | **Supported.** `parse_xml_export` finds the `Sessions` key and rebuilds the folder tree; `__FolderData__` keys are ignored. Files over 10 MiB are rejected. `<dword>` values are parsed as decimal only (no hex fallback); invalid values are treated as absent. `<array>` elements are read as lists of their `<string>` children. Tested (`imports_xml_export`, `xml_arrays_empty_single_and_multi`). |
 | Container | `.zip` of either format | Accept | **Not implemented.** Only folders, `.ini` files and `.xml` files are accepted. |
 | Encoding | UTF-8 BOM, CRLF | Strip BOM; accept CRLF/LF; tolerate UTF-16 | **Partial.** UTF-8 BOM stripped; CRLF/LF accepted; UTF-16**LE** (BOM `FF FE`) decoded. UTF-16BE (BOM `FE FF`) is not detected. Invalid UTF-8 is decoded lossily without a warning. |
-| Encoding | `S:` / `D:` / `Z:` / `B:` typed lines | Parse per §4.2 | **Partial.** `parse_ini` reads `S:`, `D:` (hex) and also `A:`. `Z:` is **not** read as §4.2 describes: the value after the header is treated as `count,hex` and hex-decoded (continuation lines are joined first). A real `Z:` value whose items are on the following lines, or an XML-style list, decodes to an empty string unless the text after the first comma happens to be hex. `B:` blobs keep only the header text. Key names are matched case-sensitively; a duplicate key: last wins. |
+| Encoding | `S:` / `D:` / `Z:` / `B:` typed lines | Parse per §4.2 | **Partial.** `parse_ini` reads `S:`, `D:` (hex) and also `A:`. `Z:` is read per §4.2: a hex count followed by that many item lines, stopping early at the next typed line. `Z:` and XML `<array>` share `IniMap::list`. Tested (`ini_z_lists_empty_single_and_multi`). `B:` blobs keep only the header text. Key names are matched case-sensitively; a duplicate key: last wins. |
 | Structure | `__FolderData__.ini` | Ignore as a session | **Supported** (case-insensitive). Ordering lists are not used. |
 | Structure | Top-level `Default.ini` | Becomes `SessionTree.default_session` overrides (diff mode, §8) | **Partial.** `Default.ini` (or XML `Sessions/Default`) is used only as a fallback for keys a session does not define; its values are copied into each session's overrides (flat). `SessionTree.default_session` is never changed, and no diff against it is made. |
-| Structure | `Default_*` templates | Not sessions; skip | **Not implemented.** `Default_RDP.ini`, `Default_LocalShell.ini`, `Default_Serial.ini` and XML `Default_*` keys are imported as sessions. |
+| Structure | `Default_*` templates | Not sessions; skip | **Supported.** Top-level `Default_*.ini` files and top-level XML `Default_*` session keys are skipped and listed in the import summary's skipped items. A nested `Default_x` is imported as a session. A `Default_*.ini` picked directly as a single file is still imported. Tested (`skips_top_level_protocol_templates_only`). |
 | Structure | `Is Session` = 0 | Not a session; skip | **Not implemented.** The key is not read. |
 | Structure | Nested folders, `Default.ini` inside a subfolder | Preserve; subfolder `Default.ini` is a real session | **Supported** for `.ini` trees. In XML, a top-level `Default` is skipped, as intended. |
 | Names | Filename escape tokens (`[SLASH]`, `[PIPE]`, …) | Decode for display (§4.4) | **Not implemented.** The file stem is used as the session name unchanged. |
@@ -47,13 +48,13 @@ Legend: **Supported** = implemented as specified in this document (tests noted w
 | Secrets | `Password`, `Password V2`, `Session Password Saved` | Never decrypt; warn | **Supported** for `Password V2`, `Password` and `Password V2 Encrypted` (warning, value never used). `Session Password Saved` is not checked. Tested. |
 | Jump hosts | `Firewall Name` = `Session:<path>` | Resolve to `JumpHostEntry::Session` (§10) | **Partial.** Only used when `Use Firewall` ≠ 0. The `Session:` prefix is matched **case-sensitively**. `merge_bundle` resolves the path case-insensitively, falls back to a unique leaf name, then to an existing session with that leaf name. Differences from §10.1: a missing target is kept as a raw `Spec` with a warning (not dropped); the target's protocol is not checked; cycles are kept and only reported after merge (`jump host chain problem`). |
 | Jump hosts | `Firewall Name` = named firewall/proxy | Warn; import without jump | **Supported** when `Use Firewall` ≠ 0 (warning `firewall "<name>" is not a session jump host; not imported`). |
-| Forwards | `Port Forward Table V2`/`V3` | Local and dynamic forwards (§11) | **Partial / likely broken for real files.** Reads `Port Forward Table V2`, else `Port Forward Table`; **V3 is not read**. `parse_forward_table` splits the table on commas **and** newlines, but V2 listen endpoints are `host,port` (§11.1), so such entries are split apart. Each entry is parsed as `name\|bind:port\|host:port\|…` (colon-separated), not the documented `name\|[host,]port\|flag\|host\|port`. Reverse detection looks for a `reverse` marker in the name or trailing fields. Empty target host → Dynamic. There is no forward-table test. |
-| Forwards | `Reverse Forward Table V2`/`V3` | Remote forwards | **Not implemented.** Neither key is read. |
+| Forwards | `Port Forward Table V2`/`V3` | Local and dynamic forwards (§11) | **Supported.** V3 is used when it has entries, otherwise V2. Each key uses its own layout (§11.1, §11.2); a V3 entry must start with a numeric flag. Entries are split on `\|` before the listen field's comma is handled. IPv6 brackets are removed. Malformed entries are skipped with a warning. Non-loopback `-L`/`-D` binds keep `allow_non_loopback = false` and warn. Tested (`imports_v2_local_dynamic_and_reverse_forwards`, `imports_v3_forwards_and_skips_malformed_entries`). |
+| Forwards | `Reverse Forward Table V2`/`V3` | Remote forwards | **Supported.** Imported as Remote forwards after the local table, with the same layout rules. `socks` entries in a reverse table are skipped with a warning. |
 | Terminal | `Emulation`, `Enable Xterm-256color` | Map to `Emulation` (§12.1) | **Partial.** `vt100`, `vt220`, `linux`, `xterm`, `xterm-256color`/`xterm256` map directly; others warn and inherit. `VT102`, `ANSI`, `VT320` are not mapped. `Enable Xterm-256color` is not read. |
 | Terminal | `Normal Font v2` / `Mac Normal Font v2` | Decode family and point size (§12.2) | **Not implemented** (blobs not decoded). Instead, plain `Font Name` and `Font Size` keys are read if present; size is the absolute value, accepted for 6–96 and clamped. |
 | Terminal | `Scrollback` | Map to `scrollback_lines` | **Supported.** |
-| Terminal | `Color Scheme` | Map by name | **Not implemented.** |
-| Keepalive | `Idle NO-OP Check`, `Idle NO-OP Timeout` | Map to `keepalive_secs` | **Not implemented.** |
+| Terminal | `Color Scheme` | Map by name | **Supported** for built-in schemes: matched case-insensitively; `<None>`, `System Color Scheme` and empty inherit; unknown names warn and inherit. Custom schemes in `sessions.toml` are not matched. |
+| Keepalive | `Idle NO-OP Check`, `Idle NO-OP Timeout` | Map to `keepalive_secs` | **Partial.** For SSH2 sessions, `Idle NO-OP Check` = 1 sets `keepalive_secs` to `Idle NO-OP Timeout` (60 if missing or 0). `Idle NO-OP Check` = 0, SecureCRT's default, inherits VaultCRT's keepalive instead of disabling it. Other protocols are left unchanged. |
 | Logging | `Log Filename V2` / `Log Filename`, `Start Log Upon Connect`, `Log Timestamp Each Line` | Map to `logging` (§12.4) | **Partial.** Template copied as written (no `${VDS_*}` expansion or token translation). `auto_start` from `Start Log Upon Connect`. `append` = false only when `Log Mode` = 0. `timestamp_lines` is always false; `Log Timestamp Each Line` is not read. |
 | Logon | Login scripts | Warn when enabled | **Partial.** Warns `login script skipped` only when a key containing "login script" exists **and** `Login Script V3` is non-empty. `Use Login Script` and V4 are not checked. VaultCRT now has `logon_actions`, but nothing is converted into them. |
 | Extras | `Description` | Report only | **Skipped** in effect: ignored silently. |
@@ -61,7 +62,7 @@ Legend: **Supported** = implemented as specified in this document (tests noted w
 | Extras | XML `Files` key | Report count | **Skipped** in effect: ignored silently; nothing written. |
 | Merge | Duplicates in the target folder | Non-destructive | **Supported.** `DuplicatePolicy`: Skip (default), Rename (`name (2)`, `name (3)`), Overwrite (keeps the id). Folders with the same name are reused. Preview checkboxes deselect sessions. |
 
-**Summary.** Implemented: container walking, XML structure, encoding basics, protocol/host/port/user, identity file path, password skipping, session jump hosts, scrollback, and merge policies. Partial: XML dword base, `Z:` decoding, `Default.ini` handling, unsupported protocols (imported as SSH2 instead of skipped), jump resolution details, and especially port-forward tables. Not implemented: `.zip`, `Default_*` templates, filename escape tokens, global public key, font blobs, color scheme, keepalive, reverse forwards, and V3 forward tables.
+**Summary.** Implemented: container walking, XML structure and decimal dwords, `Z:` and `<array>` lists, encoding basics, `Default_*` template skipping, protocol/host/port/user, identity file path, password skipping, session jump hosts, V2/V3 local and reverse forwards, scrollback, color scheme and merge policies. Partial: `Default.ini` handling, unsupported protocols (imported as SSH2 instead of skipped), jump resolution details and keepalive. Not implemented: `.zip`, filename escape tokens, global public key and font blobs.
 
 ---
 
@@ -219,7 +220,7 @@ Windows file systems are case-insensitive, so two sessions cannot differ only by
 | `<array name="K"><string>item</string>…</array>` or `<array name="K"/>` | `Z:"K"=count` + items | Each child `string` is one list item. |
 | `<binary name="K">f2 ff ff …</binary>` | `B:"K"=size` + hex lines | Space-separated hex bytes. |
 
-**DWORD base.** Two MIT projects parse XML `<dword>` as hexadecimal, and at least one accepts either. Real SecureCRT 9.x exports use decimal: values such as `6000` (XServer Port) and `4294967293` cannot be hex-only readings of the same setting, and `22` for `[SSH2] Port` would be 34 if read as hex. **Rule:** parse XML dwords as decimal. Only if the text starts with `0x`/`0X`, or contains `a`–`f` letters, parse it as hex. If it is still invalid, treat the key as absent and warn.
+**DWORD base.** Two MIT projects parse XML `<dword>` as hexadecimal, and at least one accepts either. Real SecureCRT 9.x exports use decimal: values such as `6000` (XServer Port) and `4294967293` cannot be hex-only readings of the same setting, and `22` for `[SSH2] Port` would be 34 if read as hex. **Rule:** parse XML dwords as decimal only. If the text is not a valid decimal `u32`, treat the key as absent. Hex is used only for `.ini` `D:` lines.
 
 ### 5.3 Common intermediate representation
 
@@ -382,7 +383,7 @@ From the ordered list in `SSH2 Authentications V2`:
 
 ### 9.6 Keepalive
 - `Idle NO-OP Check` = 1 → `keepalive_secs` = `Idle NO-OP Timeout` (default 60 if missing).
-- `Idle NO-OP Check` = 0 → `keepalive_secs` = 0 (disabled).
+- `Idle NO-OP Check` = 0 → inherit. This is SecureCRT's default, so mapping it to 0 would turn off VaultCRT's keepalive on almost every imported session.
 - Missing → inherit.
 
 ## 10. Jump hosts (`Firewall Name`)
@@ -444,14 +445,14 @@ Flag | Name | [ListenHost,]ListenPort | HostFlag | TargetHost | TargetPort | …
 
 The meaning of `Flag` is unverified. It is probably "disabled" or an entry type. Import the entry as enabled and add an info entry when `Flag` is not `0` (Q2).
 
-Detection: if field 0 is a small integer (`0` or `1`) and the key name ends in `V3`, use the V3 layout. Otherwise use V2. For a table named V2, always use V2.
+Detection: the key name decides the layout. A V3 table always uses the V3 layout and requires a numeric leading `Flag`; a V2 table always uses V2.
 
 ### 11.3 Conversion
 For each item of the **local** table (`Port Forward Table …`):
 1. Split on `|` and trim each field.
 2. Locate the fields per §11.1/§11.2.
 3. Parse the listen endpoint: if it contains `,`, split into bind host and bind port; otherwise the bind host is empty and the value is the bind port. An empty bind host → `127.0.0.1`. Accept bracketed IPv6 such as `[::1],8080`.
-4. If the target starts with `socks` (case-insensitive), the kind is `Dynamic`. `target_host` and `target_port` stay empty/0.
+4. If the target is `socks` or starts with `socks,` (case-insensitive), the kind is `Dynamic`. `target_host` and `target_port` stay empty/0.
 5. Otherwise the kind is `Local`. If `HostFlag` = 0 or the target host is empty, `target_host` = `127.0.0.1`, which means "the SSH server itself". Otherwise `target_host` = the target field.
 6. Ports must be 1–65535. Skip the entry with a warning if not.
 
@@ -764,8 +765,8 @@ Create these synthetic fixtures under `crates/core/tests/fixtures/securecrt/`. D
 
 ## 18. Open questions (need real SecureCRT samples)
 
-- **Q1.** V2 forward layout: confirm with a real non-empty `Port Forward Table V2`. VanDyke's documentation is used here; one MIT fixture disagrees. *Implementation note:* still open. The importer uses neither layout: it expects colon-separated `bind:port` / `host:port` fields and splits entries on commas (section 19.5). A real sample would settle both the format and the fix.
-- **Q2.** V3 layout: meaning of the leading flag, how disabled entries and dynamic (`socks,`) entries are encoded in V3, and any trailing fields. *Implementation note:* still open, and V3 tables are not read at all today.
+- **Q1.** V2 forward layout: confirm with a real non-empty `Port Forward Table V2`. VanDyke's documentation is used here; one MIT fixture disagrees. *Implementation note:* still open. Since alpha.15 the importer uses the documented V2 layout (§11.1).
+- **Q2.** V3 layout: meaning of the leading flag, how disabled entries and dynamic (`socks,`) entries are encoded in V3, and any trailing fields. *Implementation note:* still open. Since alpha.15 V3 tables are read with the §11.2 layout, and a non-zero flag is imported as enabled with a warning.
 - **Q3.** Whether `Session:` jump paths can be relative to the current folder or use other prefixes.
 - **Q4.** Whether XML key names keep filename escape tokens (`[SLASH]` etc.) or show the real characters, and how names containing `:` appear.
 - **Q5.** Telnet port key: `Port` vs `[Telnet] Port` across versions. *Implementation note:* still open. The importer reads `[TELNET] Port` and `[RAW] Port`, not the plain `Port` key.
@@ -777,20 +778,20 @@ Create these synthetic fixtures under `crates/core/tests/fixtures/securecrt/`. D
 
 ## 19. Current implementation: differences and suspected bugs
 
-This section records how `crates/core/src/import/securecrt.rs` and `crates/core/src/import/mod.rs` (as of `e8906db`) differ from the intended behavior in §4–§13. Items marked **Suspected bug** produce wrong results for inputs that real SecureCRT files are expected to contain; they were found by reading the code, not by running it against real SecureCRT files.
+This section records how `crates/core/src/import/securecrt.rs` and `crates/core/src/import/mod.rs` differ from the intended behavior in §4–§13. Items marked **Fixed (alpha.15)** were resolved in alpha.15.
 
 ### 19.1 Parsing
 
-1. **Suspected bug — XML `<dword>` base.** `dword()` parses every dword with radix 16, for `.ini` and XML alike. Real XML exports write decimal (§5.2), so XML ports, scrollback and flags are misread (`22` → 34, `2222` → 8738), or dropped when the decimal text contains 8 or 9 and exceeds 32 bits. The XML test fixture uses hex dwords (`00000016`), so tests pass.
-2. **Suspected bug — `Z:` values.** §4.2 describes `Z:` as a hex count followed by text item lines. `parse_ini` instead takes the text after the first comma on the header (plus joined continuation lines) and hex-decodes it. A `Z:` value written in the documented form therefore usually becomes empty. `Z:` carries the port-forward tables, login scripts and descriptions.
-3. **XML `<array>` not read.** `parse_xml_tree` handles `dword`, `string`, `binary` and `qword` only. Array values (forward tables, descriptions) never reach the session map.
+1. **Fixed (alpha.15) — XML `<dword>` base.** XML dwords are parsed as decimal; only `.ini` `D:` lines are hex. The XML fixture uses decimal values and checks that 2222 imports as 2222.
+2. **Fixed (alpha.15) — `Z:` values.** `Z:` is read as a hex count followed by that many item lines.
+3. **Fixed (alpha.15) — XML `<array>`.** `<array>` elements are read as lists of `<string>` children and share list handling with `Z:`.
 4. `B:` blobs are not assembled, so font blobs are unavailable (§12.2).
 5. Key lookup is case-sensitive; §4.2 rule 6 asks for case-insensitive matching.
 6. UTF-16BE is not detected; invalid UTF-8 is replaced silently.
 
 ### 19.2 Structure and names
 
-7. Top-level `Default_*.ini` templates and XML `Default_*` keys are imported as sessions (E10 expects them skipped).
+7. **Fixed (alpha.15).** Top-level `Default_*.ini` templates and XML `Default_*` keys are skipped and listed as skipped.
 8. `Is Session` = 0 is not honored.
 9. Filename escape tokens such as `[SLASH]` are not decoded (E13).
 10. `.zip` input is not accepted.
@@ -804,7 +805,7 @@ This section records how `crates/core/src/import/securecrt.rs` and `crates/core/
 15. `auth_method` is set to `PublicKey` only when `Use Identity File` ≠ 0 and an identity file exists; `SSH2 Authentications V2` is ignored (§9.5).
 16. Fonts come from plain `Font Name` / `Font Size` keys, not from `Normal Font v2`.
 17. Logging: `Log Timestamp Each Line` is ignored (`timestamp_lines` = false); `append` follows `Log Mode`; templates are not translated.
-18. Not mapped at all: `Color Scheme`, `Idle NO-OP Check`/`Idle NO-OP Timeout`, `Enable Xterm-256color`, `Enable Agent Forwarding` (VaultCRT now has `forward_agent`).
+18. **Partly fixed (alpha.15).** `Color Scheme` and an enabled `Idle NO-OP Check`/`Idle NO-OP Timeout` are mapped. Still not mapped: `Enable Xterm-256color`, `Enable Agent Forwarding` (VaultCRT now has `forward_agent`).
 
 ### 19.4 Jump hosts
 
@@ -816,14 +817,14 @@ This section records how `crates/core/src/import/securecrt.rs` and `crates/core/
 
 ### 19.5 Port forwards
 
-24. **Suspected bug — entry splitting.** `parse_forward_table` splits the table on `,`, `\n` and `\r`, but V2 listen endpoints are written `host,port` (§11.1), so such entries break into fragments and are reported as unrecognized.
-25. **Suspected bug — field layout.** Entries are read as `name|bind:port|host:port|…`: field 1 must contain `:`, and field 2 is split on `:` into target host and port. The documented V2 layout `name|[host,]port|flag|host|port` (§11.1) does not match, so a documented entry such as `test2|22|1|remote|2222||` is rejected (field 1 `22` has no `:`).
-26. `Port Forward Table V3` and both `Reverse Forward Table` keys are not read, so V3 local/dynamic forwards and all remote forwards are lost without a warning.
-27. There is no test for forward tables.
+24. **Fixed (alpha.15) — entry splitting.** Each list item is one entry, split on `|` before any comma is handled.
+25. **Fixed (alpha.15) — field layout.** Entries follow the documented V2 and V3 layouts.
+26. **Fixed (alpha.15).** `Port Forward Table V3` and both `Reverse Forward Table` keys are read.
+27. **Fixed (alpha.15).** Forward tables have fixture tests for local, dynamic, remote, bound-address, IPv6 and malformed entries.
 
 ### 19.6 Report
 
-28. There are no info-level messages; unmapped keys are ignored silently. Warnings exist for passwords, login scripts (only `Login Script V3`), unsupported protocols/emulations, named firewalls, unresolved jumps and unrecognized forward entries.
+28. There are no info-level messages; unmapped keys are ignored silently. Warnings exist for passwords, login scripts (only `Login Script V3`), unsupported protocols/emulations, named firewalls, unresolved jumps, unrecognized forward entries, non-loopback forward binds, non-zero V3 flags and unavailable color schemes.
 
 ## Appendix A. Sources
 

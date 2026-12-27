@@ -100,7 +100,7 @@ pub const AUTH_CHOICES: [AuthMethod; 4] = [
 
 pub fn auth_label(a: AuthMethod) -> &'static str {
     match a {
-        AuthMethod::Auto => "Auto (agent, then password)",
+        AuthMethod::Auto => "Auto (key file, then password)",
         AuthMethod::Password => "Password",
         AuthMethod::PublicKey => "Public Key (key file)",
         AuthMethod::Agent => "SSH Agent",

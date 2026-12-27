@@ -148,6 +148,28 @@ pub struct SchemeRgb {
     pub ansi: [[u8; 3]; 16],
 }
 
+/// Names of the built-in color schemes (defined in `vaultcrt-term`).
+pub const BUILTIN_SCHEME_NAMES: &[&str] = &[
+    "TernaryShell Dark",
+    "TernaryShell Light",
+    "Solarized Dark",
+    "Solarized Light",
+    "Dracula",
+    "Nord",
+    "Gruvbox Dark",
+    "Monokai",
+    "Tomorrow Night",
+    "GitHub Light",
+];
+
+/// The canonical name of the built-in scheme called `name` (case-insensitive).
+pub fn builtin_scheme_name(name: &str) -> Option<&'static str> {
+    BUILTIN_SCHEME_NAMES
+        .iter()
+        .copied()
+        .find(|n| n.eq_ignore_ascii_case(name.trim()))
+}
+
 /// Finds a custom scheme by name (case-insensitive).
 pub fn find_custom_scheme<'a>(
     schemes: &'a [ColorSchemeDef],

@@ -323,6 +323,9 @@ pub struct SshConnectParams {
     pub forward_agent: bool,
     /// Custom algorithm lists for the destination (and raw jump hops).
     pub ssh_algorithms: vaultcrt_core::shorthand::SshAlgorithms,
+    /// Key file tried on the destination before `auth` (Auto authentication with a key
+    /// file). If the key does not log in, authentication continues with `auth`.
+    pub auto_key_file: Option<PathBuf>,
 }
 
 impl SshConnectParams {
@@ -1309,7 +1312,19 @@ async fn authenticate_jump_hop(
     clock: &PromptClock,
 ) -> Result<()> {
     let username = hop.username.as_deref().unwrap_or(&params.username);
-    let source = hop_auth_source(hop, &params.auth, params.reuse_auth_on_jump_hosts);
+    let source = match (
+        hop_auth_source(hop, &params.auth, params.reuse_auth_on_jump_hosts),
+        &params.auto_key_file,
+    ) {
+        (HopAuthSource::Destination(_), Some(path)) => {
+            HopAuthSource::Destination(SshAuth::KeyFile {
+                path: path.clone(),
+                passphrase: None,
+                certificate: params.certificate_file.clone(),
+            })
+        }
+        (source, _) => source,
+    };
     // Certificates: the hop's own explicit certificate (or the one carried by its own key),
     // and its ~/.ssh/config CertificateFile. A hop reusing the destination credentials
     // (opt-in only) also reuses the destination's certificate.
@@ -1448,6 +1463,50 @@ async fn authenticate_destination(
         ssh_config_cert: params.ssh_config_certificate_file.clone(),
         clock,
     };
+    if let Some(path) = &params.auto_key_file {
+        let passphrase = if key_needs_passphrase(path) {
+            let Some(prompt) = &params.hop_auth_prompt else {
+                bail!("cancelled by user");
+            };
+            let answer = clock
+                .during(prompt(HopAuthChallenge {
+                    index: total,
+                    total,
+                    is_destination: true,
+                    username: params.username.clone(),
+                    host: params.host.clone(),
+                    port: params.port,
+                    session_name: params.session_name.clone(),
+                    kind: HopAuthKind::Passphrase,
+                    retry: false,
+                }))
+                .await;
+            let Some(secret) = answer else {
+                bail!("cancelled by user");
+            };
+            Some(secret)
+        } else {
+            None
+        };
+        let key = SshAuth::KeyFile {
+            path: path.clone(),
+            passphrase,
+            certificate: params.certificate_file.clone(),
+        };
+        let attempt = attempt_auth(handle, &ctx, &key).await;
+        if maybe_kbd_interactive(
+            handle,
+            params,
+            &ctx,
+            attempt,
+            known_password(&params.auth),
+            false,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+    }
     if !params.destination_auth_prompt {
         return authenticate_handle(handle, params, &ctx, &params.auth).await;
     }
@@ -2356,6 +2415,7 @@ mod cert_advertisement_tests {
             connect_timeout_secs: 0,
             forward_agent: false,
             ssh_algorithms: Default::default(),
+            auto_key_file: None,
         }
     }
 

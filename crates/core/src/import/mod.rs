@@ -38,8 +38,17 @@ pub enum JumpRef {
     ImportedPath(String),
     /// Another imported session, by name/alias.
     ImportedName(String),
-    /// Raw `[user`]host[:port]` spec.
+    /// Raw `[user@]host[:port]` spec.
     Spec(String),
+}
+
+/// Warning for an imported -L/-D forward on a non-loopback address, which stays subject
+/// to the per-forward opt-in.
+fn non_loopback_warning(rule: &crate::config::PortForward) -> String {
+    format!(
+        "port forward {} listens on a non-loopback address; it will not start until you allow non-loopback binding for it",
+        rule.describe()
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -318,19 +327,31 @@ pub fn merge_bundle(
         for r in &p.refs {
             let (found, label, keep_spec) = match r {
                 JumpRef::Spec(spec) => {
-                    // A ProxyJump token such as user@alias:port that names an imported alias
-                    // becomes a session reference; anything else stays a raw spec.
-                    let alias = ssh_config::jump_alias(spec);
-                    let linked = by_name
-                        .get(&alias.to_ascii_lowercase())
-                        .filter(|v| v.len() == 1)
-                        .map(|v| v[0]);
+                    // Link a ProxyJump hop to the imported session with that alias only when
+                    // the hop's user and port are unset or equal to that session's.
+                    let mut linked = None;
+                    if let Some(hop) = ssh_config::parse_jump_hop(spec)
+                        && let Some(&id) = by_path.get(&hop.host)
+                        && id != p.id
+                        && let Some((_, target)) = tree.resolve_session(id)
+                    {
+                        let user_ok = hop.user.as_ref().is_none_or(|u| *u == target.username);
+                        let port_ok = hop.port.is_none_or(|port| port == target.port);
+                        if user_ok && port_ok {
+                            linked = Some(id);
+                        } else {
+                            report.warnings.push(format!(
+                                "{}: jump host {spec} overrides the user or port of \"{}\"; kept as an inline hop",
+                                p.path, hop.host
+                            ));
+                        }
+                    }
                     match linked {
-                        Some(id) if id != p.id => {
+                        Some(id) => {
                             entries.push(JumpHostEntry::Session { session_id: id });
                             report.resolved_jumps += 1;
                         }
-                        _ => entries.push(JumpHostEntry::Spec { spec: spec.clone() }),
+                        None => entries.push(JumpHostEntry::Spec { spec: spec.clone() }),
                     }
                     continue;
                 }

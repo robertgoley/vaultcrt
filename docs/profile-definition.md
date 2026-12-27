@@ -18,6 +18,7 @@
 | 2026-12-27 | 0.1.3 | Added the `paste_control_chars` preference. |
 | 2026-12-27 | 0.1.4 | `copy_selection_to_clipboard` now defaults to `true`. |
 | 2026-12-27 | 0.2 | Implemented all 11 shorthand UI elements and recorded their locations. Added the `environment` and `ssh_algorithms` fields. |
+| 2026-12-27 | 0.3 | Alpha.15 importer fixes: updated the mapping columns and gap list for keepalive, certificate, agent forwarding, connect timeout, color scheme, auth method, jump hosts and forwards. |
 
 ## Contents
 
@@ -103,7 +104,7 @@ Imported sessions are stored as overrides under the chosen target folder, so the
 
 Types: `SessionConfig` holds concrete values; `SessionOverride` holds the same fields as options. "Default" is the built-in value in `SessionConfig::default()`. Enum values are written in kebab-case (`local-shell`, `public-key`, `xterm256-color`).
 
-Mapping columns describe **what the current code does** at `e8906db`: "SecureCRT import" = `crates/core/src/import/securecrt.rs`, "ssh_config import" = `crates/core/src/import/ssh_config.rs`, "ssh_config export" = `crates/core/src/export/ssh_config.rs`. "—" means not mapped.
+Mapping columns describe **what the current code does** as of alpha.15: "SecureCRT import" = `crates/core/src/import/securecrt.rs`, "ssh_config import" = `crates/core/src/import/ssh_config.rs`, "ssh_config export" = `crates/core/src/export/ssh_config.rs`. "—" means not mapped.
 
 ### 3.1 Connection
 
@@ -118,12 +119,12 @@ Mapping columns describe **what the current code does** at `e8906db`: "SecureCRT
 
 | Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
 |---|---|---|---|---|---|---|
-| `auth_method` | `auto`, `password`, `public-key`, `agent`, `keyboard-interactive`, `kerberos-gssapi` (stub), `pkcs11` (stub) | `auto` | Replace | `public-key` when `Use Identity File` ≠ 0 and an identity file is set; otherwise inherit | `public-key` when an `IdentityFile` is set; otherwise inherit | — |
+| `auth_method` | `auto`, `password`, `public-key`, `agent`, `keyboard-interactive`, `kerberos-gssapi` (stub), `pkcs11` (stub) | `auto` | Replace | `public-key` when `Use Identity File` ≠ 0 and an identity file is set; otherwise inherit | From `PreferredAuthentications` or `PasswordAuthentication no`; otherwise inherit. `auto` with an `identity_file` tries the key first, then falls back | — |
 | `identity_file` | optional string (path) | unset | Replace | `Identity Filename V2`, else `Identity Filename` | First `IdentityFile` only (`none` → unset) | `IdentityFile` |
-| `certificate_file` | optional string (path to `*-cert.pub`) | unset | Replace; `""` clears | — | — (connect-time `~/.ssh/config` lookup still applies) | — |
+| `certificate_file` | optional string (path to `*-cert.pub`) | unset | Replace; `""` clears | — | First `CertificateFile` (connect-time `~/.ssh/config` lookup applies when unset) | — |
 | `credential_ref` | optional string: key in the credential store, `local://<key>`, or `openbao://…` (stub) | unset | Replace | — (saved `Password` / `Password V2` blobs are never imported; warning) | — | Never written |
 | `allow_legacy_ssh_algorithms` | bool | `false` | Replace | — | — | — |
-| `forward_agent` | bool | `false` | Replace | — (`Enable Agent Forwarding` not read) | — (`ForwardAgent` not read) | — |
+| `forward_agent` | bool | `false` | Replace | — (`Enable Agent Forwarding` not read) | `ForwardAgent yes`/`no` | — |
 
 Passwords and key passphrases are never stored in `sessions.toml`. `credential_ref` only names an entry in the OS keyring or the encrypted `vault.enc`.
 
@@ -131,7 +132,7 @@ Passwords and key passphrases are never stored in `sessions.toml`. `credential_r
 
 | Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
 |---|---|---|---|---|---|---|
-| `jump_hosts` | list of `{ kind = "session", session_id = "…" }` or `{ kind = "spec", spec = "[user@]host[:port]" }`, outermost hop first | `[]` | Whole-list replace | `Firewall Name` = `Session:<path>` with `Use Firewall` ≠ 0 → `session` reference resolved after insertion; named firewalls → warning | `ProxyJump` tokens: a bare imported alias → `session`; a token whose host part (after stripping a port or a backtick-separated user) uniquely names an imported alias → `session` at merge, which drops a hop port override; `user@alias` tokens are not linked and stay `spec` | `ProxyJump`, session references written as their exported alias |
+| `jump_hosts` | list of `{ kind = "session", session_id = "…" }` or `{ kind = "spec", spec = "[user@]host[:port]" }`, outermost hop first | `[]` | Whole-list replace | `Firewall Name` = `Session:<path>` with `Use Firewall` ≠ 0 → `session` reference resolved after insertion; named firewalls → warning | `ProxyJump` hops: an imported alias whose user and port are unset or equal → `session`; otherwise an inline `spec` keeping its user and port | `ProxyJump`, session references written as their exported alias |
 | `proxy_jump` | optional string, legacy comma-separated specs | unset | Replace | — | — | Used only when `jump_hosts` is empty (legacy fallback) |
 | `reuse_auth_on_jump_hosts` | bool | `false` | Replace | — | — | — |
 
@@ -157,7 +158,7 @@ Import/export mapping (the SecureCRT forward parser has suspected layout bugs; s
 
 | Source | Behavior |
 |---|---|
-| SecureCRT `Port Forward Table V2` / `Port Forward Table` | Best-effort parse of `name\|bind:port\|host:port\|…` entries; a `reverse` marker makes it `remote`; empty target makes it `dynamic`. `Port Forward Table V3` and `Reverse Forward Table V2`/`V3` are not read. |
+| SecureCRT `Port Forward Table V2`/`V3`, `Reverse Forward Table V2`/`V3` | Parsed per the documented layouts; `socks,` targets become `dynamic`, reverse tables become `remote`. Malformed entries are skipped with a warning. |
 | ssh_config `LocalForward`, `RemoteForward`, `DynamicForward` | TCP forms mapped; `*` bind → `0.0.0.0`; Unix-socket forms dropped silently. |
 | Export | One line per bind address; SOCKS5 auth settings produce a warning and are not written. |
 
@@ -165,8 +166,8 @@ Import/export mapping (the SecureCRT forward parser has suspected layout bugs; s
 
 | Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
 |---|---|---|---|---|---|---|
-| `keepalive_secs` | u64 seconds | 30 | Replace | — (`Idle NO-OP Check` / `Idle NO-OP Timeout` not read) | — (`ServerAliveInterval` not read) | `ServerAliveInterval` when > 0 |
-| `ssh_connect_timeout_secs` | u64 seconds, 0 disables | 15 | Replace | — | — (`ConnectTimeout` not read) | — |
+| `keepalive_secs` | u64 seconds | 30 | Replace | `Idle NO-OP Timeout` when `Idle NO-OP Check` is on (SSH2); otherwise inherit | `ServerAliveInterval` (0 = off) | `ServerAliveInterval`, including 0 |
+| `ssh_connect_timeout_secs` | u64 seconds, 0 disables | 15 | Replace | — | `ConnectTimeout` | — |
 | `auto_reconnect` | bool | `false` | Replace | — | — | — |
 | `auto_reconnect_max_attempts` | u32 | 5 | Replace | — | — | — |
 | `anti_idle` | bool (Telnet/Raw only) | `false` | Replace | — | — | — |
@@ -178,7 +179,7 @@ Import/export mapping (the SecureCRT forward parser has suspected layout bugs; s
 | Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
 |---|---|---|---|---|---|---|
 | `emulation` | `vt100`, `vt220`, `linux`, `xterm`, `xterm256-color` | `xterm256-color` | Replace | `Emulation` (VT100, VT220, Linux, Xterm, Xterm-256color); others → warning, inherit | — | — |
-| `color_scheme` | string (scheme name) | `"TernaryShell Dark"` | Replace | — (`Color Scheme` not read) | — | — |
+| `color_scheme` | string (scheme name) | `"TernaryShell Dark"` | Replace | `Color Scheme` when it names a built-in scheme | — | — |
 | `font_family` | optional string (family or `.ttf`/`.otf` path) | unset (built-in font) | Replace; `""` clears | `Font Name` | — | — |
 | `font_size` | f32, 8.0–32.0 | 14.0 | Replace, clamped | `Font Size` (absolute value, accepted if 6–96) | — | — |
 | `foreground_color` | optional HTML color | unset (scheme) | Replace; `""` clears | — | — | — |
@@ -250,14 +251,14 @@ These are not per-session profile fields, but they are stored in the same file a
 |---|---|---|
 | Multiple identity files | ssh_config `IdentityFile` (accumulates) | Only the first is imported |
 | `IdentitiesOnly`, `IdentityAgent` | ssh_config | Dropped |
-| Auth method order | SecureCRT `SSH2 Authentications V2`; ssh_config `PreferredAuthentications` and the `*Authentication` switches | Not read |
+| Auth method order | SecureCRT `SSH2 Authentications V2`; ssh_config `PreferredAuthentications` and the `*Authentication` switches | Only one method is stored; `PreferredAuthentications` and `PasswordAuthentication no` pick it |
 | Global public key | SecureCRT `Use Global Public Key` + `SSH2.ini` | Not read |
-| Agent forwarding | SecureCRT `Enable Agent Forwarding`; ssh_config `ForwardAgent` | Native `forward_agent` exists, but neither importer maps it |
-| Client certificate | ssh_config `CertificateFile` | Native `certificate_file` exists, but the importer does not map it |
-| Keepalive | SecureCRT `Idle NO-OP *`; ssh_config `ServerAliveInterval`, `ServerAliveCountMax` | Native `keepalive_secs` exists; importers do not map it; no count-max field |
-| Connect timeout | ssh_config `ConnectTimeout` | Native `ssh_connect_timeout_secs` exists; importer does not map it |
-| Reverse forwards | SecureCRT `Reverse Forward Table V2`/`V3` | Not read |
-| Newer forward tables | SecureCRT `Port Forward Table V3` | Not read |
+| Agent forwarding | SecureCRT `Enable Agent Forwarding`; ssh_config `ForwardAgent` | Mapped from ssh_config; SecureCRT's key is not read |
+| Client certificate | ssh_config `CertificateFile` | Mapped (first entry) |
+| Keepalive | SecureCRT `Idle NO-OP *`; ssh_config `ServerAliveInterval`, `ServerAliveCountMax` | Mapped; no count-max field |
+| Connect timeout | ssh_config `ConnectTimeout` | Mapped |
+| Reverse forwards | SecureCRT `Reverse Forward Table V2`/`V3` | Mapped |
+| Newer forward tables | SecureCRT `Port Forward Table V3` | Mapped |
 | Unix-socket forwards, remote dynamic (`-R port` SOCKS) | ssh_config | Dropped silently |
 | `ClearAllForwardings`, `GatewayPorts`, `ExitOnForwardFailure` | ssh_config | Ignored |
 | `ProxyCommand` | ssh_config | Ignored |
@@ -268,13 +269,13 @@ These are not per-session profile fields, but they are stored in the same file a
 | Compression | ssh_config `Compression` | No field |
 | Host key policy | ssh_config `StrictHostKeyChecking`, `UserKnownHostsFile`, `HostKeyAlias` | No per-session field |
 | Address family / bind | ssh_config `AddressFamily`, `BindAddress` | No field |
-| Color scheme | SecureCRT `Color Scheme` | Native field exists; importer does not map it |
+| Color scheme | SecureCRT `Color Scheme` | Mapped to built-in schemes only |
 | Log timestamps | SecureCRT `Log Timestamp Each Line` | Native field exists; importer does not map it |
 | Description / notes | SecureCRT `Description` | No field |
 | Character encoding | SecureCRT `Output Transformer Name` | No field (terminal is UTF-8) |
 | Login scripts | SecureCRT `Login Script*` | Warning only; native `logon_actions` exist but scripts are encrypted and not imported |
 
-Implementation differences and suspected importer bugs are listed in §19 of each companion definition. Several rows are **importer gaps, not schema gaps**: `forward_agent`, `certificate_file`, `keepalive_secs`, `ssh_connect_timeout_secs`, `color_scheme` and `logging.timestamp_lines` already exist. Mapping them needs no schema change.
+Implementation differences and suspected importer bugs are listed in §19 of each companion definition. Some rows are **importer gaps, not schema gaps**: `logging.timestamp_lines`, SecureCRT's `Enable Agent Forwarding`, `environment` and `ssh_algorithms` already have native fields. Mapping them needs no schema change.
 
 ### 5.2 Recommended additions
 

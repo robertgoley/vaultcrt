@@ -4,7 +4,7 @@
 
 **See also.** [securecrt-import-definition.md](securecrt-import-definition.md), the companion spec for #7 Type 1 (SecureCRT `.ini` trees and XML exports). [`profile-definition.md`](profile-definition.md) describes the VaultCRT session schema these imports map into.
 
-**Status.** Living reference. The OpenSSH importer and exporter were implemented in alpha.8 (#7, #8); the support-status table and section 3 record what `main` at `e8906db` (alpha.13) actually does, checked against the code for alpha.14. The remaining sections describe the format and the intended behavior. Originally written from the OpenSSH **10.6p2** sources: `ssh_config.5` (`$OpenBSD: ssh_config.5,v 1.432 2026/09/20$`), `readconf.c`, `readconf.h`, `misc.c` (`argv_split`, `strdelim`, percent/dollar expansion), `match.c`, `ssh.c` (config passes and canonicalization) and `pathnames.h`, all at tag `V_10_6_P2`, commit `d449e662b6b8b8cb20e852d8084c269af1c5e8f1` (tagged 2026-11-04). The less obvious rules were checked against `ssh -G` from OpenSSH 10.0p2 on the research machine; those checks are marked *(verified with `ssh -G`)*. OpenSSH is BSD-licensed. Its behavior is described here in our own words, and no OpenSSH code is copied. VaultCRT's `ssh_config` code is described in [section 3](#3-vaultcrts-ssh_config-parsers-current-state).
+**Status.** Living reference. The OpenSSH importer and exporter were implemented in alpha.8 (#7, #8); the support-status table and section 3 record what the alpha.15 code actually does. The remaining sections describe the format and the intended behavior. Originally written from the OpenSSH **10.6p2** sources: `ssh_config.5` (`$OpenBSD: ssh_config.5,v 1.432 2026/09/20$`), `readconf.c`, `readconf.h`, `misc.c` (`argv_split`, `strdelim`, percent/dollar expansion), `match.c`, `ssh.c` (config passes and canonicalization) and `pathnames.h`, all at tag `V_10_6_P2`, commit `d449e662b6b8b8cb20e852d8084c269af1c5e8f1` (tagged 2026-11-04). The less obvious rules were checked against `ssh -G` from OpenSSH 10.0p2 on the research machine; those checks are marked *(verified with `ssh -G`)*. OpenSSH is BSD-licensed. Its behavior is described here in our own words, and no OpenSSH code is copied. VaultCRT's `ssh_config` code is described in [section 3](#3-vaultcrts-ssh_config-parsers-current-state).
 
 **Maintenance.** When the importer lands, when a new OpenSSH release adds, changes or removes keywords, or when a feature moves between *Supported*, *Partial*, *Not implemented* and *Skipped*, update the support-status table and add a line to the revision history in the same commit. Record the OpenSSH version the change was checked against.
 
@@ -14,10 +14,11 @@
 |---|---|---|
 | 2026-12-22 | 0.1 | Initial version from OpenSSH 10.6p2 (`V_10_6_P2`, commit `d449e66`) and a review of VaultCRT's current parser at `45e874c`. All import features are *Planned*. |
 | 2026-12-27 | 0.2 | Alpha.14: support-status table rewritten against the importer and exporter implemented in alpha.8 as of `e8906db`; section 3 replaced with the current state of the importer, exporter and connect-time parser; added section 19 (implementation differences and suspected bugs); marked open questions answered or affected by the implementation; noted session fields added since alpha.7. |
+| 2026-12-27 | 0.3 | Alpha.15: `ProxyJump` hops parsed into user/host/port and linked only when they agree; `ServerAliveInterval`, `CertificateFile`, `ForwardAgent` and `ConnectTimeout` imported; `IdentityFile` no longer forces public-key login; connect-time `Host` matching made case-sensitive. Status table, §3, §12 and §19 updated. |
 
 ## VaultCRT import support status
 
-Status as of `main` `e8906db` (alpha.13). The OpenSSH importer shipped in alpha.8 (#7) as `crates/core/src/import/ssh_config.rs`; the exporter (#8) is `crates/core/src/export/ssh_config.rs`. The older connect-time parser `crates/net/src/ssh_config.rs` is still used to resolve `ProxyJump` aliases and `CertificateFile` from `~/.ssh/config` when connecting. [§3](#3-vaultcrts-ssh_config-parsers-current-state) compares all three.
+Status as of alpha.15. The OpenSSH importer shipped in alpha.8 (#7) as `crates/core/src/import/ssh_config.rs`; the exporter (#8) is `crates/core/src/export/ssh_config.rs`. The older connect-time parser `crates/net/src/ssh_config.rs` is still used to resolve `ProxyJump` aliases and `CertificateFile` from `~/.ssh/config` when connecting. [§3](#3-vaultcrts-ssh_config-parsers-current-state) compares all three.
 
 Legend: **Supported** = implemented as specified in this document; **Partial** = implemented, but differently from or less completely than specified; **Not implemented** = not built; the specified behavior is still the target; **Skipped** = deliberately not imported.
 
@@ -27,39 +28,39 @@ Legend: **Supported** = implemented as specified in this document; **Partial** =
 | Container | `Include` (globs, `~`, relative paths, nesting) | Follow per §8 | **Partial.** Followed for a local file, depth < 8, at most 64 included files, only regular files. Relative paths are tried beside the imported file first, then under `~/.ssh` (answers Q3 in practice). Globs only in the last path component. No token or `${VAR}` expansion in paths. `Include` inside a `Match` block is skipped. Missing files produce a warning. The include context rules of §8.3 are only partly kept: the enclosing block is restored after the include, but an included file is read even when the enclosing block would not match. |
 | Container | System `/etc/ssh/ssh_config` | Optional, off by default | **Not implemented.** |
 | Lexing | Whitespace / `=` separator, quotes, escapes, comments, CRLF | Parse per §4 | **Partial.** Keywords are case-insensitive; whitespace and `=` separators work; double quotes are honored; CRLF works; a leading BOM is stripped silently. Single quotes are kept as literal characters, backslash escapes are not processed, and a trailing `#` comment is not stripped (its words become extra arguments). A keyword-only line is accepted with no arguments and ignored. |
-| Semantics | First obtained value wins; accumulating keywords | Apply per §5 | **Partial.** First-wins for `HostName`, `Port`, `User`, `IdentityFile`, `ProxyJump`. Forwards accumulate. `IdentityFile none` is remembered as "seen", so a later `IdentityFile` does not apply (correct). |
-| Semantics | `Host` patterns with `*`, `?`, `!` | Case-sensitive matching | **Supported.** The importer's `glob_match` compares case-sensitively. (The connect-time parser in `crates/net` matches case-insensitively.) |
+| Semantics | First obtained value wins; accumulating keywords | Apply per §5 | **Partial.** First-wins for `HostName`, `Port`, `User`, `IdentityFile`, `CertificateFile`, `ProxyJump`, `ServerAliveInterval`, `ConnectTimeout`, `ForwardAgent`, `PreferredAuthentications` and `PasswordAuthentication`. Forwards accumulate. `IdentityFile none` is remembered as "seen", so a later `IdentityFile` does not apply (correct). |
+| Semantics | `Host` patterns with `*`, `?`, `!` | Case-sensitive matching | **Supported.** Both the importer and the connect-time parser in `crates/net` compare case-sensitively. |
 | Semantics | Concrete `Host` aliases → sessions | One session per distinct concrete alias | **Supported**, in order of first appearance, case-sensitive. `Host a b c` gives three sessions. Aliases with invalid characters are not filtered (E56). |
 | Semantics | Wildcard-only or negated-only `Host` lines | No session; options still apply | **Supported.** |
 | Semantics | `Match` blocks | Evaluate statically decidable criteria; skip and warn otherwise | **Not implemented.** `Match` blocks are recognized and never match (`block_matches` returns false), so their options, including `Match all`, are dropped **silently**, with no warning. |
 | Semantics | Canonicalization / `Match final` second pass | Simulate | **Not implemented.** |
 | Defaults | Options before the first `Host`, `Host *`, `Match all` | Folder defaults + sparse overrides (§11.3, mode C) | **Partial.** Options before the first `Host` and in matching wildcard blocks are applied to each alias, but every session stores its full effective values (flat, mode A). No folder defaults are created. `Match all` is ignored. |
 | Connection | `HostName`, `Port`, `User` | Map to `host`, `port`, `username` | **Partial.** `host` = `HostName` with every `%h` replaced by the alias (`%%` is not handled, so `%%h` is wrong), else the alias. `port` = `Port` or 22; an invalid port silently becomes 22. `username` = `User` if non-empty. Tokens other than `%h` are kept literally. |
-| Auth | `IdentityFile` (first entry), `IdentityFile none` | Map first key; `none` report only | **Partial.** The first `IdentityFile` is stored as written (`%d`/`~` not expanded; `~` is expanded later when the key is read). `none` leaves it unset. When an identity file is stored, `auth_method` is set to `PublicKey`. |
-| Auth | Additional `IdentityFile` entries, `CertificateFile` | Report only | **Not implemented** (ignored silently). `certificate_file` now exists on sessions, but the importer does not fill it; at connect time `CertificateFile` from `~/.ssh/config` is still looked up by the connect-time parser when the session has no explicit certificate. |
+| Auth | `IdentityFile` (first entry), `IdentityFile none` | Map first key; `none` report only | **Partial.** The first `IdentityFile` is stored as written (`%d`/`~` not expanded; `~` is expanded later when the key is read). `none` leaves it unset. `auth_method` is left at its default; an Auto session with a key file tries that key first and then falls back to keyboard-interactive or password. |
+| Auth | Additional `IdentityFile` entries, `CertificateFile` | `CertificateFile` → `certificate_file`; extra keys report only | **Partial.** The first `CertificateFile` is stored in `certificate_file`. Additional `IdentityFile` and `CertificateFile` entries are ignored silently. At connect time `CertificateFile` from `~/.ssh/config` is still looked up by the connect-time parser when the session has no explicit certificate. |
 | Auth | `IdentitiesOnly`, `IdentityAgent`, `AddKeysToAgent` | Report only | **Not implemented** (ignored silently). |
-| Auth | `PreferredAuthentications`, `PubkeyAuthentication`, `PasswordAuthentication`, `KbdInteractiveAuthentication` | Assumed mapping to `auth_method` (§12.3) | **Not implemented.** Ignored; `auth_method` is `PublicKey` if an `IdentityFile` is set, otherwise inherited. |
-| Jump hosts | `ProxyJump` (chains, `user@host:port`, URIs, `none`) | `Session` for imported aliases, else `Spec` | **Partial.** Comma-split; `none` → no jumps. A bare alias becomes `JumpRef::ImportedName`; a hop with user (`user@` or the backtick-separated `user` + backtick + `alias` form) or port becomes `JumpRef::Spec`. `merge_bundle` then links a `Spec` to an imported session when the hop's host part is a unique imported alias, when the hop has a port but no user (`bastion:2222`), or uses the backtick-separated `user` + backtick + `alias` form, so the port (and that user) override is lost. A standard `user@alias` hop is **not** linked, because `jump_alias` does not strip `user@`; it stays a `Spec` whose host is the literal `user@alias`. Lookup is case-insensitive. `ssh://` URIs are not normalized. An unknown bare alias becomes a `Spec` holding the alias. |
+| Auth | `PreferredAuthentications`, `PubkeyAuthentication`, `PasswordAuthentication`, `KbdInteractiveAuthentication` | Assumed mapping to `auth_method` (§12.3) | **Partial.** `PreferredAuthentications` and `PasswordAuthentication no` set `auth_method` per §12.3. `PubkeyAuthentication` and `KbdInteractiveAuthentication` are ignored. |
+| Jump hosts | `ProxyJump` (chains, `user@host:port`, URIs, `none`) | `Session` for imported aliases, else `Spec` | **Supported.** Comma-split; `none` → no jumps. Each hop is parsed into user, host and port (`ssh://` URIs normalized). `merge_bundle` links a hop to the imported session whose alias equals the host (case-sensitive) when the hop's user and port are unset or equal to that session's. Otherwise the hop stays an inline `Spec` with its user and port; an overriding hop is reported. Tested (`proxy_jump_keeps_overriding_port_and_user`). |
 | Jump hosts | `ProxyCommand` of the form `ssh -W %h:%p <jump>` | Convert to a jump | **Not implemented.** |
 | Jump hosts | Other `ProxyCommand` values | Report only | **Not implemented** (ignored silently; never executed). |
-| Forwards | `LocalForward`, `RemoteForward`, `DynamicForward` (TCP) | Map to `forwards` | **Partial.** TCP forwards are mapped; brackets are stripped from IPv6; bind `*` → `0.0.0.0`; omitted bind → `127.0.0.1`. Listen port 0 and target port 0 are rejected. Unparsable forwards are dropped silently. Duplicates are not removed. IPv6 round trip with the exporter is tested. |
+| Forwards | `LocalForward`, `RemoteForward`, `DynamicForward` (TCP) | Map to `forwards` | **Partial.** TCP forwards are mapped; brackets are stripped from IPv6; bind `*` → `0.0.0.0`; omitted bind → `127.0.0.1`. Listen port 0 and target port 0 are rejected. Unparsable forwards are dropped silently. Duplicates are not removed. Non-loopback `-L`/`-D` binds keep `allow_non_loopback = false` and warn. IPv6 round trip with the exporter is tested. |
 | Forwards | Unix-socket forwards, remote dynamic (`-R port` SOCKS) | Report only | **Not implemented** (dropped silently). |
 | Forwards | `ClearAllForwardings yes` | Drop forwards | **Not implemented.** |
 | Forwards | `GatewayPorts yes` | Omitted bind becomes `0.0.0.0` | **Not implemented.** |
-| Keepalive | `ServerAliveInterval` | Assumed mapping to `keepalive_secs` | **Not implemented** on import. Note the exporter **writes** `ServerAliveInterval` from `keepalive_secs`, so export → import loses the keepalive. |
-| Keepalive | `ServerAliveCountMax`, `TCPKeepAlive`, `ChannelTimeout` | Report only | **Not implemented** (ignored). |
-| Terminal | `RequestTTY`, `RemoteCommand`, `SetEnv`, `SendEnv`, `EscapeChar` | Report only | **Not implemented** (ignored). |
-| Crypto | `Ciphers`, `MACs`, `KexAlgorithms`, … | Report only | **Not implemented** (ignored). Sessions now have `allow_legacy_ssh_algorithms`, which is not set from these lists. |
+| Keepalive | `ServerAliveInterval` | Assumed mapping to `keepalive_secs` | **Supported.** `ServerAliveInterval` → `keepalive_secs`, with 0 meaning off; time suffixes such as `1m` are accepted. Unset inherits. The exporter writes `ServerAliveInterval` for every session, including 0. Round trip tested (`keepalive_round_trips_through_export`). |
+| Keepalive | `ServerAliveCountMax`, `TCPKeepAlive`, `ChannelTimeout` | Report only | **Partial.** VaultCRT has no `ServerAliveCountMax` field (fixed at 3); a value other than 3 is reported. `TCPKeepAlive` and `ChannelTimeout` are ignored. |
+| Terminal | `RequestTTY`, `RemoteCommand`, `SetEnv`, `SendEnv`, `EscapeChar` | Report only | **Not implemented** (ignored). Sessions now have `environment.set`, which is not filled from `SetEnv`. |
+| Crypto | `Ciphers`, `MACs`, `KexAlgorithms`, … | Report only | **Not implemented** (ignored). Sessions now have `allow_legacy_ssh_algorithms` and `ssh_algorithms`, which are not set from these lists. |
 | Host keys | `StrictHostKeyChecking`, `UserKnownHostsFile`, `HostKeyAlias`, `UpdateHostKeys` | Report only | **Not implemented** (ignored). |
-| Connection | `ConnectTimeout`, `Compression`, `AddressFamily`, `BindAddress`, `LogLevel` | Report only | **Not implemented** (ignored). Sessions now have `ssh_connect_timeout_secs`, which is not set from `ConnectTimeout`. |
-| Connection | `ForwardAgent` | (not listed originally) | **Not implemented.** Sessions now have `forward_agent`; the importer does not set it. |
+| Connection | `ConnectTimeout`, `Compression`, `AddressFamily`, `BindAddress`, `LogLevel` | `ConnectTimeout` → `ssh_connect_timeout_secs`; others report only | **Partial.** `ConnectTimeout` → `ssh_connect_timeout_secs`; `none` inherits. The others are ignored. |
+| Connection | `ForwardAgent` | Map to `forward_agent` | **Supported.** `yes`/`no` → `forward_agent`. A socket-path value is reported and not imported. Agent forwarding is only requested on the destination, never on jump hops. |
 | Security | `Match exec`, `KnownHostsCommand`, `LocalCommand`, `ProxyCommand` | Never execute | **Supported**: nothing in the configuration is executed. |
 | Security | `RefuseConnection` | Import with warning | **Not implemented** (ignored). |
 | Legacy | Deprecated/unsupported keywords | Ignore; info entry | **Skipped** in effect: ignored silently. |
-| Other | Remaining keywords in §10 | Report only | **Skipped** in effect: ignored silently. Imported `ssh_config` sessions carry no per-session warnings at all (`session_from_host` sets `warnings: Vec::new()`). |
+| Other | Remaining keywords in §10 | Report only | **Skipped** in effect: ignored silently. Per-session warnings cover invalid keepalive and timeout values, unsupported `ServerAliveCountMax`, `ForwardAgent` and `PreferredAuthentications` values, unrecognized jump hops and non-loopback forwards. |
 | Export | #8 OpenSSH export | Round-trip (§17.1) | **Supported** for `HostName`, `Port`, `User`, `IdentityFile`, `ProxyJump` (session references become aliases; jump hosts outside the scope are included), `LocalForward`/`RemoteForward`/`DynamicForward` (IPv6 bracketed, multi-bind expanded) and `ServerAliveInterval`. Aliases are sanitized to `[A-Za-z0-9._-]`; values with control characters or ` " ` cause the whole session (and sessions jumping through it) to be skipped. Non-SSH2 sessions are skipped. See §17.1. |
 
-**Summary.** Implemented: reading a file, `Include` with limits, case-sensitive `Host` matching, concrete aliases as sessions, wildcard defaults, first-wins, `HostName`/`Port`/`User`, first `IdentityFile`, `ProxyJump` chains with alias linking, and TCP forwards. Not implemented: `Match` blocks (ignored silently), single quotes, escapes and trailing comments, `ProxyCommand`, `ServerAliveInterval`, `CertificateFile`, `ForwardAgent`, `ConnectTimeout`, socket forwards, and any reporting of ignored keywords.
+**Summary.** Implemented: reading a file, `Include` with limits, case-sensitive `Host` matching, concrete aliases as sessions, wildcard defaults, first-wins, `HostName`/`Port`/`User`, first `IdentityFile` and `CertificateFile`, `ProxyJump` chains with alias linking, TCP forwards, `ServerAliveInterval`, `ConnectTimeout`, `ForwardAgent` and basic authentication keywords. Not implemented: `Match` blocks (ignored silently), single quotes, escapes and trailing comments, `ProxyCommand`, socket forwards, and general reporting of ignored keywords.
 
 ---
 
@@ -100,7 +101,7 @@ From `crates/core/src/config.rs` and `crates/core/src/traits.rs` (at `45e874c`):
 
 ## 3. VaultCRT's ssh_config parsers: current state
 
-As of `e8906db` VaultCRT has three pieces of `ssh_config` code:
+As of alpha.15 VaultCRT has three pieces of `ssh_config` code:
 
 - **Importer** `crates/core/src/import/ssh_config.rs` (`SshConfigImporter`, #7, alpha.8): reads a chosen file for **File → Import Profiles...** and creates sessions. This is the "new parser" that revision 0.1 recommended.
 - **Exporter** `crates/core/src/export/ssh_config.rs` (`export_ssh_config`, #8, alpha.8): writes sessions as `Host` blocks.
@@ -113,18 +114,18 @@ As of `e8906db` VaultCRT has three pieces of `ssh_config` code:
 | Trailing `#` comments | Not stripped | Not stripped | `#` outside quotes ends the arguments |
 | `Include` | Yes; depth < 8; at most 64 files; relative to the imported file's folder if it exists there, else `~/.ssh`; glob in last component | Yes (`parse_file`); depth < 8; at most 64 files; relative to `~/.ssh`; `parse_str` ignores `Include` | Depth up to 16; tokens and `${VAR}` expanded in paths since 9.9 |
 | `Include` errors | Warning | Silently ignored | — |
-| `Host` matching | `*`/`?`, negation, **case-sensitive** | `*`/`?`, negation, **case-insensitive** (`wildcard_match` uses `eq_ignore_ascii_case`) | Case-sensitive |
+| `Host` matching | `*`/`?`, negation, **case-sensitive** | `*`/`?`, negation, **case-sensitive** | Case-sensitive |
 | `Match` | Recognized, never matches, **no warning** | Recognized, never matches | Evaluated |
-| Options read | `HostName`, `Port`, `User`, `IdentityFile`, `ProxyJump`, the three forwards | Those plus `IdentityAgent` and `CertificateFile` | ~100 keywords |
+| Options read | `HostName`, `Port`, `User`, `IdentityFile`, `CertificateFile`, `ProxyJump`, the three forwards, `ServerAliveInterval`, `ServerAliveCountMax`, `ConnectTimeout`, `ForwardAgent`, `PreferredAuthentications`, `PasswordAuthentication` | `HostName`, `Port`, `User`, `IdentityFile`, `ProxyJump`, the three forwards, `IdentityAgent` and `CertificateFile` | ~100 keywords |
 | `HostName` tokens | Replaces every `%h`; `%%` untouched | Same | Expands `%%` and `%h` |
 | `IdentityFile` | First one only, stored as written; `none` → unset | First one only; `%d` → home; `none` → unset | Accumulates all |
-| `ProxyJump` | Comma split; `none` → empty; alias linking in `merge_bundle` | Comma split; `none` → empty | Comma list, `ssh://` URIs |
+| `ProxyJump` | Comma split; `none` → empty; `ssh://` URIs; alias linking in `merge_bundle` | Comma split; `none` → empty | Comma list, `ssh://` URIs |
 | Forwards | TCP only; brackets stripped; `*` → `0.0.0.0`; port 0 rejected | Same | Socket paths, remote SOCKS, remote port 0 |
-| Unknown keywords / bad values | Silently ignored | Silently ignored | Errors |
+| Unknown keywords / bad values | Mostly silently ignored; some bad values warn | Silently ignored | Errors |
 | BOM | Stripped silently | Not stripped | Fatal error |
-| Warnings to the user | Only bundle-level (no aliases, include problems) | None | — |
+| Warnings to the user | Bundle-level and some per-session warnings | None | — |
 
-The importer therefore fixed the case-sensitivity gap and the `Include` base directory, but still shares the lexing gaps (single quotes, escapes, trailing comments), ignores `Match` silently, and reports almost nothing it drops. `Match` blocks are still ignored in both parsers.
+The importer and the connect-time parser both match `Host` case-sensitively. The importer also resolves `Include` beside the imported file, but both still share the lexing gaps (single quotes, escapes, trailing comments), ignore `Match` silently, and report little of what they drop.
 
 ## 4. Lexical rules
 
@@ -433,7 +434,7 @@ Columns: **Type** (kind of value), **Default** (OpenSSH default), **Accum.** (ac
 | `AddressFamily` | `any`/`inet`/`inet6` | `any` | no | — | Report |
 | `BindAddress` | address | unset | no | — | Report |
 | `BindInterface` | interface | unset | no | — | Report |
-| `ConnectTimeout` | seconds or time format, `none` | system TCP timeout | no | — | Report |
+| `ConnectTimeout` | seconds or time format, `none` | system TCP timeout | no | — | **Mapped** → `ssh_connect_timeout_secs` |
 | `ConnectionAttempts` | integer | 1 | no | — | Report |
 | `IPQoS` | DSCP [DSCP] | `ef` / `none` | no | — | Report |
 | `RefuseConnection` | message (since 10.1) | unset | no | — | Report + warning |
@@ -443,7 +444,7 @@ Columns: **Type** (kind of value), **Default** (OpenSSH default), **Accum.** (ac
 | Keyword | Type | Default | Accum. | Expand | Mapping |
 |---|---|---|---|---|---|
 | `IdentityFile` | path or `none` | six default keys (§5.4) | **yes** | T ~ (E per man page) | **Mapped** (first entry) → `identity_file`; others Report |
-| `CertificateFile` | path | none (implicit `<identity>-cert.pub`) | **yes** | T E ~ | Report |
+| `CertificateFile` | path | none (implicit `<identity>-cert.pub`) | **yes** | T E ~ | **Mapped** (first entry) → `certificate_file` |
 | `IdentitiesOnly` | yes/no | no | no | — | Report |
 | `IdentityAgent` | path, `SSH_AUTH_SOCK`, `$VAR`, `none` | `SSH_AUTH_SOCK` | no | T E ~ | Report |
 | `AddKeysToAgent` | no/yes/ask/confirm [time] | no | no | — | Report |
@@ -492,7 +493,7 @@ Columns: **Type** (kind of value), **Default** (OpenSSH default), **Accum.** (ac
 
 | Keyword | Type | Default | Accum. | Expand | Mapping |
 |---|---|---|---|---|---|
-| `ServerAliveInterval` | seconds | 0 | no | — | **Assumed** → `keepalive_secs` |
+| `ServerAliveInterval` | seconds | 0 | no | — | **Mapped** → `keepalive_secs` |
 | `ServerAliveCountMax` | integer | 3 | no | — | Report |
 | `TCPKeepAlive` (`KeepAlive` obsolete alias) | transport/yes/all/no | transport | no | — | Report |
 | `ChannelTimeout` | `type=interval` list or `none` (since 9.6) | none | first line wins | — | Report |
@@ -658,20 +659,18 @@ Recommended: **C**, with these rules:
 3. Otherwise take the first entry that is not `none`. Convert a leading `%d/` to `~/`. Store it in `identity_file`.
 4. If the first entry is `none`, leave `identity_file` unset and add an info entry "IdentityFile none".
 5. If more than one entry exists, add an info entry listing the extra paths (report only).
-6. `CertificateFile`, `IdentitiesOnly`, `IdentityAgent`, `AddKeysToAgent`: report only.
+6. The first `CertificateFile` → `certificate_file`. `IdentitiesOnly`, `IdentityAgent`, `AddKeysToAgent`: report only.
 7. If the path ends in `.pub`, keep it (OpenSSH accepts public key files to select agent keys) and add an info entry.
 
-### 12.3 Authentication method (assumed)
+### 12.3 Authentication method
 
-VaultCRT's `auth_method` chooses which methods to try. Assumed mapping, applied only when the result is unambiguous:
+`IdentityFile` alone never changes `auth_method`. The method is left unset (inherit, normally `Auto`); an Auto session with a key file tries that key first, then keyboard-interactive if the server offers it, then a password.
 
-- Build the ordered method list from `PreferredAuthentications` (default `gssapi-with-mic,hostbased,publickey,keyboard-interactive,password`).
-- Remove `publickey` if `PubkeyAuthentication no`; remove `password` if `PasswordAuthentication no`; remove `keyboard-interactive` if `KbdInteractiveAuthentication no`.
-- If exactly one of `publickey`, `password`, `keyboard-interactive` remains and no earlier method in the list is enabled → `PublicKey`, `Password`, `KeyboardInteractive`.
-- Otherwise leave `auth_method` unset (inherit, normally `Auto`).
-- `IdentitiesOnly yes` does not change the method.
+Only `PreferredAuthentications` and `PasswordAuthentication no` change it:
 
-This is an assumption (Q5); the conservative alternative is to always leave `auth_method` unset and report the keywords.
+- `PreferredAuthentications`: take the supported methods in list order (`publickey`, `keyboard-interactive`, `password`), dropping `password` when `PasswordAuthentication no`. The first one decides: `publickey` → `PublicKey` with an identity file, otherwise `Agent`; `keyboard-interactive` → `KeyboardInteractive`; `password` → `Password`. When that is `PublicKey` and `password` also appears, the method is left unset, because Auto already does key-then-password. A list with no supported method warns and leaves it unset.
+- `PasswordAuthentication no` without `PreferredAuthentications` → `PublicKey` with an identity file, otherwise `Agent`.
+- `PubkeyAuthentication`, `KbdInteractiveAuthentication` and `IdentitiesOnly` do not change the method.
 
 ### 12.4 `ProxyJump`
 
@@ -684,8 +683,8 @@ Algorithm, for the effective `ProxyJump` value of alias `A`:
 3. Split on commas. For each hop:
    1. Strip an `ssh://` prefix; drop a trailing `/` if present.
    2. Parse user, host and port.
-   3. If the hop has **no** user and **no** port, and its host equals (case-sensitively) the alias of an imported session, emit `JumpHostEntry::Session { session_id }` of that session.
-   4. Otherwise emit `JumpHostEntry::Spec { spec }` with the hop as written (after URI normalization to `[user@]host[:port]`). If the host names an imported alias but the hop overrides user or port, still use `Spec`, because a `Session` reference cannot carry overrides; add an info entry.
+   3. If the host equals (case-sensitively) the alias of an imported session and the hop's user and port are each unset or equal to that session's, emit `JumpHostEntry::Session { session_id }` of that session.
+   4. Otherwise emit `JumpHostEntry::Spec { spec }` with the hop normalized to `[user@]host[:port]`. If the host names an imported alias but the hop overrides user or port, use `Spec`, because a `Session` reference cannot carry overrides, and add a warning. At connect time a `Spec` is resolved against `~/.ssh/config`, not against the imported session.
    5. If the host names an alias that exists but was not imported (for example skipped), use `Spec` and add an info entry.
 4. Store the list in `jump_hosts`. Do not set the legacy `proxy_jump`.
 5. Do **not** flatten: if the referenced jump session has its own `ProxyJump`, VaultCRT follows it at connect time through `resolve_jump_chain`, which matches OpenSSH (the jump host's own config applies when connecting to it).
@@ -740,7 +739,7 @@ Conversion:
 
 Current parser gaps to avoid repeating: `forward()` in `crates/net/src/ssh_config.rs` takes the listen port from the text after the last `:`, so it cannot tell a socket path from a port reliably, drops `RemoteForward port` without a target silently, and maps `*` to `0.0.0.0` (fine) but keeps bracket handling only for the outer brackets.
 
-### 12.7 Keepalive (assumed)
+### 12.7 Keepalive
 
 - `ServerAliveInterval N` → `keepalive_secs = N`. `0` → `0` (disabled).
 - Not set → inherit (VaultCRT default 30; OpenSSH default 0). This difference means an imported session with no `ServerAliveInterval` gets VaultCRT's 30 s keepalive rather than none (Q4).
@@ -992,7 +991,7 @@ Create synthetic fixtures under `crates/core/tests/fixtures/ssh_config/`. Do not
 - Imported sessions whose overrides were sparse should export only their effective non-default values, or export folder defaults as a leading `Host *` block. Either way, re-import must give the same effective configuration.
 - `JumpHostEntry::Session` exports as `ProxyJump <alias of the referenced session>`; `Spec` exports as written. Re-import converts alias references back to `Session` links if the referenced alias is exported too.
 - Forwards export as `LocalForward [bind:]port host:port` etc. Use brackets for IPv6.
-- `keepalive_secs` exports as `ServerAliveInterval` only if §12.7 is adopted.
+- `keepalive_secs` always exports as `ServerAliveInterval`, including `0`, so a disabled keepalive round-trips.
 - The #8 acceptance test re-parses the export with `vaultcrt_net::ssh_config`, whose limits are listed in §3. Keep exported syntax within: double quotes only, no trailing comments on value lines, `Include` not needed, no `Match`.
 - Round-trip is **not** lossless for report-only keywords: they are not stored, so they cannot be exported. Document that in the export summary if the original file is kept.
 
@@ -1001,8 +1000,8 @@ Create synthetic fixtures under `crates/core/tests/fixtures/ssh_config/`. Do not
 - **Q1.** Should `Match version` be evaluated against `OpenSSH_10.6`, against the local `ssh -V`, or treated as undecidable? *Implementation note:* still open. `Match` blocks are not evaluated at all today (section 19.1).
 - **Q2.** Should `Match sessiontype`/`Match command` assume interactive `shell` sessions, or be treated as undecidable? *Implementation note:* still open; same as Q1.
 - **Q3.** For an imported folder copied from another machine, should relative `Include` paths resolve against that folder instead of the local `~/.ssh`? *Implementation note:* partly answered by the implementation: relative `Include` paths are resolved against the imported file's own folder when the target exists there, otherwise against `~/.ssh`. A folder cannot be chosen as the source, only a file.
-- **Q4.** Keepalive: map `ServerAliveInterval` to `keepalive_secs`, and should an absent `ServerAliveInterval` import as `0` (OpenSSH default) instead of inheriting VaultCRT's 30 s? *Implementation note:* still open. The importer does not map `ServerAliveInterval`, although the exporter writes it (section 19.2).
-- **Q5.** Adopt the assumed `auth_method` mapping (§12.3) or always report authentication keywords? *Implementation note:* still open. Today the importer sets `auth_method = PublicKey` whenever an `IdentityFile` is present.
+- **Q4.** Keepalive: map `ServerAliveInterval` to `keepalive_secs`, and should an absent `ServerAliveInterval` import as `0` (OpenSSH default) instead of inheriting VaultCRT's 30 s? *Implementation note:* answered in alpha.15. `ServerAliveInterval` maps to `keepalive_secs`, and an absent value inherits.
+- **Q5.** Adopt the assumed `auth_method` mapping (§12.3) or always report authentication keywords? *Implementation note:* answered in alpha.15. Only `PreferredAuthentications` and `PasswordAuthentication no` change `auth_method` (§12.3).
 - **Q6.** Jump cycles: keep links and let connect-time resolution fail, or drop the closing link at import? *Implementation note:* the implementation keeps the links; cycles are reported after merge as `jump host chain problem` warnings.
 - **Q7.** `RemoteForward 0 ...` (server-allocated port): store `bind_port = 0` or report only? *Implementation note:* the importer rejects listen port 0, so `RemoteForward 0 ...` is dropped silently.
 - **Q8.** Should report-only keywords be preserved somewhere (for example a per-session "unmapped options" list) so a later export can restore them?
@@ -1011,26 +1010,26 @@ Create synthetic fixtures under `crates/core/tests/fixtures/ssh_config/`. Do not
 
 ## 19. Current implementation: differences and suspected bugs
 
-How `crates/core/src/import/ssh_config.rs`, `crates/core/src/import/mod.rs` and `crates/core/src/export/ssh_config.rs` (as of `e8906db`) differ from §4–§13 and §17.1. **Suspected bug** marks behavior that loses or changes settings a user would expect to survive. Found by reading the code.
+How `crates/core/src/import/ssh_config.rs`, `crates/core/src/import/mod.rs` and `crates/core/src/export/ssh_config.rs` differ from §4–§13 and §17.1. Items marked **Fixed (alpha.15)** were resolved in alpha.15.
 
 ### 19.1 Import
 
 1. **`Match` blocks are ignored silently.** Their options, including `Match all`, never apply, and no warning is produced. §7.3 asks for evaluation of static criteria or a warning.
-2. **Ignored keywords are not reported.** Imported `ssh_config` sessions have an empty `warnings` list, so dropped keywords (`ServerAliveInterval`, `CertificateFile`, `ForwardAgent`, `ProxyCommand`, `Match`, socket forwards, unknown keywords) disappear without a trace. §12.8 and §13 ask for report entries.
+2. **Ignored keywords are mostly not reported.** A few per-session warnings exist since alpha.15, but most dropped keywords (`ProxyCommand`, `Match`, socket forwards, unknown keywords) disappear without a trace. §12.8 and §13 ask for report entries.
 3. **Lexing gaps remain:** single quotes, backslash escapes and trailing `#` comments are not handled (§4.3). A trailing comment on `Host` adds its words as patterns.
 4. `HostName`: every `%h` is replaced, and `%%` is not handled (`%%h` is wrong, E52).
-5. `IdentityFile` sets `auth_method = PublicKey`. §12.3 leaves the method to the authentication keywords or inherited. Forcing `PublicKey` can stop VaultCRT from trying the agent or a password when the key is not usable.
-6. **Suspected bug: jump hops lose port overrides, and `user@alias` hops are not linked.** `session_from_host` stores hops with a user or port as `JumpRef::Spec`. `merge_bundle` links a `Spec` to an imported session when `jump_alias` of the hop is a unique imported alias. `jump_alias` strips a port and a backtick user (user and alias separated by a backtick), but not an `@` user. So `ProxyJump bastion:2222` becomes a `Session` reference and the hop uses `bastion`'s own port instead of 2222 (section 12.4 step 3.4 says keep `Spec`). Conversely, `ProxyJump ops@bastion` is never linked to the imported `bastion` session; it stays a raw spec `ops@bastion`, which is resolved as a host name at connect time rather than through that session's settings.
-7. `ProxyJump` alias lookup at merge is case-insensitive, while `Host` matching is case-sensitive.
-8. `ssh://` ProxyJump URIs are not normalized.
+5. **Fixed (alpha.15).** `IdentityFile` no longer sets `auth_method`; Auto tries the stored key first and falls back to keyboard-interactive or password.
+6. **Fixed (alpha.15) — jump hops.** Hops are parsed into user, host and port. `bastion:2222` keeps its port as an inline hop when it differs, and `user@bastion` links to the imported `bastion` when the user matches.
+7. **Fixed (alpha.15).** `ProxyJump` alias lookup at merge is case-sensitive.
+8. **Fixed (alpha.15).** `ssh://` ProxyJump URIs are normalized.
 9. `Include`: depth limit 8 rather than 16; no token expansion; an `Include` inside a block that does not match is still read, and aliases declared there become sessions (§8.3, E45).
 10. Values are stored flat on each session (mode A); no folder defaults (mode C, §11.3).
-11. Not imported: `ServerAliveInterval`, `CertificateFile`, `ForwardAgent`, `ConnectTimeout`, `ProxyCommand`, `ClearAllForwardings`, `GatewayPorts`, authentication keywords.
+11. **Partly fixed (alpha.15).** `ServerAliveInterval`, `CertificateFile`, `ForwardAgent`, `ConnectTimeout`, `PreferredAuthentications` and `PasswordAuthentication` are imported. Still not imported: `ProxyCommand`, `ClearAllForwardings`, `GatewayPorts` and the other authentication keywords.
 
 ### 19.2 Export and round trip
 
-12. **Suspected bug — keepalive lost on round trip.** The exporter writes `ServerAliveInterval <keepalive_secs>` when keepalive is non-zero, but the importer ignores `ServerAliveInterval`. Export → import turns an explicit keepalive back into the inherited default (30 s), and a session with keepalive disabled (0) exports no line, so it also comes back as 30 s. The difference only shows when `keepalive_secs` is not 30, which is why the round-trip test (whose sessions use the default 30) passes.
-13. Export → import sets `auth_method = PublicKey` on every session that has an `IdentityFile`, even if the original session used `Auto` or another method.
+12. **Fixed (alpha.15) — keepalive on round trip.** The importer reads `ServerAliveInterval`, and the exporter writes it even when it is 0.
+13. **Fixed (alpha.15).** Export → import no longer forces `auth_method = PublicKey`. Other explicit methods are not exported, so they come back as the default.
 14. The exporter does not write `CertificateFile`, `ForwardAgent`, `ConnectTimeout`, emulation, logging or logon actions; these have no `ssh_config` equivalent or are not mapped.
 15. Dynamic forwards with SOCKS5 username/password are exported without credentials, with a warning.
 16. Sessions whose values contain control characters or a double quote are skipped, together with sessions that jump through them, and listed in `skipped`.

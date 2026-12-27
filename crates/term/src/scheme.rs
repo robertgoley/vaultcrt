@@ -282,6 +282,12 @@ pub fn dim(c: Color32, bg: Color32) -> Color32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn builtin_names_match_core() {
+        let names: Vec<&str> = super::SCHEMES.iter().map(|s| s.name.as_ref()).collect();
+        assert_eq!(names, vaultcrt_core::schemes::BUILTIN_SCHEME_NAMES);
+    }
+
     use super::*;
 
     #[test]

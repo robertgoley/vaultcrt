@@ -65,6 +65,16 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 
 ## In Progress
 
+- **alpha.15 profile importer fixes**: implemented, not tagged.
+  - **SecureCRT parsing**: XML `<dword>` values are decimal (only `.ini` `D:` lines are hex). `Z:` lists and XML `<array>` elements are read as lists.
+  - **SecureCRT forwards**: `Port Forward Table` and `Reverse Forward Table` V2/V3 are parsed with their documented layouts. Malformed entries are skipped with a warning, and non-loopback `-L`/`-D` binds still need the opt-in.
+  - **SecureCRT templates**: top-level `Default_*.ini` files and XML `Default_*` keys are skipped and listed as skipped.
+  - **SecureCRT settings**: an enabled `Idle NO-OP` sets `keepalive_secs` on SSH2 sessions, and `Color Scheme` maps to a built-in scheme of the same name.
+  - **ssh_config ProxyJump**: each hop is parsed into user, host and port. A hop links to an imported session only when its user and port are unset or match; otherwise it stays an inline hop.
+  - **ssh_config settings**: `ServerAliveInterval` (0 = off, also exported), `CertificateFile`, `ForwardAgent` and `ConnectTimeout` are imported. Agent forwarding is never requested on jump hops.
+  - **ssh_config authentication**: `IdentityFile` no longer forces public-key login. Only `PreferredAuthentications` and `PasswordAuthentication no` set `auth_method`. An Auto session with a key file tries that key first, then falls back to keyboard-interactive or password.
+  - **Release note (behavior change)**: the `~/.ssh/config` parser used at connect time now matches `Host` patterns case-sensitively, like OpenSSH. A config that relied on mixed-case matches (for example `Host *.LAN` for `pi.lan`) may now apply a different block.
+
 - **alpha.14 shorthand configuration UI (items 1–11)**: implemented, not tagged. Details and locations are in `docs/profile-definition.md` §6.
   - **Code**: parsers in `crates/core/src/shorthand.rs`, widgets in `crates/app/src/shorthand_ui.rs`, wired into `session_dialogs.rs`, `quick_connect.rs`, `session_manager.rs`, `forwarding_manager.rs` and the File menu in `app.rs`.
   - **Items**: one-line target, forward shorthand, jump chain, paste an ssh command, presets, bulk create from a host list, logon-action one-liner, environment shorthand, algorithm preset selector, log template builder, effective-value viewer.

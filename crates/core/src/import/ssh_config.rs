@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::config::{ForwardKind, PortForward, SessionOverride};
-use crate::traits::ProtocolKind;
+use crate::traits::{AuthMethod, ProtocolKind};
 
 use super::{
     ImportBundle, ImportedNode, ImportedSession, JumpRef, ProfileImporter, SourceKind, expand_tilde,
@@ -307,6 +307,51 @@ pub struct ResolvedHost {
     pub identity_file: Option<String>,
     pub proxy_jump: Vec<String>,
     pub forwards: Vec<PortForward>,
+    pub certificate_file: Option<String>,
+    pub server_alive_interval: Option<u64>,
+    pub connect_timeout: Option<u64>,
+    pub forward_agent: Option<bool>,
+    pub preferred_authentications: Option<String>,
+    pub password_authentication: Option<bool>,
+    pub warnings: Vec<String>,
+}
+
+fn ssh_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "true" => Some(true),
+        "no" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// An OpenSSH time value in seconds: a plain number or parts with s/m/h/d/w suffixes
+/// (`1m30s`).
+fn ssh_seconds(value: &str) -> Option<u64> {
+    if value.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut num: Option<u64> = None;
+    for c in value.chars() {
+        if let Some(d) = c.to_digit(10) {
+            num = Some(
+                num.unwrap_or(0)
+                    .checked_mul(10)?
+                    .checked_add(u64::from(d))?,
+            );
+            continue;
+        }
+        let unit = match c.to_ascii_lowercase() {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            'w' => 604800,
+            _ => return None,
+        };
+        total = total.checked_add(num.take()?.checked_mul(unit)?)?;
+    }
+    total.checked_add(num.unwrap_or(0))
 }
 
 fn forward(key: &str, args: &[String]) -> Option<PortForward> {
@@ -377,10 +422,52 @@ fn resolve(blocks: &[Block]) -> Vec<ResolvedHost> {
                 ..Default::default()
             };
             let (mut jump_seen, mut identity_seen) = (false, false);
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for block in blocks.iter().filter(|b| block_matches(b, &alias)) {
                 for (key, args) in &block.options {
                     let value = &args[0];
+                    let first = seen.insert(key.as_str());
                     match key.as_str() {
+                        "certificatefile" if first => {
+                            if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
+                                h.certificate_file = Some(value.clone());
+                            }
+                        }
+                        "serveraliveinterval" if first => match ssh_seconds(value) {
+                            Some(s) => h.server_alive_interval = Some(s),
+                            None => h
+                                .warnings
+                                .push(format!("invalid ServerAliveInterval \"{value}\"; ignored")),
+                        },
+                        "serveralivecountmax" if first => {
+                            if value != "3" {
+                                h.warnings.push(format!(
+                                    "ServerAliveCountMax {value} not imported; VaultCRT uses 3"
+                                ));
+                            }
+                        }
+                        "connecttimeout" if first => {
+                            if !value.eq_ignore_ascii_case("none") {
+                                match ssh_seconds(value) {
+                                    Some(s) => h.connect_timeout = Some(s),
+                                    None => h.warnings.push(format!(
+                                        "invalid ConnectTimeout \"{value}\"; ignored"
+                                    )),
+                                }
+                            }
+                        }
+                        "forwardagent" if first => match ssh_bool(value) {
+                            Some(b) => h.forward_agent = Some(b),
+                            None => h.warnings.push(format!(
+                                "ForwardAgent \"{value}\" not imported; only yes/no is supported"
+                            )),
+                        },
+                        "preferredauthentications" if first => {
+                            h.preferred_authentications = Some(value.clone());
+                        }
+                        "passwordauthentication" if first => {
+                            h.password_authentication = ssh_bool(value);
+                        }
                         "hostname" if h.hostname.is_none() => {
                             h.hostname = Some(value.replace("%h", &alias));
                         }
@@ -418,24 +505,118 @@ fn resolve(blocks: &[Block]) -> Vec<ResolvedHost> {
         .collect()
 }
 
-/// Host part of a ProxyJump token (`[user`]host[:port]`), without user/port.
+/// One parsed ProxyJump hop: `[user@]host[:port]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpHopSpec {
+    pub user: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl JumpHopSpec {
+    /// The hop as `[user@]host[:port]`, bracketing IPv6 hosts.
+    pub fn to_spec(&self) -> String {
+        let mut out = String::new();
+        if let Some(u) = &self.user {
+            out.push_str(u);
+            out.push('@');
+        }
+        if self.host.contains(':') {
+            out.push('[');
+            out.push_str(&self.host);
+            out.push(']');
+        } else {
+            out.push_str(&self.host);
+        }
+        if let Some(p) = self.port {
+            out.push_str(&format!(":{p}"));
+        }
+        out
+    }
+}
+
+/// Parses a ProxyJump hop, including the `ssh://[user@]host[:port]` URI form.
+pub fn parse_jump_hop(token: &str) -> Option<JumpHopSpec> {
+    let mut t = token.trim();
+    if let Some(rest) = t.strip_prefix("ssh://") {
+        t = rest.strip_suffix('/').unwrap_or(rest);
+    }
+    if t.is_empty() || t.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let (user, hostport) = match t.rsplit_once('@') {
+        Some((u, hp)) if !u.is_empty() => (Some(u.to_string()), hp),
+        Some(_) => return None,
+        None => (None, t),
+    };
+    let port_of = |p: &str| p.parse::<u16>().ok().filter(|p| *p > 0);
+    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(port_of(after.strip_prefix(':')?)?)
+        };
+        (host, port)
+    } else if hostport.matches(':').count() == 1 {
+        let (h, p) = hostport.split_once(':')?;
+        (h, Some(port_of(p)?))
+    } else {
+        (hostport, None)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(JumpHopSpec {
+        user,
+        host: host.to_string(),
+        port,
+    })
+}
+
+/// Host part of a ProxyJump token (`[user@]host[:port]`), without user/port.
 pub fn jump_alias(token: &str) -> String {
-    let t = token.trim();
-    let host = t.rsplit_once('`').map(|(_, h)| h).unwrap_or(t);
-    if let Some(rest) = host.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest).to_string();
+    parse_jump_hop(token)
+        .map(|h| h.host)
+        .unwrap_or_else(|| token.trim().to_string())
+}
+
+/// The authentication method implied by `PreferredAuthentications` or
+/// `PasswordAuthentication no`. `None` leaves the default (normally Auto).
+fn auth_method_for(h: &ResolvedHost, warnings: &mut Vec<String>) -> Option<AuthMethod> {
+    let no_password = h.password_authentication == Some(false);
+    let key_method = if h.identity_file.is_some() {
+        AuthMethod::PublicKey
+    } else {
+        AuthMethod::Agent
+    };
+    if let Some(list) = &h.preferred_authentications {
+        let methods: Vec<AuthMethod> = list
+            .split(',')
+            .filter_map(|m| match m.trim().to_ascii_lowercase().as_str() {
+                "publickey" => Some(key_method),
+                "keyboard-interactive" => Some(AuthMethod::KeyboardInteractive),
+                "password" if !no_password => Some(AuthMethod::Password),
+                _ => None,
+            })
+            .collect();
+        let Some(first) = methods.first().copied() else {
+            warnings.push(format!(
+                "PreferredAuthentications \"{list}\" has no supported method; left inherited"
+            ));
+            return None;
+        };
+        // Key first with a password fallback is what Auto does with a key file.
+        if first == AuthMethod::PublicKey && methods.contains(&AuthMethod::Password) {
+            return None;
+        }
+        return Some(first);
     }
-    // host:port only when there is a single colon (bare IPv6 has more).
-    if host.matches(':').count() == 1
-        && let Some((h, p)) = host.rsplit_once(':')
-        && p.chars().all(|c| c.is_ascii_digit())
-    {
-        return h.to_string();
-    }
-    host.to_string()
+    no_password.then_some(key_method)
 }
 
 fn session_from_host(h: &ResolvedHost) -> ImportedSession {
+    let mut warnings = h.warnings.clone();
     let mut o = SessionOverride {
         protocol: Some(ProtocolKind::Ssh2),
         host: Some(h.hostname.clone().unwrap_or_else(|| h.alias.clone())),
@@ -445,34 +626,38 @@ fn session_from_host(h: &ResolvedHost) -> ImportedSession {
     if let Some(u) = h.user.clone().filter(|u| !u.is_empty()) {
         o.username = Some(u);
     }
-    if let Some(id) = h.identity_file.clone() {
-        o.identity_file = Some(id);
-        o.auth_method = Some(crate::traits::AuthMethod::PublicKey);
-    }
+    // The key is stored without forcing public-key login; Auto tries it first.
+    o.identity_file = h.identity_file.clone();
+    o.certificate_file = h.certificate_file.clone();
+    o.auth_method = auth_method_for(h, &mut warnings);
+    o.keepalive_secs = h.server_alive_interval;
+    o.ssh_connect_timeout_secs = h.connect_timeout;
+    o.forward_agent = h.forward_agent;
     if !h.forwards.is_empty() {
+        for f in h.forwards.iter().filter(|f| f.needs_non_loopback_opt_in()) {
+            warnings.push(super::non_loopback_warning(f));
+        }
         o.forwards = Some(h.forwards.clone());
     }
-    let jump_refs = h
-        .proxy_jump
-        .iter()
-        .map(|tok| {
-            let alias = jump_alias(tok);
-            if alias.eq_ignore_ascii_case(tok.trim()) {
-                JumpRef::ImportedName(alias)
-            } else {
-                // user`alias or alias:port — keep as spec unless it is a bare alias; the merge
-                // step only links bare aliases, so try the alias name when no user/port given.
-                JumpRef::Spec(tok.clone())
+    let mut jump_refs = Vec::new();
+    for tok in &h.proxy_jump {
+        match parse_jump_hop(tok) {
+            Some(hop) => jump_refs.push(JumpRef::Spec(hop.to_spec())),
+            None => {
+                warnings.push(format!(
+                    "unrecognized ProxyJump hop \"{tok}\"; kept as written"
+                ));
+                jump_refs.push(JumpRef::Spec(tok.clone()));
             }
-        })
-        .collect();
+        }
+    }
     ImportedSession {
         name: h.alias.clone(),
         path: h.alias.clone(),
         source: h.alias.clone(),
         overrides: o,
         jump_refs,
-        warnings: Vec::new(),
+        warnings,
         selected: true,
     }
 }
@@ -509,7 +694,7 @@ Host app
 
 Host db
     HostName 10.0.0.6
-    ProxyJump ops`bastion:2222,app
+    ProxyJump ops@bastion:2222,app
 
 Host *.internal
     User internal
@@ -536,7 +721,8 @@ Host *
         assert_eq!(app.overrides.host.as_deref(), Some("10.0.0.5"));
         assert_eq!(app.overrides.username.as_deref(), Some("fallback"));
         assert_eq!(app.overrides.forwards.as_ref().unwrap().len(), 3);
-        assert_eq!(app.jump_refs, vec![JumpRef::ImportedName("bastion".into())]);
+        assert_eq!(app.jump_refs, vec![JumpRef::Spec("bastion".into())]);
+        assert_eq!(app.overrides.keepalive_secs, Some(30));
         let bastion = bundle
             .sessions()
             .into_iter()
@@ -545,6 +731,11 @@ Host *
             .clone();
         assert_eq!(bastion.overrides.port, Some(2222));
         assert_eq!(bastion.overrides.username.as_deref(), Some("ops"));
+        assert_eq!(
+            bastion.overrides.identity_file.as_deref(),
+            Some("~/.ssh/bastion_ed25519")
+        );
+        assert_eq!(bastion.overrides.auth_method, None);
 
         let mut tree = SessionTree::default();
         let report = merge_bundle(&mut tree, &bundle, None, "ssh", DuplicatePolicy::Skip);
@@ -582,8 +773,133 @@ Host *
     #[test]
     fn jump_alias_parsing() {
         assert_eq!(jump_alias("bastion"), "bastion");
-        assert_eq!(jump_alias("ops`bastion:2222"), "bastion");
+        assert_eq!(jump_alias("ops@bastion:2222"), "bastion");
         assert_eq!(jump_alias("[::1]:22"), "::1");
+        let hop = parse_jump_hop("ssh://ops@[::1]:2200/").unwrap();
+        assert_eq!(hop.user.as_deref(), Some("ops"));
+        assert_eq!(hop.port, Some(2200));
+        assert_eq!(hop.to_spec(), "ops@[::1]:2200");
+        assert_eq!(parse_jump_hop("bastion:0"), None);
+        assert_eq!(parse_jump_hop("bastion:x"), None);
+    }
+
+    fn import_text(text: &str) -> ImportBundle {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, text).unwrap();
+        SshConfigImporter.import(&path).unwrap()
+    }
+
+    fn find(bundle: &ImportBundle, name: &str) -> ImportedSession {
+        bundle
+            .sessions()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .clone()
+    }
+
+    fn merged_jumps(jump: &str) -> (Vec<JumpHostEntry>, uuid::Uuid) {
+        let bundle = import_text(&format!(
+            "Host bastion\n HostName bastion.example.com\n User ops\n Port 22\nHost app\n ProxyJump {jump}\n"
+        ));
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        merge_bundle(&mut tree, &bundle, None, "", DuplicatePolicy::Skip);
+        let bastion = tree.find_session_by_name("bastion").unwrap();
+        let app = tree.find_session_by_name("app").unwrap();
+        (tree.resolve_session(app).unwrap().1.jump_hosts, bastion)
+    }
+
+    #[test]
+    fn proxy_jump_keeps_overriding_port_and_user() {
+        let inline = |s: &str| vec![JumpHostEntry::Spec { spec: s.into() }];
+        assert_eq!(merged_jumps("bastion:2222").0, inline("bastion:2222"));
+        assert_eq!(merged_jumps("root@bastion").0, inline("root@bastion"));
+        assert_eq!(merged_jumps("ops@other:2200").0, inline("ops@other:2200"));
+        for hop in ["bastion", "ops@bastion", "bastion:22", "ops@bastion:22"] {
+            let (jumps, bastion) = merged_jumps(hop);
+            assert_eq!(
+                jumps,
+                vec![JumpHostEntry::Session {
+                    session_id: bastion
+                }],
+                "{hop}"
+            );
+        }
+    }
+
+    #[test]
+    fn imports_certificate_agent_forwarding_and_timeout() {
+        let b = import_text(
+            "Host a\n CertificateFile ~/.ssh/a-cert.pub\n ForwardAgent yes\n ConnectTimeout 1m\nHost b\n ForwardAgent no\n ConnectTimeout none\nHost *\n ForwardAgent yes\n ConnectTimeout 20\n",
+        );
+        let a = find(&b, "a").overrides;
+        assert_eq!(a.certificate_file.as_deref(), Some("~/.ssh/a-cert.pub"));
+        assert_eq!(a.forward_agent, Some(true));
+        assert_eq!(a.ssh_connect_timeout_secs, Some(60));
+        let bb = find(&b, "b").overrides;
+        assert_eq!(bb.forward_agent, Some(false));
+        assert_eq!(bb.ssh_connect_timeout_secs, None);
+        assert_eq!(
+            find(&import_text("Host c\n"), "c").overrides.forward_agent,
+            None
+        );
+    }
+
+    #[test]
+    fn only_authentication_keywords_change_auth_method() {
+        let b = import_text(
+            "Host plain\n IdentityFile k\n\
+Host nopw\n IdentityFile k\n PasswordAuthentication no\n\
+Host agent\n PasswordAuthentication no\n\
+Host pw\n IdentityFile k\n PreferredAuthentications password,publickey\n\
+Host kbd\n PreferredAuthentications keyboard-interactive\n\
+Host both\n IdentityFile k\n PreferredAuthentications publickey,password\n",
+        );
+        let m = |n: &str| find(&b, n).overrides.auth_method;
+        assert_eq!(m("plain"), None);
+        assert_eq!(m("nopw"), Some(AuthMethod::PublicKey));
+        assert_eq!(m("agent"), Some(AuthMethod::Agent));
+        assert_eq!(m("pw"), Some(AuthMethod::Password));
+        assert_eq!(m("kbd"), Some(AuthMethod::KeyboardInteractive));
+        assert_eq!(m("both"), None);
+    }
+
+    #[test]
+    fn keepalive_round_trips_through_export() {
+        use crate::config::SessionNode;
+        use crate::export::ExportScope;
+        use crate::export::ssh_config::export_ssh_config;
+        for secs in [45, 0] {
+            let mut tree = SessionTree::default();
+            tree.roots.clear();
+            tree.roots.push(SessionNode::Session {
+                id: uuid::Uuid::new_v4(),
+                name: "k".into(),
+                overrides: SessionOverride {
+                    host: Some("k.example".into()),
+                    keepalive_secs: Some(secs),
+                    identity_file: Some("~/.ssh/k".into()),
+                    ..Default::default()
+                },
+            });
+            let out = export_ssh_config(&tree, &ExportScope::All);
+            let b = import_text(&out.text);
+            let k = find(&b, "k").overrides;
+            assert_eq!(k.keepalive_secs, Some(secs), "{}", out.text);
+            assert_eq!(k.auth_method, None);
+        }
+        let b = import_text("Host x\n ServerAliveCountMax 5\n");
+        assert!(find(&b, "x").warnings[0].contains("ServerAliveCountMax"));
+    }
+
+    #[test]
+    fn non_loopback_forwards_warn_and_stay_opt_in() {
+        let b = import_text("Host x\n DynamicForward 0.0.0.0:1080\n");
+        let x = find(&b, "x");
+        assert!(!x.overrides.forwards.as_ref().unwrap()[0].allow_non_loopback);
+        assert!(x.warnings.iter().any(|w| w.contains("non-loopback")));
     }
 }
 

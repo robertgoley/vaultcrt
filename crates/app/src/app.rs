@@ -4300,6 +4300,18 @@ fn resolve_jump_session_auth(
             AuthMethod::KeyboardInteractive => Some(SshAuth::KeyboardInteractive {
                 password: stored.map(Zeroizing::new),
             }),
+            AuthMethod::Auto if let Some(path) = auto_key_file(&hop_cfg) => {
+                Some(SshAuth::KeyFile {
+                    path,
+                    passphrase: None,
+                    certificate: hop_cfg
+                        .certificate_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .map(vaultcrt_net::ssh::expand_tilde_pub),
+                })
+            }
             AuthMethod::Password | AuthMethod::Auto => {
                 stored.map(|pw| SshAuth::Password(Zeroizing::new(pw)))
             }
@@ -4315,6 +4327,18 @@ fn resolve_jump_session_auth(
         );
     }
     out
+}
+
+/// The key file an Auto session tries before falling back to a password.
+fn auto_key_file(cfg: &SessionConfig) -> Option<PathBuf> {
+    if cfg.auth_method != vaultcrt_core::traits::AuthMethod::Auto {
+        return None;
+    }
+    cfg.identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(vaultcrt_net::ssh::expand_tilde_pub)
 }
 
 /// `CertificateFile` from `~/.ssh/config` for `host` (matched by alias or HostName).
@@ -4557,6 +4581,7 @@ async fn connect_in_background(
                 connect_timeout_secs: cfg.ssh_connect_timeout_secs,
                 forward_agent: cfg.forward_agent,
                 ssh_algorithms: cfg.ssh_algorithms.clone(),
+                auto_key_file: auto_key_file(cfg),
             };
             let client = SshClient::connect(&params).await?;
             let shell = client
