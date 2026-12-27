@@ -365,7 +365,6 @@ pub fn resolve_logon_actions(
 mod tests {
     use super::*;
     use crate::config::{CredentialBackend, SessionOverride};
-    use crate::traits::EncryptedFileCredentialStore;
 
     #[test]
     fn memory_store_and_key_format() {
@@ -498,6 +497,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sessions_toml_and_vault_enc_have_0600_permissions() {
+        use crate::traits::EncryptedFileCredentialStore;
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();
