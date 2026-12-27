@@ -8,44 +8,80 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// Iterates the lines of pasted text, treating CRLF, CR and LF as line breaks, without
+/// copying the text.
+fn paste_lines(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut pos = Some(0usize);
+    std::iter::from_fn(move || {
+        let start = pos?;
+        let mut i = start;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' => {
+                    pos = Some(i + 1);
+                    return Some(&text[start..i]);
+                }
+                b'\r' => {
+                    pos = Some(if bytes.get(i + 1) == Some(&b'\n') {
+                        i + 2
+                    } else {
+                        i + 1
+                    });
+                    return Some(&text[start..i]);
+                }
+                _ => i += 1,
+            }
+        }
+        pos = None;
+        Some(&text[start..])
+    })
+}
+
 /// True when pasted text has more than one line. A single trailing line break (common when
 /// copying one line) does not count as another line.
 pub fn is_multiline_paste(text: &str) -> bool {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    normalized.trim_end_matches('\n').contains('\n')
+    text.trim_end_matches(['\r', '\n']).contains(['\r', '\n'])
 }
 
 /// Number of lines in pasted text (a single trailing line break is not counted).
 pub fn paste_line_count(text: &str) -> usize {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let trimmed = normalized.strip_suffix('\n').unwrap_or(&normalized);
-    trimmed.split('\n').count()
+    let trimmed = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix(['\r', '\n']))
+        .unwrap_or(text);
+    paste_lines(trimmed).count()
 }
 
 /// Short preview of pasted text for the confirmation dialog: control characters shown as
 /// visible escapes, at most `max_lines` lines and `max_chars` characters.
 pub fn paste_preview(text: &str, max_lines: usize, max_chars: usize) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::new();
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    for (i, line) in lines.iter().take(max_lines).enumerate() {
+    let mut count = 0;
+    let mut lines = paste_lines(text);
+    for (i, line) in lines.by_ref().take(max_lines).enumerate() {
         if i > 0 {
             out.push('\n');
+            count += 1;
         }
         for c in line.chars() {
-            if out.chars().count() >= max_chars {
+            if count >= max_chars {
                 out.push('…');
                 return out;
             }
             if c.is_control() && c != '\t' {
-                out.push_str(&format!("<{:02X}>", c as u32));
+                let esc = format!("<{:02X}>", c as u32);
+                count += esc.len();
+                out.push_str(&esc);
             } else {
                 out.push(c);
+                count += 1;
             }
         }
     }
-    if lines.len() > max_lines {
-        out.push_str(&format!("\n… ({} more lines)", lines.len() - max_lines));
+    let more = lines.count();
+    if more > 0 {
+        out.push_str(&format!("\n… ({more} more lines)"));
     }
     out
 }
@@ -145,7 +181,10 @@ pub struct TermStyle<'a> {
     pub real_bold: bool,
     pub real_italic: bool,
     pub option_as_meta: bool,
+    /// Finishing a mouse selection also copies it to CLIPBOARD (PRIMARY is always filled).
     pub copy_on_select: bool,
+    /// What a middle click in the terminal pastes.
+    pub middle_click_paste: vaultcrt_core::config::MiddleClickPaste,
     pub cursor_blink: bool,
     /// Configured default text color (HTML color setting). `None` uses `scheme.foreground`.
     /// Only replaces the *default* foreground; explicit ANSI, 256-color and truecolor
@@ -173,6 +212,8 @@ pub struct TermView {
     menu_open: bool,
     /// Pointer offset within the scrollbar thumb while dragging it.
     scrollbar_drag: Option<f32>,
+    /// PRIMARY text egui read when the middle button was pressed (Wayland).
+    middle_primary: Option<crate::clipboard::ClipText>,
 }
 
 impl TermView {
@@ -226,9 +267,14 @@ pub struct TermResponse {
     pub cursor_cell: Option<Rect>,
     /// A command chosen in the pane's menu (text size, save as quick command).
     pub action: Option<Action>,
-    /// Multi-line pasted text held back for confirmation, with the bracketed-paste mode
-    /// that was active when it was pasted.
-    pub pending_paste: Option<(String, bool)>,
+    /// A paste was requested (middle click, Shift+Insert, or a menu item): the app reads
+    /// this source and sends the encoded text to the session.
+    pub paste_request: Option<crate::clipboard::PasteSource>,
+    /// Text from a paste event (Ctrl+V on Windows, or a paste key), handed to the app so it
+    /// goes through the same checks as every other paste.
+    pub paste_text: Option<String>,
+    /// A copy was refused because the selection is larger than the clipboard limit.
+    pub copy_too_large: bool,
 }
 
 pub fn cell_size(ctx: &egui::Context, font_size: f32) -> Vec2 {
@@ -622,7 +668,6 @@ pub fn show(
     alive: bool,
     find: Option<&FindHighlights>,
     keywords: Option<&keywords::CompiledHighlights>,
-    confirm_multiline_paste: bool,
 ) -> TermResponse {
     let mut out = TermResponse::default();
     let id = *view.id.get_or_insert_with(|| {
@@ -764,42 +809,23 @@ pub fn show(
                 // and Ctrl+Shift+V (and the menu) copy and paste, as in other terminals there.
                 // Windows Terminal's habits also work there: Ctrl+C copies while text is
                 // selected, and Ctrl+V pastes.
-                Event::Paste(text)
-                    if alive && confirm_multiline_paste && is_multiline_paste(&text) =>
-                {
-                    let requested =
-                        PASTE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed);
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    if cfg!(target_os = "macos") || cfg!(windows) || shift || requested {
-                        out.pending_paste = Some((text, mode.contains(TermMode::BRACKETED_PASTE)));
-                    } else {
-                        typed.push(0x16); // Ctrl+V
-                    }
-                }
                 Event::Paste(text) if alive => {
-                    let requested =
-                        PASTE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed);
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    if cfg!(target_os = "macos") || cfg!(windows) || shift || requested {
-                        typed.extend(input::encode_paste(
-                            &text,
-                            mode.contains(TermMode::BRACKETED_PASTE),
-                        ));
+                    let mods = ui.input(|i| i.modifiers);
+                    if cfg!(target_os = "macos") || cfg!(windows) || mods.shift {
+                        out.paste_text = Some(text);
                     } else {
                         typed.push(0x16); // Ctrl+V
                     }
                 }
                 Event::Copy | Event::Cut => {
-                    let shift = ui.input(|i| i.modifiers.shift);
-                    let selected = term.selection_to_string().filter(|s| !s.is_empty());
+                    let mods = ui.input(|i| i.modifiers);
+                    let has_sel = term.selection.as_ref().is_some_and(|s| !s.is_empty());
                     let copies =
-                        cfg!(target_os = "macos") || shift || (cfg!(windows) && selected.is_some());
+                        cfg!(target_os = "macos") || mods.shift || (cfg!(windows) && has_sel);
                     if copies {
-                        if let Some(text) = selected {
-                            ui.ctx().copy_text(text);
-                            if !cfg!(target_os = "macos") {
-                                term.selection = None;
-                            }
+                        if copy_from(ui.ctx(), &term, true, &mut out) && !cfg!(target_os = "macos")
+                        {
+                            term.selection = None;
                         }
                     } else if alive {
                         typed.push(if event == Event::Copy { 0x03 } else { 0x18 }); // Ctrl+C / Ctrl+X
@@ -829,6 +855,22 @@ pub fn show(
     let mouse_mode = mode.intersects(TermMode::MOUSE_MODE) && alive;
     let shift_held = ui.input(|i| i.modifiers.shift);
     let sgr = mode.contains(TermMode::SGR_MOUSE);
+    // On Wayland egui reads PRIMARY when the middle button goes down; keep it for the click.
+    if input_enabled && crate::clipboard::uses_egui_primary() {
+        let pressed = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                Event::MiddleClickPaste { pos, text }
+                    if rect.contains(*pos) && text.len() <= crate::clipboard::limit() =>
+                {
+                    Some(zeroize::Zeroizing::new(text.clone()))
+                }
+                _ => None,
+            })
+        });
+        if pressed.is_some() {
+            view.middle_primary = pressed;
+        }
+    }
     if mouse_mode && !shift_held && input_enabled {
         let events = ui.input(|i| i.events.clone());
         for event in events {
@@ -935,11 +977,22 @@ pub fn show(
                     sel.update(grid_point(offset, col, row), side);
                 }
             }
-            if response.drag_stopped()
-                && style.copy_on_select
-                && let Some(text) = term.selection_to_string()
+            // Shift+click extends the existing selection to the clicked cell.
+            if shift_held
+                && response.clicked_by(PointerButton::Primary)
+                && !scrollbar_press
+                && term.selection.as_ref().is_some_and(|s| !s.is_empty())
+                && let Some(p) = hover
             {
-                ui.ctx().copy_text(text);
+                let (col, row, side) = cell_at(p, origin, cell, size);
+                if let Some(sel) = term.selection.as_mut() {
+                    sel.update(grid_point(offset, col, row), side);
+                }
+                copy_from(ui.ctx(), &term, style.copy_on_select, &mut out);
+            }
+            // A finished selection goes to PRIMARY (and to CLIPBOARD unless turned off).
+            if response.drag_stopped_by(PointerButton::Primary) && !scrollbar_press {
+                copy_from(ui.ctx(), &term, style.copy_on_select, &mut out);
             }
             if let Some(p) = hover {
                 let (col, row, side) = cell_at(p, origin, cell, size);
@@ -955,17 +1008,38 @@ pub fn show(
                         grid_point(offset, col, row),
                         side,
                     ));
-                } else if response.clicked_by(PointerButton::Primary) && !scrollbar_press {
+                } else if response.clicked_by(PointerButton::Primary)
+                    && !scrollbar_press
+                    && !shift_held
+                {
                     term.selection = None;
                 }
-                if (response.double_clicked() || response.triple_clicked())
-                    && style.copy_on_select
-                    && let Some(text) = term.selection_to_string()
+                if response.double_clicked() || response.triple_clicked() {
+                    copy_from(ui.ctx(), &term, style.copy_on_select, &mut out);
+                }
+                // Middle click pastes (PRIMARY by default). In mouse-reporting mode this
+                // branch only runs with Shift held, so the click was not reported.
+                if response.clicked_by(PointerButton::Middle)
+                    && alive
+                    && let crate::clipboard::MiddleClickAction::Paste(source) =
+                        crate::clipboard::middle_click_action(
+                            mouse_mode,
+                            shift_held,
+                            style.middle_click_paste,
+                        )
                 {
-                    ui.ctx().copy_text(text);
+                    match view.middle_primary.take() {
+                        Some(text) if source == crate::clipboard::PasteSource::Primary => {
+                            out.paste_text = Some(text.to_string());
+                        }
+                        _ => out.paste_request = Some(source),
+                    }
                 }
             }
         }
+    }
+    if !ui.input(|i| i.pointer.button_down(PointerButton::Middle)) {
+        view.middle_primary = None;
     }
 
     // Wheel: report, send arrows (alternate screen), or scroll the history.
@@ -1527,15 +1601,23 @@ pub fn show(
             .as_ref()
             .is_some_and(|s| !s.is_empty());
         if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked() {
-            if let Some(text) = shared.term.lock().selection_to_string() {
-                ui.ctx().copy_text(text);
-            }
+            copy_from(ui.ctx(), &shared.term.lock(), true, &mut out);
             ui.close();
         }
         if ui.add_enabled(alive, egui::Button::new("Paste")).clicked() {
-            request_paste();
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            out.paste_request = Some(crate::clipboard::PasteSource::Clipboard);
+            ui.close();
+        }
+        let primary_label = if cfg!(windows) {
+            "Paste Selection"
+        } else {
+            "Paste Selection (Primary)"
+        };
+        if ui
+            .add_enabled(alive, egui::Button::new(primary_label))
+            .clicked()
+        {
+            out.paste_request = Some(crate::clipboard::PasteSource::Primary);
             ui.close();
         }
         if ui.button("Select All").clicked() {
@@ -1576,14 +1658,6 @@ fn on_terminal_layer(ui: &Ui, pos: Pos2) -> bool {
         .is_none_or(|layer| layer == ui.layer_id())
 }
 
-/// Set by the menu's Paste (Windows and Linux): the next paste event is a paste, not a typed
-/// Ctrl+V.
-static PASTE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn request_paste() {
-    PASTE_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
 pub fn select_all(shared: &TermShared) {
     let mut term = shared.term.lock();
     let start = Point::new(term.topmost_line(), Column(0));
@@ -1605,14 +1679,69 @@ pub fn clear_scrollback(shared: &TermShared) {
     term.selection = None;
 }
 
-pub fn copy_selection(ctx: &egui::Context, shared: &TermShared) -> bool {
-    match shared.term.lock().selection_to_string() {
-        Some(text) => {
-            ctx.copy_text(text);
-            true
+/// Outcome of an explicit Copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyOutcome {
+    Copied,
+    Nothing,
+    TooLarge,
+}
+
+/// Explicit Copy of a pane's selection to PRIMARY and CLIPBOARD.
+pub fn copy_selection(ctx: &egui::Context, shared: &TermShared) -> CopyOutcome {
+    let text = limited_selection(&shared.term.lock());
+    match text {
+        Ok(Some(text)) => {
+            if crate::clipboard::copy_terminal_text(ctx, text, true) {
+                CopyOutcome::Copied
+            } else {
+                CopyOutcome::TooLarge
+            }
         }
-        None => false,
+        Ok(None) => CopyOutcome::Nothing,
+        Err(_) => CopyOutcome::TooLarge,
     }
+}
+
+fn limited_selection(
+    term: &alacritty_terminal::term::Term<tcore::Listener>,
+) -> Result<Option<String>, vaultcrt_term::selection_text::SelectionTooLarge> {
+    vaultcrt_term::selection_text::selection_text_limited(term, crate::clipboard::limit())
+        .map(|t| t.filter(|s| !s.is_empty()))
+}
+
+/// The selected text (efficient extraction), or `None` when the selection is empty.
+#[cfg(test)]
+pub fn selection_text(term: &alacritty_terminal::term::Term<tcore::Listener>) -> Option<String> {
+    vaultcrt_term::selection_text::selection_text(term).filter(|s| !s.is_empty())
+}
+
+/// Copies the selection to PRIMARY (and CLIPBOARD when asked). Returns whether it copied.
+fn copy_from(
+    ctx: &egui::Context,
+    term: &alacritty_terminal::term::Term<tcore::Listener>,
+    also_clipboard: bool,
+    out: &mut TermResponse,
+) -> bool {
+    match limited_selection(term) {
+        Ok(Some(text)) => crate::clipboard::copy_terminal_text(ctx, text, also_clipboard),
+        Ok(None) => false,
+        Err(_) => {
+            out.copy_too_large = true;
+            false
+        }
+    }
+}
+
+/// Encodes pasted text for a terminal: bracketed when the application asked for it, newlines
+/// normalized to CR, control characters removed.
+pub fn encode_paste_for(shared: &TermShared, text: &str) -> Vec<u8> {
+    let bracketed = shared
+        .term
+        .lock()
+        .mode()
+        .contains(TermMode::BRACKETED_PASTE);
+    input::encode_paste(text, bracketed)
 }
 
 /// A selection that names a remote path: one line starting with `/` or `~`, without control
@@ -1960,5 +2089,328 @@ mod paste_confirm_tests {
         assert!(p.starts_with("1\n2"));
         assert!(p.contains("2 more lines"));
         assert!(paste_preview(&"x".repeat(50), 12, 10).ends_with('…'));
+        assert_eq!(paste_preview("a\r\nb\rc", 12, 2000), "a\nb\nc");
+        assert_eq!(paste_line_count("a\r\nb\r\n"), 2);
+        assert!(!is_multiline_paste("a\n\n"));
+        let big = "0123456789\n".repeat(1_000_000);
+        assert!(is_multiline_paste(&big));
+        assert_eq!(paste_line_count(&big), 1_000_000);
+        assert!(paste_preview(&big, 12, 2000).ends_with("(999989 more lines)"));
+    }
+}
+
+#[cfg(test)]
+mod mouse_clipboard_tests {
+    use super::*;
+    use alacritty_terminal::index::Line;
+    use vaultcrt_net::mock::MockTransport;
+    use vaultcrt_term::core::{GridSize, new_terminal};
+    use vaultcrt_term::scheme::SCHEMES;
+
+    /// These tests share the process-wide PRIMARY buffer and paste inbox.
+    use crate::clipboard::TEST_LOCK as SERIAL;
+
+    struct Harness {
+        ctx: egui::Context,
+        shared: vaultcrt_term::core::SharedTerm,
+        _rx: std::sync::mpsc::Receiver<alacritty_terminal::event::Event>,
+        view: TermView,
+        mock: std::sync::Arc<MockTransport>,
+        queue: crate::output_queue::OutputQueue,
+        time: f64,
+        copy_on_select: bool,
+        middle: vaultcrt_core::config::MiddleClickPaste,
+        rect: Rect,
+    }
+
+    impl Harness {
+        fn new(text: &[u8]) -> Self {
+            let (shared, rx) = new_terminal(
+                alacritty_terminal::term::Config::default(),
+                GridSize { cols: 80, rows: 24 },
+                (&SCHEMES[0]).into(),
+            );
+            let mock = MockTransport::new(std::sync::Arc::new(|_| {}), false);
+            let queue = crate::output_queue::OutputQueue::new(mock.clone());
+            let mut h = Self {
+                ctx: egui::Context::default(),
+                shared,
+                _rx: rx,
+                view: TermView::new(Id::NULL.with("test-terminal")),
+                mock,
+                queue,
+                time: 0.0,
+                copy_on_select: true,
+                middle: vaultcrt_core::config::MiddleClickPaste::Primary,
+                rect: Rect::NOTHING,
+            };
+            let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
+            parser.advance(&mut *h.shared.term.lock(), text);
+            for _ in 0..3 {
+                h.frame(vec![], egui::Modifiers::NONE);
+            }
+            h
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>, _modifiers: egui::Modifiers) -> TermResponse {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let mut result = TermResponse::default();
+            let style = TermStyle {
+                font_size: 14.0,
+                font_family: FontFamily::Monospace,
+                cell: vec2(8.0, 16.0),
+                scheme: &SCHEMES[0],
+                real_bold: false,
+                real_italic: false,
+                option_as_meta: false,
+                default_fg: None,
+                default_bg: None,
+                copy_on_select: self.copy_on_select,
+                middle_click_paste: self.middle,
+                cursor_blink: false,
+            };
+            let Self {
+                shared,
+                view,
+                queue,
+                rect,
+                ..
+            } = self;
+            let style = &style;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                *rect = ui.max_rect();
+                let r = show(ui, *rect, view, shared, style, true, true, true, None, None);
+                if !r.input.is_empty() {
+                    queue.send(&r.input);
+                }
+                result = r;
+            });
+            out.textures_delta.clear();
+            // Paste requests are handed to the app; emulate the app's delivery synchronously
+            // through the inbox.
+            if let Some(source) = result.paste_request {
+                crate::clipboard::PasteInbox::request(&self.ctx, uuid::Uuid::nil(), source);
+            }
+            for _ in 0..200 {
+                let ready = crate::clipboard::PasteInbox::take_ready();
+                if !ready.is_empty() {
+                    for (_, _, text) in ready {
+                        if let crate::clipboard::ReadResult::Text(t) = text {
+                            let bytes = encode_paste_for(&self.shared, &t);
+                            self.queue.send(&bytes);
+                        }
+                    }
+                    break;
+                }
+                if result.paste_request.is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result
+        }
+
+        fn cell_pos(&self, col: usize, row: usize) -> Pos2 {
+            let origin = self.rect.min + vec2(PAD, PAD);
+            origin + vec2((col as f32 + 0.5) * 8.0, (row as f32 + 0.5) * 16.0)
+        }
+
+        fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool, m: egui::Modifiers) {
+            self.frame(
+                vec![
+                    egui::Event::ModifiersChanged(m),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: m,
+                    },
+                ],
+                m,
+            );
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.frame(
+                vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                    egui::Event::PointerMoved(from),
+                ],
+                egui::Modifiers::NONE,
+            );
+            self.button(from, PointerButton::Primary, true, egui::Modifiers::NONE);
+            self.frame(vec![egui::Event::PointerMoved(to)], egui::Modifiers::NONE);
+            self.button(to, PointerButton::Primary, false, egui::Modifiers::NONE);
+            self.frame(vec![], egui::Modifiers::NONE);
+        }
+
+        fn click(&mut self, pos: Pos2, button: PointerButton, m: egui::Modifiers) {
+            self.frame(
+                vec![
+                    egui::Event::ModifiersChanged(m),
+                    egui::Event::PointerMoved(pos),
+                ],
+                m,
+            );
+            self.button(pos, button, true, m);
+            self.button(pos, button, false, m);
+            self.frame(vec![], m);
+        }
+
+        fn sent(&self) -> Vec<u8> {
+            for _ in 0..200 {
+                if self.queue.pending_bytes() == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.mock.sent_input()
+        }
+
+        fn selection(&self) -> Option<String> {
+            selection_text(&self.shared.term.lock())
+        }
+
+        fn line(&self, row: i32) -> String {
+            let term = self.shared.term.lock();
+            let row = &term.grid()[Line(row)];
+            (0..term.grid().columns())
+                .map(|c| row[alacritty_terminal::index::Column(c)].c)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        }
+    }
+
+    #[test]
+    fn drag_selection_fills_primary_and_middle_click_pastes_it() {
+        let _serial = SERIAL.lock();
+        crate::clipboard::set_primary(None, "");
+        let mut h = Harness::new(b"hello brave world\r\n$ ");
+        let from = h.cell_pos(0, 0) - vec2(3.0, 0.0);
+        let to = h.cell_pos(4, 0) + vec2(3.0, 0.0);
+        h.drag(from, to);
+        assert_eq!(h.selection().as_deref(), Some("hello"));
+
+        // Middle click pastes the PRIMARY / cut buffer.
+        let p = h.cell_pos(10, 5);
+        h.click(p, PointerButton::Middle, egui::Modifiers::NONE);
+        assert_eq!(h.sent(), b"hello");
+    }
+
+    #[test]
+    fn double_click_selects_word_and_triple_click_selects_line() {
+        let _serial = SERIAL.lock();
+        let mut h = Harness::new(b"alpha beta gamma\r\n");
+        let p = h.cell_pos(7, 0);
+        h.click(p, PointerButton::Primary, egui::Modifiers::NONE);
+        h.click(p, PointerButton::Primary, egui::Modifiers::NONE);
+        assert_eq!(h.selection().as_deref(), Some("beta"));
+        h.click(p, PointerButton::Primary, egui::Modifiers::NONE);
+        assert_eq!(h.selection().as_deref(), Some("alpha beta gamma\n"));
+    }
+
+    #[test]
+    fn shift_click_extends_selection() {
+        let _serial = SERIAL.lock();
+        let mut h = Harness::new(b"alpha beta gamma\r\n");
+        let from = h.cell_pos(0, 0) - vec2(3.0, 0.0);
+        let to = h.cell_pos(4, 0) + vec2(3.0, 0.0);
+        h.drag(from, to);
+        assert_eq!(h.selection().as_deref(), Some("alpha"));
+        let p = h.cell_pos(9, 0) + vec2(3.0, 0.0);
+        h.click(p, PointerButton::Primary, egui::Modifiers::SHIFT);
+        assert_eq!(h.selection().as_deref(), Some("alpha beta"));
+    }
+
+    #[test]
+    fn middle_click_disabled_pastes_nothing() {
+        let _serial = SERIAL.lock();
+        crate::clipboard::set_primary(None, "xyz");
+        let mut h = Harness::new(b"$ ");
+        h.middle = vaultcrt_core::config::MiddleClickPaste::Disabled;
+        let p = h.cell_pos(10, 5);
+        h.click(p, PointerButton::Middle, egui::Modifiers::NONE);
+        assert!(h.sent().is_empty());
+    }
+
+    #[test]
+    fn mouse_reporting_gets_middle_click_unless_shift_bypasses() {
+        let _serial = SERIAL.lock();
+        crate::clipboard::set_primary(None, "primary-text");
+        // Enable normal mouse tracking + SGR.
+        let mut h = Harness::new(b"\x1b[?1000h\x1b[?1006h$ ");
+        let p = h.cell_pos(3, 2);
+        h.click(p, PointerButton::Middle, egui::Modifiers::NONE);
+        let sent = h.sent();
+        assert!(
+            sent.starts_with(b"\x1b[<1;"),
+            "reported to remote: {sent:?}"
+        );
+        assert!(!sent.windows(12).any(|w| w == b"primary-text"));
+
+        let mut h = Harness::new(b"\x1b[?1000h\x1b[?1006h$ ");
+        let p = h.cell_pos(3, 2);
+        h.click(p, PointerButton::Middle, egui::Modifiers::SHIFT);
+        let sent = h.sent();
+        assert!(!sent.starts_with(b"\x1b[<"), "not reported: {sent:?}");
+        assert_eq!(sent, b"primary-text");
+    }
+
+    #[test]
+    fn selection_fills_clipboard_only_when_enabled() {
+        use crate::clipboard::{PasteSource, test_set, test_text};
+        let _serial = SERIAL.lock();
+        test_set(PasteSource::Clipboard, "untouched");
+        let mut h = Harness::new(b"hello world\r\n");
+        h.copy_on_select = false;
+        let from = h.cell_pos(0, 0) - vec2(3.0, 0.0);
+        let to = h.cell_pos(4, 0) + vec2(3.0, 0.0);
+        h.drag(from, to);
+        assert_eq!(test_text(PasteSource::Primary), "hello");
+        assert_eq!(test_text(PasteSource::Clipboard), "untouched");
+        assert_eq!(copy_selection(&h.ctx, &h.shared), CopyOutcome::Copied);
+        assert_eq!(test_text(PasteSource::Clipboard), "hello");
+
+        test_set(PasteSource::Clipboard, "untouched");
+        h.copy_on_select = true;
+        h.drag(from, to);
+        assert_eq!(test_text(PasteSource::Clipboard), "hello");
+        assert_eq!(h.line(0), "hello world");
+    }
+
+    #[test]
+    fn paste_events_are_handed_to_the_app() {
+        let _serial = SERIAL.lock();
+        let mut h = Harness::new(b"$ ");
+        let r = h.frame(
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                egui::Event::Paste("one\ntwo".into()),
+            ],
+            egui::Modifiers::SHIFT,
+        );
+        assert_eq!(r.paste_text.as_deref(), Some("one\ntwo"));
+        assert!(r.input.is_empty());
+    }
+
+    #[test]
+    fn middle_click_clipboard_preference_reads_clipboard() {
+        use crate::clipboard::{PasteSource, test_set};
+        let _serial = SERIAL.lock();
+        test_set(PasteSource::Primary, "primary");
+        test_set(PasteSource::Clipboard, "clip");
+        let mut h = Harness::new(b"$ ");
+        h.middle = vaultcrt_core::config::MiddleClickPaste::Clipboard;
+        let p = h.cell_pos(10, 5);
+        h.click(p, PointerButton::Middle, egui::Modifiers::NONE);
+        assert_eq!(h.sent(), b"clip");
     }
 }

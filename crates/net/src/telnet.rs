@@ -352,6 +352,8 @@ fn connect_with_timeout(
 /// Live Telnet transport implementing `vaultcrt_core::traits::Transport`.
 pub struct TelnetTransport {
     writer: Arc<Mutex<TcpStream>>,
+    /// Separate handle so closing never waits for a blocked write.
+    shutdown: TcpStream,
     connected: Arc<AtomicBool>,
     size: Arc<Mutex<(u16, u16)>>,
 }
@@ -368,6 +370,7 @@ impl TelnetTransport {
         let stream = connect_with_timeout(host, port, CONNECT_TIMEOUT)
             .with_context(|| format!("Telnet connect to {host}:{port}"))?;
         let mut reader_stream = stream.try_clone()?;
+        let shutdown = stream.try_clone()?;
         let writer = Arc::new(Mutex::new(stream));
         let connected = Arc::new(AtomicBool::new(true));
         let size = Arc::new(Mutex::new((cols, rows)));
@@ -402,6 +405,7 @@ impl TelnetTransport {
 
         Ok(Self {
             writer,
+            shutdown,
             connected,
             size,
         })
@@ -430,7 +434,7 @@ impl Transport for TelnetTransport {
 
     fn close(&self) -> CoreResult<()> {
         self.connected.store(false, Ordering::SeqCst);
-        let _ = self.writer.lock().shutdown(Shutdown::Both);
+        let _ = self.shutdown.shutdown(Shutdown::Both);
         Ok(())
     }
 
@@ -442,6 +446,8 @@ impl Transport for TelnetTransport {
 /// Raw TCP socket transport (no IAC negotiation) implementing `vaultcrt_core::traits::Transport`.
 pub struct RawTcpTransport {
     writer: Arc<Mutex<TcpStream>>,
+    /// Separate handle so closing never waits for a blocked write.
+    shutdown: TcpStream,
     connected: Arc<AtomicBool>,
 }
 
@@ -450,6 +456,7 @@ impl RawTcpTransport {
         let stream = connect_with_timeout(host, port, CONNECT_TIMEOUT)
             .with_context(|| format!("Raw TCP connect to {host}:{port}"))?;
         let mut reader_stream = stream.try_clone()?;
+        let shutdown = stream.try_clone()?;
         let writer = Arc::new(Mutex::new(stream));
         let connected = Arc::new(AtomicBool::new(true));
         let connected_flag = connected.clone();
@@ -467,7 +474,11 @@ impl RawTcpTransport {
                 connected_flag.store(false, Ordering::SeqCst);
             })?;
 
-        Ok(Self { writer, connected })
+        Ok(Self {
+            writer,
+            shutdown,
+            connected,
+        })
     }
 }
 
@@ -489,7 +500,7 @@ impl Transport for RawTcpTransport {
 
     fn close(&self) -> CoreResult<()> {
         self.connected.store(false, Ordering::SeqCst);
-        let _ = self.writer.lock().shutdown(Shutdown::Both);
+        let _ = self.shutdown.shutdown(Shutdown::Both);
         Ok(())
     }
 
@@ -628,5 +639,22 @@ mod tests {
         assert!(s.peer_addr().unwrap().ip().is_loopback());
         // Unresolvable host fails promptly with an error.
         assert!(connect_with_timeout("invalid host name!", 23, CONNECT_TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn close_does_not_wait_for_a_held_writer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let raw = RawTcpTransport::connect("127.0.0.1", port, Arc::new(|_| {})).unwrap();
+        let held = raw.writer.lock();
+        raw.close().unwrap();
+        assert!(!raw.is_connected());
+        drop(held);
+        let telnet =
+            TelnetTransport::connect("127.0.0.1", port, 80, 24, "xterm", Arc::new(|_| {})).unwrap();
+        let held = telnet.writer.lock();
+        telnet.close().unwrap();
+        assert!(!telnet.is_connected());
+        drop(held);
     }
 }

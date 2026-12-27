@@ -27,6 +27,63 @@ struct PendingOsc52 {
     text: String,
 }
 
+/// A multi-line paste held for confirmation. The summary is computed once, so a large paste
+/// is not rescanned or copied on every frame.
+struct PendingPaste {
+    tab: Uuid,
+    text: crate::clipboard::ClipText,
+    lines: usize,
+    preview: zeroize::Zeroizing<String>,
+}
+
+impl PendingPaste {
+    fn new(tab: Uuid, text: crate::clipboard::ClipText) -> Self {
+        Self {
+            tab,
+            lines: terminal_widget::paste_line_count(&text),
+            preview: zeroize::Zeroizing::new(terminal_widget::paste_preview(&text, 12, 2000)),
+            text,
+        }
+    }
+}
+
+/// What happens to pasted text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteDecision {
+    Send,
+    Confirm,
+    TooLarge,
+}
+
+/// The single gate every terminal paste goes through.
+fn paste_decision(text: &str, confirm_multiline: bool, limit: usize) -> PasteDecision {
+    if text.len() > limit {
+        PasteDecision::TooLarge
+    } else if confirm_multiline && terminal_widget::is_multiline_paste(text) {
+        PasteDecision::Confirm
+    } else {
+        PasteDecision::Send
+    }
+}
+
+fn limit_mib() -> usize {
+    crate::clipboard::limit() / (1024 * 1024)
+}
+
+fn copy_too_large_notice() -> String {
+    format!(
+        "Selection not copied: it is larger than the {} MiB clipboard limit",
+        limit_mib()
+    )
+}
+
+fn paste_too_large_notice() -> String {
+    format!(
+        "Paste not sent: it is larger than the {} MiB clipboard limit or the session's input queue is full",
+        limit_mib()
+    )
+}
+
 /// Maximum characters of an OSC 52 payload shown in the confirmation prompt.
 const OSC52_PREVIEW_CHARS: usize = 120;
 
@@ -149,6 +206,10 @@ struct SessionTab {
     bell_flash_until: Option<std::time::Instant>,
     /// Last user input sent to this tab (anti-idle timer).
     last_user_input: std::time::Instant,
+    /// Background writer: keeps blocking transport writes (large pastes) off the UI thread.
+    writer: crate::output_queue::OutputQueue,
+    /// Paste requested by this pane, waiting for its clipboard read.
+    paste_request: Option<crate::clipboard::PasteSource>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,8 +520,8 @@ pub struct VaultCRTApp {
     host_key_queue: VecDeque<PendingHostKey>,
     /// Remote OSC 52 clipboard writes awaiting user confirmation (Prompt policy).
     osc52_queue: VecDeque<PendingOsc52>,
-    /// Multi-line paste waiting for confirmation: (tab, text, bracketed mode at paste time).
-    pending_paste: Option<(Uuid, String, bool)>,
+    /// Multi-line paste waiting for confirmation.
+    pending_paste: Option<PendingPaste>,
     hop_auth_queue: VecDeque<PendingHopAuth>,
     /// Keyboard-interactive challenges awaiting the user's responses.
     kbd_queue: VecDeque<crate::host_key_dialog::PendingKbdInteractive>,
@@ -475,6 +536,7 @@ fn known_hosts_path(config_dir: &std::path::Path) -> PathBuf {
 impl VaultCRTApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: AppOptions) -> Self {
         let ctx = cc.egui_ctx.clone();
+        crate::clipboard::init(cc);
         let registry = TerminalRegistry::new();
         let (events_tx, events_rx) = channel();
 
@@ -717,7 +779,7 @@ impl VaultCRTApp {
             return;
         }
         let keymap = self.tree.keymap.clone();
-        let presses: Vec<(Chord, usize)> = ui.input(|i| {
+        let presses: Vec<(Chord, usize, bool)> = ui.input(|i| {
             i.events
                 .iter()
                 .enumerate()
@@ -725,6 +787,7 @@ impl VaultCRTApp {
                     egui::Event::Key {
                         key,
                         pressed: true,
+                        repeat,
                         modifiers,
                         ..
                     } => {
@@ -738,15 +801,17 @@ impl VaultCRTApp {
                                 key: name,
                             },
                             idx,
+                            *repeat,
                         ))
                     }
                     _ => None,
                 })
                 .collect()
         });
+        let terminal_focused = self.terminal_has_focus(ui.ctx());
         let mut actions = Vec::new();
         let mut consumed = Vec::new();
-        for (chord, idx) in presses {
+        for (chord, idx, repeat) in presses {
             // Ctrl++ (Shift+=) also triggers the Ctrl+= zoom-in binding.
             let mut candidates = vec![chord.clone()];
             if chord.key == "Plus" {
@@ -756,8 +821,11 @@ impl VaultCRTApp {
             }
             let matched = candidates.iter().find_map(|c| keymap.action_for(c));
             if let Some(action) = matched {
-                // Copy/paste keep their built-in terminal handling while bound to defaults.
-                if action.is_clipboard() && keymap.is_default(action) {
+                if action.is_clipboard() && !terminal_focused {
+                    continue;
+                }
+                if action.is_clipboard() && repeat {
+                    consumed.push(idx);
                     continue;
                 }
                 actions.push(action);
@@ -774,25 +842,25 @@ impl VaultCRTApp {
                 });
             });
         }
-        // Custom copy/paste bindings that egui turns into clipboard events (Ctrl+C / Ctrl+V).
-        for action in [KeyAction::Copy, KeyAction::Paste] {
-            if keymap.is_default(action) {
-                continue;
-            }
-            if let Some(c) = keymap.chord(action)
-                && c.ctrl
-                && !c.shift
-                && !c.alt
-                && ((action == KeyAction::Copy && c.key == "C")
-                    || (action == KeyAction::Paste && c.key == "V"))
-            {
+        // Bindings that egui turns into clipboard events instead of key presses.
+        if terminal_focused {
+            let mods = ui.input(|i| i.modifiers);
+            for action in KeyAction::ALL.into_iter().filter(|a| a.is_clipboard()) {
+                let Some(c) = keymap.chord(action) else {
+                    continue;
+                };
+                let Some(kind) = egui_clipboard_event(&c) else {
+                    continue;
+                };
+                if mods.ctrl != c.ctrl || mods.shift != c.shift || mods.alt != c.alt {
+                    continue;
+                }
                 let hit = ui.input_mut(|i| {
                     let mut hit = false;
                     i.events.retain(|e| {
                         let is = matches!(
-                            (action, e),
-                            (KeyAction::Copy, egui::Event::Copy)
-                                | (KeyAction::Paste, egui::Event::Paste(_))
+                            (kind, e),
+                            (true, egui::Event::Copy) | (false, egui::Event::Paste(_))
                         );
                         hit |= is;
                         !is
@@ -806,6 +874,21 @@ impl VaultCRTApp {
         }
         for action in actions {
             self.run_key_action(action);
+        }
+    }
+
+    /// Whether clipboard shortcuts should act on the active terminal: it has keyboard focus,
+    /// or nothing else does, and no paste confirmation is open.
+    fn terminal_has_focus(&self, ctx: &egui::Context) -> bool {
+        if self.pending_paste.is_some() || ctx.memory(|m| m.top_modal_layer().is_some()) {
+            return false;
+        }
+        let Some(tab) = self.active_tab.and_then(|id| self.tabs.get(&id)) else {
+            return false;
+        };
+        match ctx.memory(|m| m.focused()) {
+            None => true,
+            Some(f) => tab.view.id == Some(f),
         }
     }
 
@@ -824,15 +907,10 @@ impl VaultCRTApp {
             KeyAction::NextTab => self.cycle_tab(true),
             KeyAction::PreviousTab => self.cycle_tab(false),
             KeyAction::Find => self.find_bar.open_bar(),
-            KeyAction::Copy => {
-                if let Some(tab) = self.active_tab.and_then(|id| self.tabs.get(&id)) {
-                    terminal_widget::copy_selection(&self.ctx, &tab.shared);
-                }
-            }
-            KeyAction::Paste => {
-                terminal_widget::request_paste();
-                self.ctx
-                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            KeyAction::Copy | KeyAction::CopyAlternate => self.copy_active_selection(),
+            KeyAction::Paste => self.request_active_paste(crate::clipboard::PasteSource::Clipboard),
+            KeyAction::PastePrimary => {
+                self.request_active_paste(crate::clipboard::SHIFT_INSERT_SOURCE);
             }
             KeyAction::ToggleBroadcast => {
                 self.command_window.broadcast = !self.command_window.broadcast;
@@ -1093,8 +1171,9 @@ impl VaultCRTApp {
         }
         if let Some(tab) = self.tabs.get(&tab_id) {
             tab.logon.start(&resolved, std::time::Instant::now());
-            for bytes in tab.logon.take_pending() {
+            for mut bytes in tab.logon.take_pending() {
                 let _ = tab.transport.send_bytes(&bytes);
+                bytes.zeroize();
             }
         }
         for action in &mut resolved {
@@ -1270,6 +1349,7 @@ impl VaultCRTApp {
         self.maybe_autostart_log(id);
         self.maybe_autostart_cast(id);
         if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.writer = crate::output_queue::OutputQueue::for_switchable(sw.clone());
             tab.switchable = Some(sw);
             tab.status = "Connected".into();
         }
@@ -1312,6 +1392,7 @@ impl VaultCRTApp {
             logon.clone(),
         );
         if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.writer = crate::output_queue::OutputQueue::for_switchable(sw.clone());
             tab.switchable = Some(sw);
             tab.mock = Some(mock);
             tab.status = "Connected".into();
@@ -1375,6 +1456,8 @@ impl VaultCRTApp {
                 cast,
                 shared,
                 _feeder: feeder,
+                writer: crate::output_queue::OutputQueue::new(transport.clone()),
+                paste_request: None,
                 transport,
                 switchable: None,
                 mock,
@@ -1453,6 +1536,9 @@ impl VaultCRTApp {
         );
         self.maybe_autostart_log(id);
         self.maybe_autostart_cast(id);
+        if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.writer = crate::output_queue::OutputQueue::for_switchable(sw.clone());
+        }
         // Start expect/send automation before the transport attaches so early prompts
         // (e.g. a login banner) are not missed; sends are buffered until attached.
         self.start_logon_actions(id, &spec.cfg.logon_actions);
@@ -1519,6 +1605,7 @@ impl VaultCRTApp {
         let (Some(spec), Some(sink)) = (tab.connect_spec.clone(), tab.sink.clone()) else {
             return;
         };
+        tab.writer.discard();
         tab.reconnect.in_progress = true;
         tab.reconnect.next_at = None;
         tab.reconnect.generation += 1;
@@ -1912,9 +1999,13 @@ impl VaultCRTApp {
                     }
                     let mut to_start = Vec::new();
                     if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                        if generation > 0 {
+                            tab.writer.discard();
+                        }
                         if let Some(sw) = &tab.switchable {
                             sw.attach(transport);
                         }
+                        tab.writer.wake();
                         tab.ssh_client = ssh_client;
                         tab.status = "Connected".into();
                         tab.reconnect.attempts = 0;
@@ -2005,6 +2096,7 @@ impl VaultCRTApp {
                     }
                     if let Some(tab) = self.tabs.get_mut(&tab_id) {
                         tab.status = format!("Failed: {message}");
+                        tab.writer.discard();
                     }
                     write_tab_status(
                         &self.tabs,
@@ -2080,7 +2172,9 @@ impl VaultCRTApp {
                 AntiIdleAction::Send => {
                     // Telnet transports double IAC (0xFF) bytes per RFC 854.
                     let bytes = vaultcrt_core::buttons::parse_send_escapes(&cfg.anti_idle_string);
-                    let _ = tab.transport.send_bytes(&bytes);
+                    if tab.writer.pending_bytes() == 0 {
+                        tab.writer.send(&bytes);
+                    }
                     tab.last_user_input = now;
                     let wait = std::time::Duration::from_secs(interval);
                     next_check = Some(next_check.map_or(wait, |n| n.min(wait)));
@@ -2139,7 +2233,7 @@ impl VaultCRTApp {
             };
             match osc52_decision(policy) {
                 Osc52Decision::Ignore => {}
-                Osc52Decision::Write => ctx.copy_text(text),
+                Osc52Decision::Write => crate::clipboard::write_remote_clipboard(ctx, text),
                 Osc52Decision::Ask => {
                     // Bound the queue so a flood of requests cannot grow without limit.
                     if self.osc52_queue.len() < 16 {
@@ -2184,7 +2278,7 @@ impl VaultCRTApp {
         });
         if allow {
             if let Some(p) = self.osc52_queue.pop_front() {
-                ctx.copy_text(p.text);
+                crate::clipboard::write_remote_clipboard(ctx, p.text);
                 self.status_notice = Some("Remote clipboard write allowed".into());
             }
         } else if deny {
@@ -2316,12 +2410,100 @@ impl VaultCRTApp {
         self.show_paste_confirm_modal(ctx);
     }
 
-    /// Confirmation before a multi-line paste is sent to the session.
-    fn show_paste_confirm_modal(&mut self, ctx: &egui::Context) {
-        let Some((tab_id, text, bracketed)) = self.pending_paste.clone() else {
+    /// Applies the configured clipboard limit to the clipboard and every tab's writer.
+    fn sync_clipboard_limit(&self) {
+        let limit =
+            vaultcrt_core::config::clipboard_limit_bytes(self.tree.preferences.clipboard_max_mib);
+        crate::clipboard::set_limit(limit);
+        for tab in self.tabs.values() {
+            // Room for one full-size bracketed paste plus ordinary typing behind it.
+            tab.writer.set_limit(limit + 64 * 1024);
+        }
+    }
+
+    /// Starts clipboard reads for pastes requested by terminal panes this frame.
+    fn start_pending_pastes(&mut self) {
+        for (id, tab) in self.tabs.iter_mut() {
+            if let Some(source) = tab.paste_request.take() {
+                crate::clipboard::PasteInbox::request(&self.ctx, *id, source);
+            }
+        }
+    }
+
+    fn request_active_paste(&mut self, source: crate::clipboard::PasteSource) {
+        if let Some(tab) = self.active_tab.and_then(|id| self.tabs.get_mut(&id))
+            && tab_alive(tab)
+        {
+            tab.paste_request = Some(source);
+        }
+    }
+
+    fn copy_active_selection(&mut self) {
+        if let Some(tab) = self.active_tab.and_then(|id| self.tabs.get(&id))
+            && terminal_widget::copy_selection(&self.ctx, &tab.shared)
+                == terminal_widget::CopyOutcome::TooLarge
+        {
+            self.status_notice = Some(copy_too_large_notice());
+        }
+    }
+
+    /// Routes finished clipboard reads through the paste gate. Terminal typing is never
+    /// broadcast, and neither is terminal paste.
+    fn deliver_ready_pastes(&mut self) {
+        use crate::clipboard::ReadResult;
+        for (id, _source, result) in crate::clipboard::PasteInbox::take_ready() {
+            let text = match result {
+                ReadResult::Text(text) => text,
+                ReadResult::Empty => continue,
+                ReadResult::TooLarge(_) => {
+                    self.status_notice = Some(paste_too_large_notice());
+                    continue;
+                }
+            };
+            // While one paste waits for confirmation, further pastes are ignored.
+            if self.pending_paste.is_some() {
+                continue;
+            }
+            if !self.tabs.get(&id).is_some_and(tab_alive) {
+                continue;
+            }
+            match paste_decision(
+                &text,
+                self.tree.preferences.confirm_multiline_paste,
+                crate::clipboard::limit(),
+            ) {
+                PasteDecision::TooLarge => self.status_notice = Some(paste_too_large_notice()),
+                PasteDecision::Confirm => self.pending_paste = Some(PendingPaste::new(id, text)),
+                PasteDecision::Send => self.send_paste(id, &text),
+            }
+        }
+    }
+
+    /// Encodes pasted text for the tab's current bracketed-paste mode and queues it.
+    fn send_paste(&mut self, id: Uuid, text: &str) {
+        let Some(tab) = self.tabs.get_mut(&id) else {
             return;
         };
-        if !self.tabs.contains_key(&tab_id) {
+        if !tab_alive(tab) {
+            return;
+        }
+        let bytes = zeroize::Zeroizing::new(terminal_widget::encode_paste_for(&tab.shared, text));
+        if !tab.writer.send_owned(bytes) {
+            self.status_notice = Some(paste_too_large_notice());
+            return;
+        }
+        tab.last_user_input = std::time::Instant::now();
+        let mut term = tab.shared.term.lock();
+        term.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+        term.selection = None;
+    }
+
+    /// Confirmation before a multi-line paste is sent to the session.
+    fn show_paste_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_paste.as_ref() else {
+            return;
+        };
+        if !self.tabs.contains_key(&pending.tab) {
             self.pending_paste = None;
             return;
         }
@@ -2330,18 +2512,16 @@ impl VaultCRTApp {
         let resp = egui::Modal::new(egui::Id::NULL.with("multiline_paste_modal")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.heading("Paste multiple lines?");
-            let lines = terminal_widget::paste_line_count(&text);
             ui.label(format!(
-                "The pasted text has {lines} lines. Pasting it may run commands immediately."
+                "The pasted text has {} lines ({} bytes). Pasting it may run commands immediately.",
+                pending.lines,
+                pending.text.len()
             ));
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .max_height(220.0)
                 .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(terminal_widget::paste_preview(&text, 12, 2000))
-                            .monospace(),
-                    );
+                    ui.label(egui::RichText::new(pending.preview.as_str()).monospace());
                 });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -2357,18 +2537,9 @@ impl VaultCRTApp {
             cancel = true;
         }
         if send {
-            if let Some(tab) = self.tabs.get(&tab_id)
-                && tab.transport.is_connected()
-            {
-                // Same encoding as a direct paste: newline normalization, bracketed-paste
-                // markers, and control-character sanitizing in bracketed mode.
-                let bytes = vaultcrt_term::input::encode_paste(&text, bracketed);
-                let _ = tab.transport.send_bytes(&bytes);
+            if let Some(pending) = self.pending_paste.take() {
+                self.send_paste(pending.tab, &pending.text);
             }
-            if let Some(tab) = self.tabs.get_mut(&tab_id) {
-                tab.last_user_input = std::time::Instant::now();
-            }
-            self.pending_paste = None;
         } else if cancel {
             self.pending_paste = None;
         }
@@ -2676,6 +2847,7 @@ impl VaultCRTApp {
         let mut close_clicked = false;
         let mut changed = None;
         let mut confirm_changed = None;
+        let mut clipboard_changed = false;
         egui::Window::new("Global Settings")
             .open(&mut open)
             .collapsible(false)
@@ -2703,6 +2875,11 @@ impl VaultCRTApp {
                     )
                     .small()
                     .weak(),
+                );
+                ui.separator();
+                clipboard_changed = crate::options_dialog::mouse_clipboard_ui(
+                    ui,
+                    &mut self.tree.preferences,
                 );
                 ui.separator();
                 ui.heading("Closing");
@@ -2736,6 +2913,9 @@ impl VaultCRTApp {
                 "Close confirmation {}",
                 if value { "enabled" } else { "disabled" }
             ));
+        }
+        if clipboard_changed {
+            self.persist("Mouse & clipboard settings updated".to_string());
         }
         if !open || close_clicked {
             self.show_global_settings = false;
@@ -3566,13 +3746,13 @@ impl VaultCRTApp {
         if broadcast {
             for tab in self.tabs.values_mut() {
                 tab.last_user_input = now;
-                let _ = tab.transport.send_bytes(bytes);
+                tab.writer.send(bytes);
             }
         } else if let Some(active) = self.active_tab
             && let Some(tab) = self.tabs.get_mut(&active)
         {
             tab.last_user_input = now;
-            let _ = tab.transport.send_bytes(bytes);
+            tab.writer.send(bytes);
         }
     }
 
@@ -3645,12 +3825,42 @@ impl VaultCRTApp {
                 });
 
                 ui.menu_button("Edit", |ui| {
-                    if ui.button("Copy").clicked() {
-                        if let Some(id) = self.active_tab
-                            && let Some(tab) = self.tabs.get(&id)
-                        {
-                            terminal_widget::copy_selection(&self.ctx, &tab.shared);
+                    use vaultcrt_core::keymap::KeyAction;
+                    let label = |name: &str, action: KeyAction| {
+                        let s = self.tree.keymap.shortcut(action);
+                        if s.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{name}\t{s}")
                         }
+                    };
+                    let copy_label = label("Copy", KeyAction::Copy);
+                    let paste_label = label("Paste", KeyAction::Paste);
+                    let primary_label = if cfg!(windows) {
+                        "Paste Selection".to_string()
+                    } else {
+                        label("Paste Selection (Primary)", KeyAction::PastePrimary)
+                    };
+                    if ui.button(copy_label).clicked() {
+                        self.copy_active_selection();
+                        ui.close();
+                    }
+                    let can_paste = self
+                        .active_tab
+                        .and_then(|id| self.tabs.get(&id))
+                        .is_some_and(tab_alive);
+                    if ui
+                        .add_enabled(can_paste, egui::Button::new(paste_label))
+                        .clicked()
+                    {
+                        self.request_active_paste(crate::clipboard::PasteSource::Clipboard);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(can_paste, egui::Button::new(primary_label))
+                        .clicked()
+                    {
+                        self.request_active_paste(crate::clipboard::PasteSource::Primary);
                         ui.close();
                     }
                     if ui.button("Find...\tCtrl+Shift+F").clicked() {
@@ -3823,6 +4033,7 @@ impl VaultCRTApp {
                         {
                             tab.reconnect.intentional = true;
                             tab.reconnect.next_at = None;
+                            tab.writer.discard();
                             let _ = tab.transport.close();
                         }
                         ui.close();
@@ -3930,6 +4141,24 @@ impl VaultCRTApp {
             });
         });
     }
+}
+
+/// Whether a tab accepts input: connected, or still connecting.
+/// Whether egui reports `chord` as a clipboard event: `Some(true)` for Copy,
+/// `Some(false)` for Paste.
+fn egui_clipboard_event(chord: &vaultcrt_core::keymap::Chord) -> Option<bool> {
+    let plain_ctrl = chord.ctrl && !chord.shift && !chord.alt && !chord.cmd;
+    match chord.key.as_str() {
+        "C" if plain_ctrl => Some(true),
+        "V" if plain_ctrl => Some(false),
+        "Insert" if cfg!(windows) && chord.ctrl => Some(true),
+        "Insert" if cfg!(windows) && chord.shift => Some(false),
+        _ => None,
+    }
+}
+
+fn tab_alive(tab: &SessionTab) -> bool {
+    tab.transport.is_connected() || tab.status.starts_with("Connecting")
 }
 
 fn write_tab_status(tabs: &HashMap<Uuid, SessionTab>, id: Uuid, text: &str) {
@@ -4278,6 +4507,9 @@ impl Transport for SshShellWithClient {
     fn is_connected(&self) -> bool {
         self.shell.is_connected()
     }
+    fn queued_output_bytes(&self) -> usize {
+        self.shell.queued_output_bytes()
+    }
 }
 
 struct TermTabViewer<'a> {
@@ -4294,10 +4526,11 @@ struct TermTabViewer<'a> {
     highlight_cache: &'a HashMap<String, Arc<vaultcrt_term::keywords::CompiledHighlights>>,
     middle_click_close_tab: bool,
     middle_clicked_tabs: Vec<Uuid>,
-    /// Ask before sending a multi-line paste.
-    confirm_multiline_paste: bool,
-    /// Multi-line paste held back for confirmation.
-    pending_paste: Option<(Uuid, String, bool)>,
+    /// Text from a paste event, routed through the app's paste gate.
+    pasted_text: Option<(Uuid, String)>,
+    copy_too_large: bool,
+    middle_click_paste: vaultcrt_core::config::MiddleClickPaste,
+    copy_selection_to_clipboard: bool,
     bell_alerts: bool,
 }
 
@@ -4353,12 +4586,13 @@ impl TabViewer for TermTabViewer<'_> {
             real_bold: false,
             real_italic: false,
             option_as_meta: false,
-            copy_on_select: false,
+            copy_on_select: self.copy_selection_to_clipboard,
+            middle_click_paste: self.middle_click_paste,
             cursor_blink: false,
         };
 
         let rect = ui.available_rect_before_wrap();
-        let alive = tab.transport.is_connected() || tab.status.starts_with("Connecting");
+        let alive = tab_alive(tab);
         let find = self.find_bar.highlights_for(*tab_id);
         let keywords = tab
             .highlight_set
@@ -4387,7 +4621,6 @@ impl TabViewer for TermTabViewer<'_> {
             alive,
             find.as_ref(),
             keywords,
-            self.confirm_multiline_paste,
         );
 
         if let Some(until) = tab.bell_flash_until {
@@ -4411,11 +4644,15 @@ impl TabViewer for TermTabViewer<'_> {
         }
         if !resp.input.is_empty() {
             tab.last_user_input = std::time::Instant::now();
-            let _ = tab.transport.send_bytes(&resp.input);
+            tab.writer.send_owned(zeroize::Zeroizing::new(resp.input));
         }
-        if let Some(paste) = resp.pending_paste {
-            self.pending_paste = Some((*tab_id, paste.0, paste.1));
+        if let Some(source) = resp.paste_request {
+            tab.paste_request = Some(source);
         }
+        if let Some(text) = resp.paste_text {
+            self.pasted_text = Some((*tab_id, text));
+        }
+        self.copy_too_large |= resp.copy_too_large;
         if resp.reconnect {
             self.reconnect_requested.push(*tab_id);
         }
@@ -4589,7 +4826,18 @@ impl eframe::App for VaultCRTApp {
         self.save_ui_state(&ctx);
         for tab in self.tabs.values() {
             let _ = tab.cast.stop();
+            tab.writer.discard();
         }
+        self.pending_paste = None;
+        crate::clipboard::shutdown();
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        crate::clipboard::redirect_egui_writes(&mut output.platform_output.commands);
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::clipboard::PasteInbox::capture_egui_paste(ctx, &mut raw_input.events);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -4598,6 +4846,8 @@ impl eframe::App for VaultCRTApp {
         self.poll_bells(ui.ctx());
         self.poll_anti_idle(ui.ctx());
         self.poll_osc52_clipboard(ui.ctx());
+        self.sync_clipboard_limit();
+        self.deliver_ready_pastes();
         let mut button_event: Option<ButtonBarEvent> = None;
 
         self.dispatch_keymap_shortcuts(ui);
@@ -4705,7 +4955,7 @@ impl eframe::App for VaultCRTApp {
                     for tab in self.tabs.values_mut() {
                         if tab.transport.is_connected() {
                             tab.last_user_input = now;
-                            let _ = tab.transport.send_bytes(&bytes);
+                            tab.writer.send(&bytes);
                         }
                     }
                 }
@@ -4782,8 +5032,10 @@ impl eframe::App for VaultCRTApp {
                     highlight_cache: &self.highlight_cache,
                     middle_click_close_tab: self.tree.preferences.middle_click_close_tab,
                     middle_clicked_tabs: Vec::new(),
-                    confirm_multiline_paste: self.tree.preferences.confirm_multiline_paste,
-                    pending_paste: None,
+                    pasted_text: None,
+                    copy_too_large: false,
+                    middle_click_paste: self.tree.preferences.middle_click_paste,
+                    copy_selection_to_clipboard: self.tree.preferences.copy_selection_to_clipboard,
                     bell_alerts: self.tree.preferences.bell_alerts,
                 };
                 DockArea::new(&mut self.dock_state)
@@ -4793,8 +5045,15 @@ impl eframe::App for VaultCRTApp {
                 pending_close = viewer.pending_close;
                 reconnect_requested = viewer.reconnect_requested;
                 pending_new_tab = viewer.pending_new_tab;
-                if viewer.pending_paste.is_some() {
-                    self.pending_paste = viewer.pending_paste.take();
+                if let Some((id, text)) = viewer.pasted_text.take() {
+                    crate::clipboard::PasteInbox::deliver(
+                        id,
+                        crate::clipboard::PasteSource::Clipboard,
+                        text,
+                    );
+                }
+                if viewer.copy_too_large {
+                    self.status_notice = Some(copy_too_large_notice());
                 }
                 pending_split = viewer.pending_split;
             });
@@ -4834,8 +5093,82 @@ impl eframe::App for VaultCRTApp {
             let _ = self.open_local_shell_tab("Local Shell");
         }
 
+        self.start_pending_pastes();
+        self.deliver_ready_pastes();
+
         let ctx = ui.ctx().clone();
         self.show_modals(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod paste_gate_tests {
+    use super::*;
+    use crate::clipboard::{PasteInbox, PasteSource, ReadResult, TEST_LOCK, test_set};
+
+    #[test]
+    fn every_paste_source_goes_through_the_gate() {
+        let _g = TEST_LOCK.lock();
+        let ctx = egui::Context::default();
+        let tab = Uuid::new_v4();
+        test_set(PasteSource::Primary, "rm -rf a\nrm -rf b");
+        test_set(PasteSource::Clipboard, "rm -rf a\nrm -rf b");
+        let _ = PasteInbox::take_ready();
+        for source in [
+            PasteSource::Primary,
+            PasteSource::Clipboard,
+            crate::clipboard::SHIFT_INSERT_SOURCE,
+        ] {
+            PasteInbox::request(&ctx, tab, source);
+            let mut ready = Vec::new();
+            for _ in 0..500 {
+                ready = PasteInbox::take_ready();
+                if !ready.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(ready.len(), 1);
+            let ReadResult::Text(text) = &ready[0].2 else {
+                panic!("expected text");
+            };
+            assert_eq!(
+                paste_decision(text, true, crate::clipboard::limit()),
+                PasteDecision::Confirm
+            );
+            assert_eq!(
+                paste_decision(text, false, crate::clipboard::limit()),
+                PasteDecision::Send
+            );
+            assert_eq!(paste_decision(text, true, 4), PasteDecision::TooLarge);
+        }
+        assert_eq!(paste_decision("ls\n", true, 100), PasteDecision::Send);
+    }
+
+    #[test]
+    fn pending_paste_summary_is_computed_once() {
+        let text = zeroize::Zeroizing::new("line\n".repeat(100_000));
+        let p = PendingPaste::new(Uuid::new_v4(), text);
+        assert_eq!(p.lines, 100_000);
+        assert!(p.preview.len() < 3000);
+    }
+
+    #[test]
+    fn egui_clipboard_chords() {
+        use vaultcrt_core::keymap::Chord;
+        let c = |s| Chord::parse(s).unwrap();
+        assert_eq!(egui_clipboard_event(&c("Ctrl+C")), Some(true));
+        assert_eq!(egui_clipboard_event(&c("Ctrl+V")), Some(false));
+        assert_eq!(egui_clipboard_event(&c("Ctrl+Shift+C")), None);
+        assert_eq!(egui_clipboard_event(&c("Ctrl+Shift+V")), None);
+        assert_eq!(
+            egui_clipboard_event(&c("Shift+Insert")),
+            cfg!(windows).then_some(false)
+        );
+        assert_eq!(
+            egui_clipboard_event(&c("Ctrl+Insert")),
+            cfg!(windows).then_some(true)
+        );
     }
 }
 
@@ -4878,8 +5211,10 @@ mod middle_click_close_tests {
             highlight_cache: &HashMap::new(),
             middle_click_close_tab,
             middle_clicked_tabs: Vec::new(),
-            confirm_multiline_paste: false,
-            pending_paste: None,
+            pasted_text: None,
+            copy_too_large: false,
+            middle_click_paste: vaultcrt_core::config::MiddleClickPaste::Primary,
+            copy_selection_to_clipboard: false,
             bell_alerts: true,
         };
         f(&mut viewer)
@@ -4988,8 +5323,10 @@ mod middle_click_close_tests {
                     highlight_cache: &HashMap::new(),
                     middle_click_close_tab: *middle_click_close_tab,
                     middle_clicked_tabs: Vec::new(),
-                    confirm_multiline_paste: false,
-                    pending_paste: None,
+                    pasted_text: None,
+                    copy_too_large: false,
+                    middle_click_paste: vaultcrt_core::config::MiddleClickPaste::Primary,
+                    copy_selection_to_clipboard: false,
                     bell_alerts: true,
                 };
                 DockArea::new(dock)

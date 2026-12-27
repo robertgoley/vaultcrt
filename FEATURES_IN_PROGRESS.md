@@ -65,6 +65,22 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 
 ## In Progress
 
+- **alpha.14 mouse copy & paste**: implemented, not tagged.
+  - **Behavior**: finishing a mouse selection fills PRIMARY (X11/Wayland cut buffer; an in-memory buffer on Windows). Copy fills PRIMARY and CLIPBOARD. Middle-click pastes per `preferences.middle_click_paste` (default `primary`). `preferences.copy_selection_to_clipboard` (default `false`) also sends selections to CLIPBOARD. Shift-click extends a selection; Shift bypasses remote mouse tracking. Edit and right-click menus have Copy, Paste and Paste Selection.
+  - **Keymap**: `copy` (Ctrl+Shift+C), `copy_alternate` (Ctrl+Insert), `paste` (Ctrl+Shift+V) and `paste_primary` (Shift+Insert; PRIMARY on Linux, CLIPBOARD on Windows) are dispatched by the keymap. egui 0.38 only turns plain Ctrl+C/Ctrl+V into clipboard events, so the default Ctrl+Shift+C/V bindings previously did nothing.
+  - **Plumbing**: eframe's `clipboard` feature is enabled. `crates/app/src/clipboard.rs` runs `arboard` on one worker thread (X11, Windows) and uses egui's backend on Wayland. `crates/app/src/output_queue.rs` writes each tab's input from a background thread in 32 KiB chunks. `crates/term/src/selection_text.rs` extracts large selections efficiently.
+  - **Security review**:
+    - Paste injection: every paste path (shortcuts, middle-click, menus, egui paste events) goes through one gate in `app.rs` that applies the size limit and `confirm_multiline_paste`. `encode_paste` removes C0/C1 controls except CR and Tab in both bracketed and unbracketed mode, and bracketed mode is read when the paste is sent.
+    - Large pastes: `preferences.clipboard_max_mib` (default 64 MiB) caps copies, pastes and each tab's input queue; oversized operations are refused whole. The confirmation dialog computes its summary once instead of copying the paste every frame.
+    - Pre-connect input: user input waits in the bounded per-tab queue until the transport attaches. `SwitchableTransport` keeps its 64 KiB bound for logon actions and replies. Queued input is discarded on disconnect and reconnect.
+    - Backpressure: the writer waits while SSH holds more than 1 MiB. `SwitchableTransport` no longer holds its lock during writes, and Telnet/Raw TCP close no longer waits on a blocked write.
+    - Secrets: clipboard buffers and queued input are `Zeroizing`. Nothing is written to disk. Password fields in dialogs are not exported to PRIMARY by egui.
+    - Exposure: PRIMARY is readable by other Linux applications. Copying selections to CLIPBOARD is opt-in.
+    - OSC 52: approved writes use the same clipboard path and only reach CLIPBOARD. PRIMARY writes and all read requests are dropped.
+    - Clipboard worker: at most 4 reads wait at once, queued writes are coalesced, panics in the backend are caught, and the worker is stopped on exit.
+    - Known limits: on Wayland compositors without data-control, Shift+Insert and the Paste Selection menu may only see VaultCRT's own selection; middle-click still reads the system PRIMARY. The OS clipboard itself cannot be wiped by VaultCRT.
+
+
 - **Profile definition reference**: [`docs/profile-definition.md`](docs/profile-definition.md) documents the current `sessions.toml` session schema (every field, type, default, inheritance, and SecureCRT / ssh_config import and export mapping), lists imported concepts with no native field, recommends schema additions, and proposes shorthand configuration UI candidates pending Robert's choice. Companion format specs: `docs/securecrt-import-definition.md` and `docs/ssh_config-import-definition.md`.
 
 - **alpha.13 improvements, wave 1 (items 1, 2, 3, 4, 9)**: implemented, not tagged.

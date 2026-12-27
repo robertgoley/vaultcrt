@@ -11,6 +11,7 @@ pub mod keywords;
 pub mod replay;
 pub mod scheme;
 pub mod search;
+pub mod selection_text;
 
 pub use core::{CursorPref, GridSize, TermShared};
 pub type Terminal = TermShared;

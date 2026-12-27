@@ -14,6 +14,7 @@
 |---|---|---|
 | 2026-12-27 | 0.1 | Initial version. Documents the `sessions.toml` schema at `e8906db`, import/export mappings, the gap list, recommended schema additions, and shorthand UI candidates pending Robert's choice. |
 | 2026-12-27 | 0.1.1 | Corrected the SecureCRT protocol and ssh_config jump-host mapping notes against the code, and pointed to §19 of the companion import definitions now on `main`. |
+| 2026-12-27 | 0.1.2 | Added the mouse and clipboard preferences (`middle_click_paste`, `copy_selection_to_clipboard`, `clipboard_max_mib`). |
 
 ## Contents
 
@@ -222,7 +223,7 @@ These are not per-session profile fields, but they are stored in the same file a
 | `highlight_sets` | `name` + `rules` (`pattern`, `is_regex`, `case_sensitive`, `bold`, `foreground`, `background`, `enabled`); referenced by `highlight_set` |
 | `color_schemes` | Custom schemes; referenced by `color_scheme` |
 | `keymap` | Shortcut overrides |
-| `preferences` | `middle_click_close_tab` (false), `confirm_app_close` (true), `credential_backend` (`auto`/`local-vault`/`os-keyring`), `osc52_clipboard_policy` (`disabled`/`prompt`/`allow`), `vault_auto_lock_minutes` (0), `confirm_multiline_paste` (true), `bell_alerts` (true) |
+| `preferences` | `middle_click_close_tab` (false), `confirm_app_close` (true), `credential_backend` (`auto`/`local-vault`/`os-keyring`), `osc52_clipboard_policy` (`disabled`/`prompt`/`allow`), `vault_auto_lock_minutes` (0), `confirm_multiline_paste` (true), `bell_alerts` (true), `middle_click_paste` (`primary`/`clipboard`/`disabled`, default `primary`), `copy_selection_to_clipboard` (false), `clipboard_max_mib` (64) |
 
 ## 5. Gaps and recommended schema additions
 

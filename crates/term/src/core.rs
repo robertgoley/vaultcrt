@@ -14,7 +14,7 @@ use std::time::Instant;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{ClipboardType, Config, Term};
+use alacritty_terminal::term::{ClipboardType, Config, Osc52, Term};
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Processor, Rgb};
 use egui::Color32;
 use parking_lot::Mutex;
@@ -116,6 +116,8 @@ pub fn term_config(scrollback: usize, cursor: CursorPref, blink: bool) -> Config
     };
     Config {
         scrolling_history: scrollback,
+        // Remote writes are surfaced for the app's OSC 52 policy; reads are never answered.
+        osc52: Osc52::OnlyCopy,
         default_cursor_style: CursorStyle {
             shape,
             blinking: blink,
@@ -244,6 +246,8 @@ impl Feeder {
                 {
                     self.shared.notes.lock().clipboard = Some(text);
                 }
+                // Remote writes to PRIMARY and every remote clipboard read are dropped.
+                Event::ClipboardStore(..) | Event::ClipboardLoad(..) => {}
                 _ => {}
             }
         }
@@ -378,6 +382,32 @@ mod tests {
         assert!(reply.contains("\x1b[?6c"));
         assert!(reply.contains("\x1b]11;rgb:1515/1515/1717"), "{reply:?}");
         assert_eq!(f.shared.notes.lock().title.as_deref(), Some("my title"));
+    }
+
+    #[test]
+    fn osc52_reads_and_primary_writes_are_ignored() {
+        let cfg = term_config(100, CursorPref::Block, false);
+        assert_eq!(cfg.osc52, Osc52::OnlyCopy);
+        let mut f = make();
+        let (reply, _) =
+            f.feed(b"\x1b]52;c;?\x07\x1b]52;p;?\x07\x1b]52;p;aGk=\x07\x1b]52;s;aGk=\x07");
+        assert!(reply.is_empty(), "{reply:?}");
+        assert!(f.shared.notes.lock().clipboard.is_none());
+        let _ = f.feed(b"\x1b]52;c;aGk=\x07");
+        assert_eq!(f.shared.notes.lock().clipboard.as_deref(), Some("hi"));
+
+        // Even if the engine were configured to allow reads, the feeder never answers them.
+        let (shared, rx) = new_terminal(
+            Config {
+                osc52: Osc52::CopyPaste,
+                ..Config::default()
+            },
+            GridSize { cols: 40, rows: 10 },
+            (&SCHEMES[0]).into(),
+        );
+        let mut f = Feeder::new(shared, rx);
+        let (reply, _) = f.feed(b"\x1b]52;c;?\x07\x1b]52;p;?\x07");
+        assert!(reply.is_empty(), "{reply:?}");
     }
 
     #[test]

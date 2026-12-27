@@ -232,6 +232,69 @@ pub fn show_options_dialog(
     outcome
 }
 
+/// Mouse and clipboard preferences, shared by Global Options and Global Settings.
+/// Returns whether anything changed.
+pub fn mouse_clipboard_ui(
+    ui: &mut egui::Ui,
+    prefs: &mut vaultcrt_core::config::AppPreferences,
+) -> bool {
+    use vaultcrt_core::config::{MAX_CLIPBOARD_MAX_MIB, MIN_CLIPBOARD_MAX_MIB, MiddleClickPaste};
+    let before = (
+        prefs.middle_click_paste,
+        prefs.copy_selection_to_clipboard,
+        prefs.clipboard_max_mib,
+    );
+    ui.heading("Mouse & Clipboard");
+    ui.horizontal(|ui| {
+        ui.label("Middle-click in terminal pastes:");
+        egui::ComboBox::from_id_salt("middle_click_paste")
+            .selected_text(prefs.middle_click_paste.label())
+            .show_ui(ui, |ui| {
+                for option in MiddleClickPaste::ALL {
+                    ui.selectable_value(&mut prefs.middle_click_paste, option, option.label());
+                }
+            })
+            .response
+            .on_hover_text(
+                "Primary selection (default) is the X11/Wayland cut buffer filled by selecting \
+                 text. On Windows it is VaultCRT's own selection buffer.",
+            );
+    });
+    ui.checkbox(
+        &mut prefs.copy_selection_to_clipboard,
+        "Copy selection to clipboard when selection finishes",
+    )
+    .on_hover_text(
+        "Off by default: selecting text only fills the primary selection. When on, every \
+         finished selection also replaces the clipboard. Copy always fills both.",
+    );
+    ui.horizontal(|ui| {
+        ui.label("Clipboard size limit:");
+        ui.add(
+            egui::DragValue::new(&mut prefs.clipboard_max_mib)
+                .range(MIN_CLIPBOARD_MAX_MIB..=MAX_CLIPBOARD_MAX_MIB)
+                .suffix(" MiB"),
+        )
+        .on_hover_text(
+            "Largest copy or paste. Larger ones are refused whole instead of being cut off.",
+        );
+    });
+    ui.label(
+        RichText::new(
+            "On Linux, other applications can read the primary selection. Hold Shift to \
+             select or paste while a program is using the mouse.",
+        )
+        .small()
+        .weak(),
+    );
+    before
+        != (
+            prefs.middle_click_paste,
+            prefs.copy_selection_to_clipboard,
+            prefs.clipboard_max_mib,
+        )
+}
+
 fn general_ui(ui: &mut egui::Ui, state: &mut OptionsDialogState, tree: &mut SessionTree) {
     ui.heading("Closing");
     ui.checkbox(
@@ -266,6 +329,8 @@ fn general_ui(ui: &mut egui::Ui, state: &mut OptionsDialogState, tree: &mut Sess
     .on_hover_text(
         "When on (default), pasting text that contains more than one line shows the line count          and a preview first, so a paste cannot run several commands by accident.",
     );
+    ui.separator();
+    mouse_clipboard_ui(ui, &mut tree.preferences);
     ui.separator();
     ui.heading("Terminal bell");
     ui.checkbox(&mut tree.preferences.bell_alerts, "Show bell alerts")

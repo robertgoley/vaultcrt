@@ -1204,6 +1204,63 @@ pub struct AppPreferences {
     /// background tabs. Default `true`.
     #[serde(default = "default_true")]
     pub bell_alerts: bool,
+    /// What middle-clicking inside a terminal pastes. Defaults to the PRIMARY selection
+    /// (the X11/Wayland "cut buffer" filled by selecting text), like xterm.
+    #[serde(default)]
+    pub middle_click_paste: MiddleClickPaste,
+    /// When `true`, finishing a mouse selection in a terminal also copies it to CLIPBOARD.
+    /// Default `false`: selecting only fills PRIMARY, and explicit Copy fills both.
+    #[serde(default)]
+    pub copy_selection_to_clipboard: bool,
+    /// Largest copy or paste, in MiB, and the most input one tab may queue for its session.
+    /// Larger copies and pastes are refused whole rather than truncated.
+    #[serde(default = "default_clipboard_max_mib")]
+    pub clipboard_max_mib: u32,
+}
+
+/// Target of middle-click paste inside a terminal (`preferences.middle_click_paste`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MiddleClickPaste {
+    /// The PRIMARY selection / cut buffer (default). On Windows, the internal selection buffer.
+    #[default]
+    Primary,
+    /// The regular CLIPBOARD.
+    Clipboard,
+    /// Middle-click does not paste.
+    Disabled,
+}
+
+impl MiddleClickPaste {
+    pub const ALL: [MiddleClickPaste; 3] = [
+        MiddleClickPaste::Primary,
+        MiddleClickPaste::Clipboard,
+        MiddleClickPaste::Disabled,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MiddleClickPaste::Primary => "Primary selection (cut buffer)",
+            MiddleClickPaste::Clipboard => "Clipboard",
+            MiddleClickPaste::Disabled => "Disabled",
+        }
+    }
+}
+
+/// Default limit for one copy or paste and for a tab's queued input.
+pub const DEFAULT_CLIPBOARD_MAX_MIB: u32 = 64;
+/// Smallest accepted `clipboard_max_mib`.
+pub const MIN_CLIPBOARD_MAX_MIB: u32 = 1;
+/// Largest accepted `clipboard_max_mib`.
+pub const MAX_CLIPBOARD_MAX_MIB: u32 = 1024;
+
+fn default_clipboard_max_mib() -> u32 {
+    DEFAULT_CLIPBOARD_MAX_MIB
+}
+
+/// `clipboard_max_mib` clamped to the accepted range, in bytes.
+pub fn clipboard_limit_bytes(mib: u32) -> usize {
+    (mib.clamp(MIN_CLIPBOARD_MAX_MIB, MAX_CLIPBOARD_MAX_MIB) as usize) * 1024 * 1024
 }
 
 impl Default for AppPreferences {
@@ -1216,6 +1273,9 @@ impl Default for AppPreferences {
             vault_auto_lock_minutes: 0,
             confirm_multiline_paste: true,
             bell_alerts: true,
+            middle_click_paste: MiddleClickPaste::Primary,
+            copy_selection_to_clipboard: false,
+            clipboard_max_mib: DEFAULT_CLIPBOARD_MAX_MIB,
         }
     }
 }
@@ -2442,6 +2502,57 @@ mod tests {
             Err(JumpHostError::MissingSession {
                 session_id: missing_id
             })
+        );
+    }
+
+    #[test]
+    fn mouse_clipboard_preferences_defaults_and_round_trip() {
+        let d = AppPreferences::default();
+        assert_eq!(d.middle_click_paste, MiddleClickPaste::Primary);
+        assert!(!d.copy_selection_to_clipboard);
+        assert_eq!(d.clipboard_max_mib, 64);
+        assert_eq!(clipboard_limit_bytes(0), 1024 * 1024);
+        assert_eq!(clipboard_limit_bytes(u32::MAX), 1024 * 1024 * 1024);
+        // Legacy configs without these keys get the defaults.
+        let legacy =
+            SessionTree::from_toml_str("[preferences]\nmiddle_click_close_tab = true\n").unwrap();
+        assert_eq!(
+            legacy.preferences.middle_click_paste,
+            MiddleClickPaste::Primary
+        );
+        assert!(!legacy.preferences.copy_selection_to_clipboard);
+        assert_eq!(
+            legacy.preferences.clipboard_max_mib,
+            DEFAULT_CLIPBOARD_MAX_MIB
+        );
+        let empty = SessionTree::from_toml_str("").unwrap();
+        assert_eq!(
+            empty.preferences.middle_click_paste,
+            MiddleClickPaste::Primary
+        );
+        for value in MiddleClickPaste::ALL {
+            let mut tree = SessionTree::sample();
+            tree.preferences.middle_click_paste = value;
+            tree.preferences.copy_selection_to_clipboard = true;
+            tree.preferences.clipboard_max_mib = 128;
+            let text = tree.to_toml_string().unwrap();
+            let back = SessionTree::from_toml_str(&text).unwrap();
+            assert_eq!(back.preferences.middle_click_paste, value);
+            assert!(back.preferences.copy_selection_to_clipboard);
+            assert_eq!(back.preferences.clipboard_max_mib, 128);
+        }
+        let clip =
+            SessionTree::from_toml_str("[preferences]\nmiddle_click_paste = \"clipboard\"\n")
+                .unwrap();
+        assert_eq!(
+            clip.preferences.middle_click_paste,
+            MiddleClickPaste::Clipboard
+        );
+        let off = SessionTree::from_toml_str("[preferences]\nmiddle_click_paste = \"disabled\"\n")
+            .unwrap();
+        assert_eq!(
+            off.preferences.middle_click_paste,
+            MiddleClickPaste::Disabled
         );
     }
 

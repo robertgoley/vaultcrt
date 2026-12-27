@@ -18,7 +18,9 @@ pub enum KeyAction {
     PreviousTab,
     Find,
     Copy,
+    CopyAlternate,
     Paste,
+    PastePrimary,
     ToggleBroadcast,
     ToggleSessionManager,
     ToggleButtonBar,
@@ -33,7 +35,7 @@ pub enum KeyAction {
 }
 
 impl KeyAction {
-    pub const ALL: [KeyAction; 19] = [
+    pub const ALL: [KeyAction; 21] = [
         KeyAction::QuickConnect,
         KeyAction::NewLocalShell,
         KeyAction::CloseTab,
@@ -41,7 +43,9 @@ impl KeyAction {
         KeyAction::PreviousTab,
         KeyAction::Find,
         KeyAction::Copy,
+        KeyAction::CopyAlternate,
         KeyAction::Paste,
+        KeyAction::PastePrimary,
         KeyAction::ToggleBroadcast,
         KeyAction::ToggleSessionManager,
         KeyAction::ToggleButtonBar,
@@ -65,7 +69,9 @@ impl KeyAction {
             KeyAction::PreviousTab => "previous_tab",
             KeyAction::Find => "find",
             KeyAction::Copy => "copy",
+            KeyAction::CopyAlternate => "copy_alternate",
             KeyAction::Paste => "paste",
+            KeyAction::PastePrimary => "paste_primary",
             KeyAction::ToggleBroadcast => "toggle_broadcast",
             KeyAction::ToggleSessionManager => "toggle_session_manager",
             KeyAction::ToggleButtonBar => "toggle_button_bar",
@@ -94,7 +100,15 @@ impl KeyAction {
             KeyAction::PreviousTab => "Previous Tab",
             KeyAction::Find => "Find in Scrollback",
             KeyAction::Copy => "Copy Selection",
+            KeyAction::CopyAlternate => "Copy Selection (alternate)",
             KeyAction::Paste => "Paste",
+            KeyAction::PastePrimary => {
+                if cfg!(windows) {
+                    "Paste (alternate)"
+                } else {
+                    "Paste Selection (Primary)"
+                }
+            }
             KeyAction::ToggleBroadcast => "Toggle Broadcast to All Tabs",
             KeyAction::ToggleSessionManager => "Toggle Session Manager",
             KeyAction::ToggleButtonBar => "Toggle Button Bar",
@@ -119,7 +133,9 @@ impl KeyAction {
             KeyAction::PreviousTab => "Ctrl+Shift+Tab",
             KeyAction::Find => "Ctrl+Shift+F",
             KeyAction::Copy => "Ctrl+Shift+C",
+            KeyAction::CopyAlternate => "Ctrl+Insert",
             KeyAction::Paste => "Ctrl+Shift+V",
+            KeyAction::PastePrimary => "Shift+Insert",
             KeyAction::ToggleBroadcast => "",
             KeyAction::ToggleSessionManager => "",
             KeyAction::ToggleButtonBar => "",
@@ -134,11 +150,13 @@ impl KeyAction {
         }
     }
 
-    /// Copy and paste keep their built-in terminal behavior (Ctrl+C with a selection on
-    /// Windows, menu Paste, middle-click conventions) while bound to their defaults; a
-    /// customized binding is matched as an ordinary shortcut instead.
+    /// Copy and paste actions. They act on the focused terminal and are left alone while
+    /// another widget (such as a text field) has keyboard focus.
     pub const fn is_clipboard(self) -> bool {
-        matches!(self, KeyAction::Copy | KeyAction::Paste)
+        matches!(
+            self,
+            KeyAction::Copy | KeyAction::CopyAlternate | KeyAction::Paste | KeyAction::PastePrimary
+        )
     }
 }
 
@@ -386,7 +404,11 @@ impl Chord {
     /// True when the shortcut has no Ctrl/Alt/Cmd modifier and would therefore swallow
     /// ordinary typing in the terminal.
     pub fn is_plain_typing(&self) -> bool {
-        !self.ctrl && !self.alt && !self.cmd
+        let non_typing = self.key == "Insert"
+            || (self.key.len() > 1
+                && self.key.starts_with('F')
+                && self.key[1..].chars().all(|c| c.is_ascii_digit()));
+        !self.ctrl && !self.alt && !self.cmd && !non_typing
     }
 }
 
@@ -448,6 +470,25 @@ mod tests {
         assert!(k.set(KeyAction::QuickConnect, "Ctrl+???").is_err());
         k.reset_all();
         assert!(k.bindings.is_empty());
+    }
+
+    #[test]
+    fn clipboard_bindings_are_in_the_keymap() {
+        let k = KeymapConfig::default();
+        for (chord, action) in [
+            ("Ctrl+Shift+C", KeyAction::Copy),
+            ("Ctrl+Insert", KeyAction::CopyAlternate),
+            ("Ctrl+Shift+V", KeyAction::Paste),
+            ("Shift+Insert", KeyAction::PastePrimary),
+        ] {
+            let c = Chord::parse(chord).unwrap();
+            assert_eq!(k.action_for(&c), Some(action));
+            assert!(action.is_clipboard());
+            assert!(!c.is_plain_typing());
+        }
+        assert!(Chord::parse("Shift+A").unwrap().is_plain_typing());
+        assert!(Chord::parse("F").unwrap().is_plain_typing());
+        assert!(!Chord::parse("F5").unwrap().is_plain_typing());
     }
 
     #[test]

@@ -37,13 +37,16 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+# PRIMARY selection (Linux) and direct clipboard reads. Already in the tree via egui-winit.
+arboard.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13.2", default-features = false, features = ["resource_manager"] }
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "accesskit", "default_fonts"] }
+raw-window-handle = "0.6.2"
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "accesskit", "default_fonts", "clipboard"] }
 
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "wgpu", "accesskit", "default_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wgpu", "accesskit", "default_fonts", "clipboard"] }
 
 [dev-dependencies]
 toml.workspace = true

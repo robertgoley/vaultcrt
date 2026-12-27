@@ -17,6 +17,7 @@ VaultCRT is a cross-platform, SecureCRT-style terminal client for Linux and Wind
 - **Port forwarding:** local (`-L`), remote (`-R`) and dynamic SOCKS5 (`-D`), configurable per session.
   - Bind addresses accept IPv4 (`127.0.0.1`) and IPv6 loopback, written bare (`::1`) or bracketed (`[::1]`); brackets are stripped when parsing, and comma-separated lists (for example `127.0.0.1, [::1]`) bind each address. Both forms count as loopback for the non-loopback opt-in check. `ssh_config` export writes IPv6 binds in brackets (`DynamicForward [::1]:1080`), and a bracketed `-R` bind is sent to the server without brackets. The Forwarding Manager shows the live number of client connections served by each running rule (`Active: N`).
 - **Credentials:** a pluggable `CredentialStore` trait with an OS keychain backend, and an optional OpenBao backend planned behind the same trait.
+- **Mouse copy & paste:** selecting text fills the PRIMARY selection (cut buffer), and Copy fills both PRIMARY and the clipboard. Middle-click pastes PRIMARY (configurable), Shift+Insert pastes PRIMARY on Linux, and the right-click and Edit menus offer Copy, Paste and Paste Selection. Hold Shift to select or paste while a program is using the mouse.
 - **Built-in MCP test harness:** a loopback-only, token-authenticated Model Context Protocol server for UI automation and testing, compiled only with the `mcp-test` feature (excluded from default and release builds).
 
 ## Documentation
@@ -98,7 +99,7 @@ Not stored: `eframe` is built without its `persistence` feature and `persist_win
 ### What `sessions.toml` contains
 
 - `[default_session]` and the session tree (`roots`): folders and sessions, with `Default → folder → session` inheritance, including per-session port forwards, logon actions (hidden steps store only a `send_secret_ref` key), logging options, and credential references (`credential_ref`).
-- `[preferences]`: app-wide preferences such as middle-click tab close, close confirmation, the credential storage backend, `osc52_clipboard_policy`, and `vault_auto_lock_minutes`.
+- `[preferences]`: app-wide preferences such as middle-click tab close, close confirmation, the credential storage backend, `osc52_clipboard_policy`, `vault_auto_lock_minutes`, `confirm_multiline_paste`, `middle_click_paste`, `copy_selection_to_clipboard`, and `clipboard_max_mib`.
 - `[[color_schemes]]`: custom terminal color schemes.
 - `[[highlight_sets]]`: named keyword highlight sets.
 - `[button_bar]`: Button Bar groups and buttons.
@@ -114,7 +115,7 @@ SSH security options (Session Properties → SSH security; inheritable `Default 
 
 Remote clipboard policy (Options -> Global Options -> General -> Remote clipboard (OSC 52); stored as `preferences.osc52_clipboard_policy`):
 
-- `osc52_clipboard_policy` (`disabled`, `prompt`, or `allow`; default `disabled`): controls what happens when a program in a session sends an OSC 52 request to write the system clipboard. `disabled` ignores the request. `allow` copies it to the system clipboard. `prompt` shows a confirmation dialog with the session name, the byte length, and a short preview, with Allow and Deny buttons. Remote clipboard reads (OSC 52 queries) are never answered.
+- `osc52_clipboard_policy` (`disabled`, `prompt`, or `allow`; default `disabled`): controls what happens when a program in a session sends an OSC 52 request to write the system clipboard. `disabled` ignores the request. `allow` copies it to the system clipboard. `prompt` shows a confirmation dialog with the session name, the byte length, and a short preview, with Allow and Deny buttons. Approved writes go to the clipboard only, never to the PRIMARY selection; OSC 52 writes aimed at PRIMARY are ignored. Remote clipboard reads (OSC 52 queries) are never answered.
 
 Session log contents (Session Properties -> Logging options -> Strip ANSI; inheritable Default -> folder -> session, stored as `logging.strip_ansi_from_logs`):
 
@@ -149,7 +150,15 @@ SFTP transfers (SFTP panel):
 
 Multi-line paste confirmation (Options -> Global Options -> General -> Paste; stored as `preferences.confirm_multiline_paste`):
 
-- `confirm_multiline_paste` (default `true`): when pasted text contains more than one line, VaultCRT shows a confirmation with the line count and a preview before sending it, with **Paste** and **Cancel** buttons. A single trailing line break does not count as a second line. Confirmed pastes are sent with the same encoding as any other paste: newlines normalized to CR, bracketed-paste markers when the remote application enabled bracketed paste, and control characters removed in bracketed mode. Set `false` to paste multiple lines immediately. Input sent programmatically (for example by the MCP test server) does not go through the paste path and is not affected.
+- `confirm_multiline_paste` (default `true`): when pasted text contains more than one line, VaultCRT shows a confirmation with the line count and a preview before sending it, with **Paste** and **Cancel** buttons. A single trailing line break does not count as a second line. The confirmation applies to every terminal paste: keyboard shortcuts, middle-click, and the Edit and right-click menus. Confirmed pastes are sent with the same encoding as any other paste: newlines normalized to CR, bracketed-paste markers when the remote application enabled bracketed paste, and control characters other than CR and Tab removed. Set `false` to paste multiple lines immediately. Input sent programmatically (for example by the MCP test server) does not go through the paste path and is not affected.
+
+Mouse and clipboard (Options -> Global Options -> General -> Mouse & Clipboard, also in Options -> Global Settings...; stored under `[preferences]`):
+
+- `middle_click_paste` (`primary`, `clipboard`, or `disabled`; default `primary`): what middle-clicking inside a terminal pastes. `primary` is the X11/Wayland PRIMARY selection. On Windows, which has no PRIMARY, it is VaultCRT's own in-memory selection buffer. While a program in the session is using the mouse, the click goes to that program unless Shift is held. Middle-clicking a tab title is separate and follows `middle_click_close_tab`.
+- `copy_selection_to_clipboard` (default `false`): when `true`, finishing a mouse selection also copies it to the clipboard. When `false`, selecting only fills PRIMARY. Copy (Ctrl+Shift+C, Ctrl+Insert, the menus, and Ctrl+C on Windows with a selection) always fills both PRIMARY and the clipboard.
+- `clipboard_max_mib` (default `64`, range `1` to `1024`): the largest copy or paste in MiB. A larger copy or paste is refused whole, with a status message, instead of being cut off. Each tab's queued input is held to about the same size.
+- Shortcuts live in Global Options -> Keyboard: Copy Selection (`copy`, Ctrl+Shift+C), Copy Selection (alternate) (`copy_alternate`, Ctrl+Insert), Paste (`paste`, Ctrl+Shift+V), and Paste Selection (Primary) (`paste_primary`, Shift+Insert). On Windows, `paste_primary` pastes the clipboard. Shift-click extends a selection.
+- Clipboard and selection contents are kept in memory only and are never written to disk by VaultCRT.
 
 Terminal bell alerts (Options -> Global Options -> General -> Terminal bell; stored as `preferences.bell_alerts`):
 

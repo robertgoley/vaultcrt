@@ -133,6 +133,11 @@ pub trait Transport: Send + Sync {
     fn resize(&self, cols: u16, rows: u16) -> CoreResult<()>;
     fn close(&self) -> CoreResult<()>;
     fn is_connected(&self) -> bool;
+    /// Bytes accepted by [`Transport::send_bytes`] that the transport still holds in its own
+    /// buffer. Writers use this to apply backpressure to transports that buffer internally.
+    fn queued_output_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Stub for direct Serial port transport (deferred from initial scope).

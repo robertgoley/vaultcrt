@@ -132,24 +132,38 @@ fn letter(key: Key) -> Option<u8> {
         .map(|i| b'a' + i as u8)
 }
 
-/// Wraps pasted text for the remote: normalizes newlines to CR and adds bracketed-paste markers
-/// when the application asked for them. In bracketed mode C0/C1 control characters (other than
-/// CR and TAB) are removed, so pasted text cannot escape bracketed mode or send terminal control
-/// signals (^C, ^Z, ^\, CSI, etc.).
+/// Encodes pasted text for the remote: normalizes newlines to CR and adds bracketed-paste
+/// markers when the application asked for them. In both modes C0/C1 control characters (other
+/// than CR and TAB) are removed, so pasted text cannot escape bracketed mode, inject escape
+/// sequences, or send terminal control signals (^C, ^Z, ^\, CSI, etc.).
+///
+/// The output is built in one pass into a single buffer sized up front, so no intermediate
+/// copies of the pasted text are left behind.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    let mut out = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
     if bracketed {
-        let clean: String = normalized
-            .chars()
-            .filter(|c| *c == '\r' || *c == '\t' || !c.is_control())
-            .collect();
-        let mut out = b"\x1b[200~".to_vec();
-        out.extend_from_slice(clean.as_bytes());
-        out.extend_from_slice(b"\x1b[201~");
-        out
-    } else {
-        normalized.into_bytes()
+        out.extend_from_slice(b"\x1b[200~");
     }
+    let mut chars = text.chars().peekable();
+    let mut buf = [0u8; 4];
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(b'\r');
+            }
+            '\n' => out.push(b'\r'),
+            '\t' => out.push(b'\t'),
+            c if c.is_control() => {}
+            c => out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
+        }
+    }
+    if bracketed {
+        out.extend_from_slice(b"\x1b[201~");
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,5 +333,44 @@ mod tests {
             [0x1b, b'[', b'M', 32 + 65, 34, 34]
         );
         assert!(encode_mouse(MouseButton::Left, MouseAction::Press, NONE, 300, 1, false).is_none());
+    }
+
+    #[test]
+    fn paste_strips_control_characters_in_both_modes() {
+        let evil = "a\r\nb\nc\rd\te\x1b[201~\u{9b}201~\x03\x04\x00\x7f\u{85}é";
+        let body = "a\rb\rc\rd\te[201~201~é".as_bytes();
+        assert_eq!(encode_paste(evil, false), body);
+        let mut wrapped = b"\x1b[200~".to_vec();
+        wrapped.extend_from_slice(body);
+        wrapped.extend_from_slice(b"\x1b[201~");
+        assert_eq!(encode_paste(evil, true), wrapped);
+        assert_eq!(encode_paste("\n\r", false), b"\r\r");
+    }
+
+    #[test]
+    fn large_paste_encoding_is_not_truncated() {
+        // 200k lines, > 10 MB.
+        let line = "0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ\n";
+        let text = line.repeat(200_000);
+        assert!(text.len() > 10 * 1024 * 1024);
+        let plain = encode_paste(&text, false);
+        assert_eq!(plain.len(), text.len());
+        assert!(!plain.contains(&b'\n'));
+        assert_eq!(plain.iter().filter(|&&b| b == b'\r').count(), 200_000);
+
+        // Bracketed: markers wrap the whole paste exactly once, ESC inside is stripped.
+        let mut evil = text.clone();
+        evil.push_str("\x1b[201~rm -rf\x1b");
+        let bracketed = encode_paste(&evil, true);
+        assert!(bracketed.starts_with(b"\x1b[200~"));
+        assert!(bracketed.ends_with(b"\x1b[201~"));
+        let inner = &bracketed[6..bracketed.len() - 6];
+        assert!(!inner.contains(&0x1b), "no ESC inside bracketed paste");
+        assert_eq!(
+            bracketed.windows(6).filter(|w| *w == b"\x1b[201~").count(),
+            1,
+            "end marker appears once"
+        );
+        assert_eq!(inner.len(), text.len() + "rm -rf[201~".len());
     }
 }

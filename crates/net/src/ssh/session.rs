@@ -1662,6 +1662,8 @@ impl SshClient {
         let (tx, mut rx) = mpsc::unbounded_channel::<ShellCmd>();
         let connected = Arc::new(AtomicBool::new(true));
         let connected_task = connected.clone();
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued_task = queued.clone();
 
         tokio::spawn(async move {
             loop {
@@ -1677,7 +1679,9 @@ impl SshClient {
                     cmd = rx.recv() => {
                         match cmd {
                             Some(ShellCmd::Data(bytes)) => {
-                                if channel.data(&bytes[..]).await.is_err() {
+                                let sent = channel.data(&bytes[..]).await;
+                                queued_task.fetch_sub(bytes.len(), Ordering::SeqCst);
+                                if sent.is_err() {
                                     break;
                                 }
                             }
@@ -1696,7 +1700,11 @@ impl SshClient {
             connected_task.store(false, Ordering::SeqCst);
         });
 
-        Ok(SshShellTransport { tx, connected })
+        Ok(SshShellTransport {
+            tx,
+            connected,
+            queued,
+        })
     }
 
     /// Opens an SFTP subsystem channel wrapped in `russh_sftp::client::SftpSession`.
@@ -1884,6 +1892,8 @@ impl SshClient {
 pub struct SshShellTransport {
     tx: mpsc::UnboundedSender<ShellCmd>,
     connected: Arc<AtomicBool>,
+    /// Bytes queued in `tx` and not yet written to the channel.
+    queued: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Transport for SshShellTransport {
@@ -1892,9 +1902,11 @@ impl Transport for SshShellTransport {
     }
 
     fn send_bytes(&self, data: &[u8]) -> CoreResult<()> {
-        self.tx
-            .send(ShellCmd::Data(data.to_vec()))
-            .map_err(|_| CoreError::Transport("SSH shell channel closed".into()))
+        self.queued.fetch_add(data.len(), Ordering::SeqCst);
+        self.tx.send(ShellCmd::Data(data.to_vec())).map_err(|_| {
+            self.queued.fetch_sub(data.len(), Ordering::SeqCst);
+            CoreError::Transport("SSH shell channel closed".into())
+        })
     }
 
     fn resize(&self, cols: u16, rows: u16) -> CoreResult<()> {
@@ -1911,6 +1923,14 @@ impl Transport for SshShellTransport {
 
     fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    fn queued_output_bytes(&self) -> usize {
+        if self.is_connected() {
+            self.queued.load(Ordering::SeqCst)
+        } else {
+            0
+        }
     }
 }
 

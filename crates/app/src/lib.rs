@@ -3,6 +3,7 @@
 pub mod app;
 pub mod button_bar;
 pub mod button_editor;
+pub mod clipboard;
 pub mod close_confirm;
 pub mod command_manager;
 pub mod command_window;
@@ -15,6 +16,7 @@ pub mod host_key_dialog;
 pub mod host_key_manager;
 pub mod import_dialog;
 pub mod options_dialog;
+pub mod output_queue;
 pub mod quick_connect;
 pub mod scale;
 pub mod session_dialogs;
