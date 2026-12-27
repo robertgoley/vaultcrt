@@ -4,7 +4,7 @@
 
 **Status.** Descriptive for the current schema on `main` (released as `v0.1.0-alpha.16`). The [Shorthand configuration UI](#6-shorthand-configuration-ui-implemented) is implemented. The [recommended schema additions](#5-gaps-and-recommended-schema-additions) are proposals except `environment` and `ssh_algorithms`, which are implemented.
 
-**See also.** [securecrt-import-definition.md](securecrt-import-definition.md) and [ssh_config-import-definition.md](ssh_config-import-definition.md), the format specs for the two importers (backlog #7). [conditional-rules-design.md](conditional-rules-design.md) is a proposal (not implemented) for runtime conditional rules and native checks, planned with the alpha.17 `ssh_config` work.
+**See also.** [securecrt-import-definition.md](securecrt-import-definition.md) and [ssh_config-import-definition.md](ssh_config-import-definition.md), the format specs for the two importers (backlog #7). [conditional-rules-design.md](conditional-rules-design.md) is a proposal (not implemented) for runtime conditional rules and native checks, planned with the alpha.18 `ssh_config` work.
 
 **Maintenance.** When a session field is added, renamed or given new inheritance behavior, or when an importer or exporter starts or stops mapping a key, update the field tables, the mapping columns and the gap list, and add a line to the revision history in the same commit.
 
