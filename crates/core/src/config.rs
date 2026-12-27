@@ -810,6 +810,12 @@ pub struct SessionConfig {
         skip_serializing_if = "crate::shorthand::SshAlgorithms::is_empty"
     )]
     pub ssh_algorithms: crate::shorthand::SshAlgorithms,
+    /// Runtime conditional rules evaluated at connect time (design doc §2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<crate::rules::ConditionalRule>,
+    /// Read-only ssh_config options not natively mapped by VaultCRT, kept for export.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmapped_ssh_options: Vec<crate::rules::UnmappedSshOption>,
 }
 
 /// Default anti-idle interval in seconds.
@@ -869,6 +875,8 @@ impl Default for SessionConfig {
             anti_idle_string: String::new(),
             environment: crate::shorthand::EnvironmentConfig::default(),
             ssh_algorithms: crate::shorthand::SshAlgorithms::default(),
+            rules: Vec::new(),
+            unmapped_ssh_options: Vec::new(),
         }
     }
 }
@@ -965,6 +973,15 @@ pub struct SessionOverride {
     /// Custom SSH algorithm override (whole table); None inherits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_algorithms: Option<crate::shorthand::SshAlgorithms>,
+    /// Conditional rules at this level; accumulate across levels unless `rules_inherit = false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<crate::rules::ConditionalRule>>,
+    /// Set to `Some(false)` to discard rules inherited from less specific levels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_inherit: Option<bool>,
+    /// Read-only unmapped ssh_config options stored on this session/folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmapped_ssh_options: Option<Vec<crate::rules::UnmappedSshOption>>,
 }
 
 impl SessionOverride {
@@ -1080,6 +1097,15 @@ impl SessionOverride {
         }
         if let Some(ref v) = self.ssh_algorithms {
             base.ssh_algorithms = v.clone();
+        }
+        if self.rules_inherit == Some(false) {
+            base.rules.clear();
+        }
+        if let Some(ref v) = self.rules {
+            base.rules.extend(v.iter().cloned());
+        }
+        if let Some(ref v) = self.unmapped_ssh_options {
+            base.unmapped_ssh_options = v.clone();
         }
         base
     }
@@ -1252,6 +1278,12 @@ pub struct AppPreferences {
     /// Off by default: an inline hop then connects to the host name exactly as written.
     #[serde(default)]
     pub resolve_inline_jumps_via_ssh_config: bool,
+    /// Per-check timeout in milliseconds for remote conditional rule checks (default 2000, range 250-10000).
+    #[serde(default = "default_rule_check_timeout_ms")]
+    pub rule_check_timeout_ms: u64,
+    /// Global opt-in to execute `Match exec` rule commands at connect time. Off by default.
+    #[serde(default)]
+    pub allow_match_exec: bool,
 }
 
 /// Handling of control characters (other than CR, LF and Tab) in pasted text
@@ -1324,6 +1356,10 @@ fn default_clipboard_max_mib() -> u32 {
     DEFAULT_CLIPBOARD_MAX_MIB
 }
 
+fn default_rule_check_timeout_ms() -> u64 {
+    crate::rules::DEFAULT_RULE_CHECK_TIMEOUT_MS
+}
+
 /// `clipboard_max_mib` clamped to the accepted range, in bytes.
 pub fn clipboard_limit_bytes(mib: u32) -> usize {
     (mib.clamp(MIN_CLIPBOARD_MAX_MIB, MAX_CLIPBOARD_MAX_MIB) as usize) * 1024 * 1024
@@ -1344,6 +1380,8 @@ impl Default for AppPreferences {
             clipboard_max_mib: DEFAULT_CLIPBOARD_MAX_MIB,
             paste_control_chars: PasteControlChars::Warn,
             resolve_inline_jumps_via_ssh_config: false,
+            rule_check_timeout_ms: crate::rules::DEFAULT_RULE_CHECK_TIMEOUT_MS,
+            allow_match_exec: false,
         }
     }
 }
@@ -1487,6 +1525,78 @@ impl SessionTree {
             }
         }
         None
+    }
+
+    /// Collects conditional rule levels for `session_id` ordered most-specific first
+    /// (Session -> innermost Folder -> ... -> Default), honoring `rules_inherit = false`.
+    pub fn collect_rule_levels(&self, session_id: Uuid) -> Vec<crate::rules::RuleLevel> {
+        let mut chain: Vec<crate::rules::RuleLevel> = Vec::new();
+        let mut inherited_stops = false;
+        fn walk(
+            nodes: &[SessionNode],
+            target_id: Uuid,
+            prefix: &str,
+            chain: &mut Vec<crate::rules::RuleLevel>,
+            inherited_stops: &mut bool,
+        ) -> bool {
+            for node in nodes {
+                match node {
+                    SessionNode::Session {
+                        id,
+                        name,
+                        overrides,
+                    } if *id == target_id => {
+                        let stop = overrides.rules_inherit == Some(false);
+                        chain.push(crate::rules::RuleLevel {
+                            label: format!("Session ({name})"),
+                            rules: overrides.rules.clone().unwrap_or_default(),
+                            stored_override: Some(overrides.clone()),
+                        });
+                        if stop {
+                            *inherited_stops = true;
+                        }
+                        return true;
+                    }
+                    SessionNode::Folder {
+                        name,
+                        defaults,
+                        children,
+                        ..
+                    } => {
+                        let path = if prefix.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{prefix}/{name}")
+                        };
+                        if walk(children, target_id, &path, chain, inherited_stops) {
+                            if !*inherited_stops {
+                                let stop = defaults.rules_inherit == Some(false);
+                                chain.push(crate::rules::RuleLevel {
+                                    label: format!("Folder ({path})"),
+                                    rules: defaults.rules.clone().unwrap_or_default(),
+                                    stored_override: Some(defaults.clone()),
+                                });
+                                if stop {
+                                    *inherited_stops = true;
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        let found = walk(&self.roots, session_id, "", &mut chain, &mut inherited_stops);
+        if found && !inherited_stops {
+            chain.push(crate::rules::RuleLevel {
+                label: "Default".to_string(),
+                rules: self.default_session.rules.clone(),
+                stored_override: None,
+            });
+        }
+        chain
     }
 
     pub fn to_toml_string(&self) -> Result<String> {

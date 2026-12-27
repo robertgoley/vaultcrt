@@ -9,6 +9,7 @@ pub mod export;
 pub mod fs_secure;
 pub mod import;
 pub mod keymap;
+pub mod rules;
 pub mod schemes;
 pub mod secrets;
 pub mod shorthand;

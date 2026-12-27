@@ -345,6 +345,7 @@ fn read_dir_nodes(
                 visited,
             )?;
             folders.push(ImportedNode::Folder {
+                defaults: SessionOverride::default(),
                 name: fname,
                 children,
             });
@@ -1019,6 +1020,7 @@ fn xml_nodes(
             ))));
         } else {
             folders.push(ImportedNode::Folder {
+                defaults: SessionOverride::default(),
                 name: child.name.clone(),
                 children: xml_nodes(child, &path, defaults, bundle),
             });

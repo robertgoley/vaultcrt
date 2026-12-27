@@ -145,6 +145,164 @@ fn forward_lines(f: &PortForward) -> String {
     }
 }
 
+
+/// Returns true if an unmapped ssh_config key is safe to emit as a directive keyword.
+fn is_safe_unmapped_key(key: &str) -> bool {
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    !matches!(
+        key.to_ascii_lowercase().as_str(),
+        "host"
+            | "match"
+            | "include"
+            | "proxycommand"
+            | "localcommand"
+            | "remotecommand"
+            | "knownhostscommand"
+    )
+}
+
+/// Converts a VaultCRT `RuleCondition` into OpenSSH `Match` criteria, if expressible.
+fn condition_to_match_criteria(cond: &crate::rules::RuleCondition) -> Result<String, &'static str> {
+    use crate::rules::RuleCondition;
+    let prefix = |neg: bool, kw: &str| if neg { format!("!{kw}") } else { kw.to_string() };
+    match cond {
+        RuleCondition::LocalUser { names, negate } => {
+            if names.is_empty() || names.iter().any(|n| unsafe_reason(n).is_some()) {
+                return Err("local_user contains empty or unsafe values");
+            }
+            Ok(format!("{} {}", prefix(*negate, "localuser"), quote(&names.join(","))))
+        }
+        RuleCondition::LocalNetwork { cidrs, negate } => {
+            if cidrs.is_empty() || cidrs.iter().any(|c| unsafe_reason(c).is_some()) {
+                return Err("local_network contains empty or unsafe values");
+            }
+            Ok(format!("{} {}", prefix(*negate, "localnetwork"), quote(&cidrs.join(","))))
+        }
+        RuleCondition::SessionType { types, negate } => {
+            if types.is_empty() {
+                return Err("session_type is empty");
+            }
+            let csv = types
+                .iter()
+                .map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(format!("{} {csv}", prefix(*negate, "sessiontype")))
+        }
+        RuleCondition::Exec { command, negate, .. } => {
+            let cmd = command.trim();
+            if cmd.is_empty() || unsafe_reason(cmd).is_some() {
+                return Err("exec command is empty or contains unsafe characters");
+            }
+            Ok(format!("{} \"{cmd}\"", prefix(*negate, "exec")))
+        }
+        RuleCondition::All(items) => {
+            if items.is_empty() {
+                return Err("empty all() condition");
+            }
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                parts.push(condition_to_match_criteria(item)?);
+            }
+            Ok(parts.join(" "))
+        }
+        _ => Err("native VaultCRT check cannot be expressed in ssh_config"),
+    }
+}
+
+/// Formats the directives of a rule's `SessionOverride` inside a `Match` block.
+fn format_rule_override_lines(
+    ov: &crate::config::SessionOverride,
+    alias_of: &HashMap<Uuid, String>,
+) -> Result<Vec<String>, &'static str> {
+    let mut lines = Vec::new();
+    if let Some(ref h) = ov.host {
+        let h = h.trim();
+        if !h.is_empty() {
+            if unsafe_reason(h).is_some() {
+                return Err("HostName contains unsafe characters");
+            }
+            lines.push(format!("    HostName {}", quote(h)));
+        }
+    }
+    if let Some(p) = ov.port {
+        lines.push(format!("    Port {p}"));
+    }
+    if let Some(ref u) = ov.username {
+        let u = u.trim();
+        if !u.is_empty() {
+            if unsafe_reason(u).is_some() {
+                return Err("User contains unsafe characters");
+            }
+            lines.push(format!("    User {}", quote(u)));
+        }
+    }
+    if let Some(ref idf) = ov.identity_file {
+        let idf = idf.trim();
+        if !idf.is_empty() {
+            if unsafe_reason(idf).is_some() {
+                return Err("IdentityFile contains unsafe characters");
+            }
+            lines.push(format!("    IdentityFile {}", quote(idf)));
+        }
+    }
+    if let Some(ref cert) = ov.certificate_file {
+        let cert = cert.trim();
+        if !cert.is_empty() {
+            if unsafe_reason(cert).is_some() {
+                return Err("CertificateFile contains unsafe characters");
+            }
+            lines.push(format!("    CertificateFile {}", quote(cert)));
+        }
+    }
+    if let Some(ref jumps) = ov.jump_hosts {
+        let mut hops = Vec::new();
+        for entry in jumps {
+            match entry {
+                JumpHostEntry::Spec { spec } => {
+                    let s = spec.trim();
+                    if !s.is_empty() {
+                        if unsafe_reason(s).is_some() {
+                            return Err("ProxyJump contains unsafe characters");
+                        }
+                        hops.push(s.to_string());
+                    }
+                }
+                JumpHostEntry::Session { session_id } => {
+                    if let Some(a) = alias_of.get(session_id) {
+                        hops.push(a.clone());
+                    }
+                }
+            }
+        }
+        if !hops.is_empty() {
+            lines.push(format!("    ProxyJump {}", quote(&hops.join(","))));
+        }
+    }
+    if let Some(ref fwds) = ov.forwards {
+        for f in fwds.iter().flat_map(PortForward::expand_bind_hosts) {
+            if unsafe_reason(f.bind_host.trim()).is_some()
+                || unsafe_reason(f.target_host.trim()).is_some()
+            {
+                return Err("forward contains unsafe characters");
+            }
+            lines.push(forward_lines(&f));
+        }
+    }
+    if let Some(ka) = ov.keepalive_secs {
+        lines.push(format!("    ServerAliveInterval {ka}"));
+    }
+    if let Some(ct) = ov.ssh_connect_timeout_secs {
+        lines.push(format!("    ConnectTimeout {ct}"));
+    }
+    if let Some(fa) = ov.forward_agent {
+        lines.push(format!("    ForwardAgent {}", if fa { "yes" } else { "no" }));
+    }
+    Ok(lines)
+}
+
 /// Exports SSH2 sessions in `scope` as `ssh_config` `Host` blocks.
 pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutput {
     let mut out = ExportOutput {
@@ -292,6 +450,38 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
             .cloned()
             .unwrap_or_else(|| "session".into());
         text.push('\n');
+        for rule in &cfg.rules {
+            if !rule.enabled {
+                continue;
+            }
+            match condition_to_match_criteria(&rule.when) {
+                Ok(criteria) => match format_rule_override_lines(&rule.set, &alias_of) {
+                    Ok(lines) if !lines.is_empty() => {
+                        text.push_str(&format!("Match originalhost {alias} {criteria}\n"));
+                        for line in lines {
+                            text.push_str(&line);
+                            text.push('\n');
+                        }
+                        text.push('\n');
+                    }
+                    Ok(_) => {}
+                    Err(reason) => {
+                        out.warnings.push(format!(
+                            "{}: rule \"{}\" skipped on export ({reason})",
+                            sanitize_comment(&path),
+                            sanitize_comment(&rule.display_name())
+                        ));
+                    }
+                },
+                Err(reason) => {
+                    out.warnings.push(format!(
+                        "{}: rule \"{}\" not exported to ssh_config ({reason})",
+                        sanitize_comment(&path),
+                        sanitize_comment(&rule.display_name())
+                    ));
+                }
+            }
+        }
         text.push_str(&format!("Host {alias}\n"));
         let host = cfg.host.trim();
         if host.is_empty() {
@@ -391,6 +581,28 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
                 .map(|(k, v)| quote(&format!("{k}={v}")))
                 .collect();
             text.push_str(&format!("    SetEnv {}\n", pairs.join(" ")));
+        }
+        for opt in &cfg.unmapped_ssh_options {
+            let k = opt.key.trim();
+            let v = opt.value.trim();
+            if !is_safe_unmapped_key(k) {
+                out.warnings.push(format!(
+                    "{}: unmapped option \"{}\" not exported (disallowed or invalid keyword)",
+                    sanitize_comment(&path),
+                    sanitize_comment(k)
+                ));
+                continue;
+            }
+            if let Some(reason) = unsafe_reason(v) {
+                out.warnings.push(format!(
+                    "{}: unmapped option {k} {reason}; not exported",
+                    sanitize_comment(&path)
+                ));
+                continue;
+            }
+            if !v.is_empty() {
+                text.push_str(&format!("    {k} {v}\n"));
+            }
         }
         // 0 is written too, so a disabled keepalive survives a round trip.
         text.push_str(&format!("    ServerAliveInterval {}\n", cfg.keepalive_secs));
@@ -1106,6 +1318,95 @@ mod socks_auth_export_tests {
                 .any(|w| w.contains("SOCKS5 authentication")),
             "{:?}",
             out2.warnings
+        );
+    }
+
+    #[test]
+    fn exports_match_rules_unmapped_options_and_warns_on_native_checks() {
+        use crate::rules::{ConditionalRule, RuleCondition, UnmappedSshOption};
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        tree.roots.push(crate::config::SessionNode::Session {
+            id: Uuid::new_v4(),
+            name: "db".into(),
+            overrides: crate::config::SessionOverride {
+                host: Some("10.20.0.10".into()),
+                username: Some("base".into()),
+                unmapped_ssh_options: Some(vec![
+                    UnmappedSshOption {
+                        key: "Compression".into(),
+                        value: "yes".into(),
+                    },
+                    UnmappedSshOption {
+                        key: "ProxyCommand".into(),
+                        value: "evil".into(),
+                    },
+                ]),
+                rules: Some(vec![
+                    ConditionalRule {
+                        name: "VPN network".into(),
+                        when: RuleCondition::LocalNetwork {
+                            cidrs: vec!["10.8.0.0/24".into()],
+                            negate: false,
+                        },
+                        set: Box::new(SessionOverride {
+                            username: Some("vpn-ops".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ConditionalRule {
+                        name: "Native TCP probe".into(),
+                        when: RuleCondition::TcpReachable {
+                            host: None,
+                            port: None,
+                            negate: true,
+                        },
+                        set: Box::new(SessionOverride {
+                            port: Some(2222),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ]),
+                forwards: Some(vec![PortForward {
+                    kind: ForwardKind::Remote,
+                    bind_host: "127.0.0.1".into(),
+                    bind_port: 0,
+                    target_host: "localhost".into(),
+                    target_port: 8080,
+                    enabled: true,
+                    allow_non_loopback: false,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        });
+        let out = export_ssh_config(&tree, &ExportScope::All);
+        assert!(
+            out.text
+                .contains("Match originalhost db localnetwork 10.8.0.0/24
+    User vpn-ops
+"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("    Compression yes
+"), "{}", out.text);
+        assert!(!out.text.contains("ProxyCommand"), "{}", out.text);
+        assert!(
+            out.text
+                .contains("    RemoteForward 127.0.0.1:0 localhost:8080
+"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("Native TCP probe") && w.contains("not exported")),
+            "{:?}",
+            out.warnings
         );
     }
 }

@@ -1,20 +1,171 @@
 //! OpenSSH `ssh_config` importer: concrete `Host` aliases become native SSH2 sessions.
 //!
 //! Wildcard-only patterns (`Host *`) never become sessions but still supply defaults, as in
-//! `ssh`. `Include` files are followed with bounded depth and file count, resolved relative to
-//! the imported file's directory (or `~/.ssh`), and only regular files are read.
+//! `ssh`. `Match` blocks decidable at import (`host`, `originalhost`, `user`, `all`)
+//! are merged in exact file order (first-value-wins); `Match version` is ignored as a criterion;
+//! runtime `Match` blocks (`localuser`, `localnetwork`, `sessiontype`, `exec`,
+//! `canonical`/`final`, etc.) are stored as conditional rules evaluated at connect time.
+//! `Include` files are followed with bounded depth and file count, resolved relative to
+//! the imported file's directory first and then `~/.ssh`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::config::{ForwardKind, PortForward, SessionOverride};
+use crate::config::{ForwardKind, JumpHostEntry, PortForward, SessionOverride};
+use crate::rules::{
+    ConditionalRule, RuleCondition, RuleSessionType, RuleSource, UnmappedSshOption,
+};
 use crate::traits::{AuthMethod, ProtocolKind};
 
 use super::{
     ImportBundle, ImportedNode, ImportedSession, JumpRef, ProfileImporter, SourceKind, expand_tilde,
 };
 
+/// Options controlling `ssh_config` import behavior.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SshConfigImportOptions {
+    /// Optional mode: turn `Host *` and shared values across imported sessions into
+    /// folder defaults instead of flattening every value onto each session.
+    /// Default `false` (flattening remains the default).
+    pub extract_folder_defaults: bool,
+    /// Opt-in: also read the system `/etc/ssh/ssh_config` after user config (lower precedence).
+    /// Default `false`.
+    pub include_system_config: bool,
+}
+
 pub struct SshConfigImporter;
+
+impl SshConfigImporter {
+    /// Imports an `ssh_config` file or folder with explicit [`SshConfigImportOptions`].
+    pub fn import_with_options(
+        &self,
+        path: &Path,
+        options: &SshConfigImportOptions,
+    ) -> Result<ImportBundle, String> {
+        let path = expand_tilde(&path.to_string_lossy());
+        if !path.is_file() && !path.is_dir() {
+            return Err(format!("{} is not a file or folder", path.display()));
+        }
+        let mut bundle = ImportBundle {
+            format: self.id().into(),
+            source: path.display().to_string(),
+            ..Default::default()
+        };
+        let mut blocks = vec![Block::default()];
+        let mut budget = 64usize;
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+
+        if path.is_dir() {
+            let primary = path.join("config");
+            if primary.is_file() {
+                read_into(
+                    &primary,
+                    &mut blocks,
+                    0,
+                    &mut budget,
+                    &mut visited,
+                    &mut bundle.warnings,
+                )?;
+            }
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(&path)
+                .map_err(|e| format!("read folder {}: {e}", path.display()))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && is_candidate_config_file(p))
+                .collect();
+            entries.sort();
+            for file in entries {
+                let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                if visited.contains(&canon) {
+                    continue;
+                }
+                if budget == 0 {
+                    bundle
+                        .warnings
+                        .push("File limit reached; remaining files in folder skipped".into());
+                    break;
+                }
+                budget -= 1;
+                if let Err(e) = read_into(
+                    &file,
+                    &mut blocks,
+                    0,
+                    &mut budget,
+                    &mut visited,
+                    &mut bundle.warnings,
+                ) {
+                    bundle.warnings.push(format!("{}: {e}", file.display()));
+                }
+            }
+        } else {
+            read_into(
+                &path,
+                &mut blocks,
+                0,
+                &mut budget,
+                &mut visited,
+                &mut bundle.warnings,
+            )?;
+        }
+
+        if options.include_system_config {
+            let sys = PathBuf::from("/etc/ssh/ssh_config");
+            if sys.is_file() {
+                if let Err(e) = read_into(
+                    &sys,
+                    &mut blocks,
+                    0,
+                    &mut budget,
+                    &mut visited,
+                    &mut bundle.warnings,
+                ) {
+                    bundle
+                        .warnings
+                        .push(format!("system config {}: {e}", sys.display()));
+                }
+            } else {
+                bundle
+                    .warnings
+                    .push("/etc/ssh/ssh_config not found; skipped".into());
+            }
+        }
+
+        let hosts = resolve(&blocks);
+        let mut sessions: Vec<ImportedSession> = hosts.iter().map(session_from_host).collect();
+
+        if options.extract_folder_defaults && !sessions.is_empty() {
+            let folder_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty() && n != "config")
+                .unwrap_or_else(|| "Imported ssh_config".to_string());
+            let defaults = extract_shared_defaults(&blocks, &mut sessions);
+            for s in &mut sessions {
+                s.path = format!("{folder_name}/{}", s.name);
+            }
+            let children = sessions
+                .into_iter()
+                .map(|s| ImportedNode::Session(Box::new(s)))
+                .collect();
+            bundle.roots.push(ImportedNode::Folder {
+                name: folder_name,
+                defaults,
+                children,
+            });
+        } else {
+            for s in sessions {
+                bundle.roots.push(ImportedNode::Session(Box::new(s)));
+            }
+        }
+
+        if bundle.roots.is_empty() {
+            bundle.warnings.push(
+                "No concrete Host aliases found (wildcard-only Host blocks are defaults)".into(),
+            );
+        }
+        Ok(bundle)
+    }
+}
 
 impl ProfileImporter for SshConfigImporter {
     fn id(&self) -> &'static str {
@@ -26,11 +177,11 @@ impl ProfileImporter for SshConfigImporter {
     }
 
     fn source_hint(&self) -> &'static str {
-        "Pick an OpenSSH client config file, e.g. ~/.ssh/config"
+        "Pick an OpenSSH config file (e.g. ~/.ssh/config) or a folder of config files"
     }
 
     fn source_kind(&self) -> SourceKind {
-        SourceKind::File
+        SourceKind::FileOrDirectory
     }
 
     fn default_source(&self) -> Option<PathBuf> {
@@ -38,38 +189,68 @@ impl ProfileImporter for SshConfigImporter {
     }
 
     fn import(&self, path: &Path) -> Result<ImportBundle, String> {
-        let path = expand_tilde(&path.to_string_lossy());
-        if !path.is_file() {
-            return Err(format!("{} is not a file", path.display()));
-        }
-        let mut bundle = ImportBundle {
-            format: self.id().into(),
-            source: path.display().to_string(),
-            ..Default::default()
-        };
-        let mut blocks = vec![Block::default()];
-        let mut budget = 64usize;
-        read_into(&path, &mut blocks, 0, &mut budget, &mut bundle.warnings)?;
-        let hosts = resolve(&blocks);
-        for h in hosts {
-            bundle
-                .roots
-                .push(ImportedNode::Session(Box::new(session_from_host(&h))));
-        }
-        if bundle.roots.is_empty() {
-            bundle.warnings.push(
-                "No concrete Host aliases found (wildcard-only Host blocks are defaults)".into(),
-            );
-        }
-        Ok(bundle)
+        self.import_with_options(path, &SshConfigImportOptions::default())
     }
 }
 
-#[derive(Debug, Default)]
+/// Skips non-config files commonly found in `~/.ssh` when importing a whole folder.
+fn is_candidate_config_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') || name.ends_with('~') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("id_")
+        || lower.starts_with("known_hosts")
+        || lower.starts_with("authorized_keys")
+        || lower.ends_with(".pub")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".ppk")
+        || lower.ends_with(".bak")
+    {
+        return false;
+    }
+    true
+}
+
+/// One parsed criterion on an OpenSSH `Match` line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MatchCriterionKind {
+    All,
+    Canonical,
+    Final,
+    Host(Vec<String>),
+    OriginalHost(Vec<String>),
+    User(Vec<String>),
+    LocalUser(Vec<String>),
+    LocalNetwork(Vec<String>),
+    SessionType(Vec<String>),
+    Version(Vec<String>),
+    Exec(String),
+    Tagged(Vec<String>),
+    Command(Vec<String>),
+    Unknown(String, Option<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MatchCriterion {
+    negate: bool,
+    kind: MatchCriterionKind,
+}
+
+#[derive(Clone, Debug, Default)]
 struct Block {
     patterns: Vec<String>,
     is_match: bool,
-    options: Vec<(String, Vec<String>)>,
+    match_criteria: Vec<MatchCriterion>,
+    raw_criteria: Option<String>,
+    source_file: Option<String>,
+    source_line: Option<usize>,
+    /// Options as `(lowercase_key, original_key, args)`.
+    options: Vec<(String, String, Vec<String>)>,
 }
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -79,9 +260,12 @@ fn read_into(
     blocks: &mut Vec<Block>,
     depth: usize,
     budget: &mut usize,
+    visited: &mut HashSet<PathBuf>,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
     use std::io::Read;
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    visited.insert(canon);
     let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let meta = file
         .metadata()
@@ -94,7 +278,8 @@ fn read_into(
         .read_to_string(&mut text)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
     let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    parse_text(&text, &base, blocks, depth, budget, warnings);
+    let label = path.display().to_string();
+    parse_text(&text, &base, &label, blocks, depth, budget, visited, warnings);
     Ok(())
 }
 
@@ -127,7 +312,8 @@ fn split_args(s: &str) -> Vec<String> {
     out
 }
 
-fn split_line(line: &str) -> Option<(String, Vec<String>)> {
+/// Splits a line into `(lowercase_key, original_key, raw_rest, parsed_args)`.
+fn split_line(line: &str) -> Option<(String, String, String, Vec<String>)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -135,14 +321,78 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
     let idx = line
         .find(|c: char| c.is_whitespace() || c == '=')
         .unwrap_or(line.len());
-    let mut key = line[..idx].to_ascii_lowercase();
+    let orig_key = line[..idx].to_string();
+    let mut key = orig_key.to_ascii_lowercase();
     if key == "pubkeyacceptedkeytypes" {
         // Deprecated alias of PubkeyAcceptedAlgorithms; same option, first occurrence wins.
         key = "pubkeyacceptedalgorithms".to_string();
     }
     let rest = line[idx..].trim_start();
     let rest = rest.strip_prefix('=').unwrap_or(rest).trim();
-    Some((key, split_args(rest)))
+    Some((key, orig_key, rest.to_string(), split_args(rest)))
+}
+
+fn split_csv(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Parses an OpenSSH `Match` criteria list (supporting `key val`, `key=val`, `!key val`,
+/// `!key=val`, and quoted arguments such as `exec "test -f ~/.on-vpn"`).
+fn parse_match_criteria(args: &[String]) -> Vec<MatchCriterion> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let token = args[i].as_str();
+        let (negate, rest) = match token.strip_prefix('!') {
+            Some(r) => (true, r),
+            None => (false, token),
+        };
+        let (kw_raw, inline_val) = match rest.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_string())),
+            None => (rest, None),
+        };
+        let kw = kw_raw.to_ascii_lowercase();
+        let mut take_arg = || -> Option<String> {
+            if let Some(v) = inline_val.clone() {
+                Some(v)
+            } else if i + 1 < args.len() {
+                i += 1;
+                Some(args[i].clone())
+            } else {
+                None
+            }
+        };
+        let kind = match kw.as_str() {
+            "all" => MatchCriterionKind::All,
+            "canonical" => MatchCriterionKind::Canonical,
+            "final" => MatchCriterionKind::Final,
+            "host" => MatchCriterionKind::Host(split_csv(&take_arg().unwrap_or_default())),
+            "originalhost" => {
+                MatchCriterionKind::OriginalHost(split_csv(&take_arg().unwrap_or_default()))
+            }
+            "user" => MatchCriterionKind::User(split_csv(&take_arg().unwrap_or_default())),
+            "localuser" => {
+                MatchCriterionKind::LocalUser(split_csv(&take_arg().unwrap_or_default()))
+            }
+            "localnetwork" => {
+                MatchCriterionKind::LocalNetwork(split_csv(&take_arg().unwrap_or_default()))
+            }
+            "sessiontype" => {
+                MatchCriterionKind::SessionType(split_csv(&take_arg().unwrap_or_default()))
+            }
+            "version" => MatchCriterionKind::Version(split_csv(&take_arg().unwrap_or_default())),
+            "exec" => MatchCriterionKind::Exec(take_arg().unwrap_or_default()),
+            "tagged" => MatchCriterionKind::Tagged(split_csv(&take_arg().unwrap_or_default())),
+            "command" => MatchCriterionKind::Command(split_csv(&take_arg().unwrap_or_default())),
+            other => MatchCriterionKind::Unknown(other.to_string(), inline_val),
+        };
+        out.push(MatchCriterion { negate, kind });
+        i += 1;
+    }
+    out
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -172,14 +422,41 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Evaluates an OpenSSH comma-separated pattern-list (with `!` negations).
+fn pattern_list_matches(patterns: &[String], text: &str, case_insensitive: bool) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let text_cmp = if case_insensitive {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_string()
+    };
+    let mut matched = false;
+    for pat in patterns {
+        let pat_cmp = if case_insensitive {
+            pat.to_ascii_lowercase()
+        } else {
+            pat.clone()
+        };
+        if let Some(neg) = pat_cmp.strip_prefix('!') {
+            if glob_match(neg, &text_cmp) {
+                return false;
+            }
+        } else if glob_match(&pat_cmp, &text_cmp) {
+            matched = true;
+        }
+    }
+    matched
+}
+
 fn expand_include(arg: &str, base: &Path) -> Vec<PathBuf> {
     let path = if arg.starts_with('~') {
         expand_tilde(arg)
     } else if Path::new(arg).is_absolute() {
         PathBuf::from(arg)
     } else {
-        // Relative Include paths are relative to ~/.ssh for the user config; for an imported
-        // file, also try the file's own directory first.
+        // Resolve relative Include paths against the imported file's directory first, then ~/.ssh.
         let local = base.join(arg);
         if local.exists()
             || local
@@ -219,32 +496,42 @@ fn expand_include(arg: &str, base: &Path) -> Vec<PathBuf> {
     files
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_text(
     text: &str,
     base: &Path,
+    source_label: &str,
     blocks: &mut Vec<Block>,
     depth: usize,
     budget: &mut usize,
+    visited: &mut HashSet<PathBuf>,
     warnings: &mut Vec<String>,
 ) {
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let Some((key, args)) = split_line(line) else {
+    for (idx, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line_no = idx + 1;
+        let Some((key, orig_key, raw_rest, args)) = split_line(line) else {
             continue;
         };
         match key.as_str() {
             "host" => blocks.push(Block {
                 patterns: args,
+                source_file: Some(source_label.to_string()),
+                source_line: Some(line_no),
                 ..Default::default()
             }),
-            "match" => blocks.push(Block {
-                is_match: true,
-                ..Default::default()
-            }),
+            "match" => {
+                let criteria = parse_match_criteria(&args);
+                blocks.push(Block {
+                    is_match: true,
+                    match_criteria: criteria,
+                    raw_criteria: Some(raw_rest),
+                    source_file: Some(source_label.to_string()),
+                    source_line: Some(line_no),
+                    ..Default::default()
+                });
+            }
             "include" if depth < 8 => {
-                if blocks.last().is_some_and(|b| b.is_match) {
-                    continue;
-                }
-                let enclosing = blocks.last().map(|b| (b.patterns.clone(), b.is_match));
+                let enclosing = blocks.last().cloned();
                 let before = blocks.len();
                 'inc: for arg in &args {
                     for file in expand_include(arg, base) {
@@ -254,19 +541,18 @@ fn parse_text(
                             break 'inc;
                         }
                         *budget -= 1;
-                        if let Err(e) = read_into(&file, blocks, depth + 1, budget, warnings) {
+                        if let Err(e) =
+                            read_into(&file, blocks, depth + 1, budget, visited, warnings)
+                        {
                             warnings.push(format!("Include {arg}: {e}"));
                         }
                     }
                 }
                 if blocks.len() > before
-                    && let Some((patterns, is_match)) = enclosing
+                    && let Some(mut enc) = enclosing
                 {
-                    blocks.push(Block {
-                        patterns,
-                        is_match,
-                        options: Vec::new(),
-                    });
+                    enc.options.clear();
+                    blocks.push(enc);
                 }
             }
             "include" => warnings.push("Include nesting too deep; skipped".into()),
@@ -274,14 +560,14 @@ fn parse_text(
                 if let Some(block) = blocks.last_mut()
                     && !args.is_empty()
                 {
-                    block.options.push((key, args));
+                    block.options.push((key, orig_key, args));
                 }
             }
         }
     }
 }
 
-fn block_matches(block: &Block, alias: &str) -> bool {
+fn host_block_matches(block: &Block, alias: &str) -> bool {
     if block.is_match {
         return false;
     }
@@ -299,6 +585,161 @@ fn block_matches(block: &Block, alias: &str) -> bool {
         }
     }
     matched
+}
+
+/// Outcome of evaluating a `Match` block against one alias during import.
+enum MatchEval {
+    /// At least one import-time criterion failed; block does not apply to this alias.
+    NoMatch,
+    /// All criteria were decided at import time and matched; merge options into profile.
+    StaticMatch,
+    /// Import-time criteria matched, and runtime criteria remain; store as a ConditionalRule.
+    RuntimeRule(RuleCondition, Option<String>, Vec<String>),
+}
+
+fn eval_match_block(block: &Block, alias: &str, h: &ResolvedHost) -> MatchEval {
+    if block.match_criteria.is_empty() {
+        return MatchEval::NoMatch;
+    }
+    let eff_host = h.hostname.as_deref().unwrap_or(alias);
+    let eff_user = h.user.clone().or_else(|| {
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .ok()
+    });
+    let mut runtime_conds: Vec<RuleCondition> = Vec::new();
+    let mut exec_cmd: Option<String> = None;
+    let mut notes: Vec<String> = Vec::new();
+
+    for c in &block.match_criteria {
+        match &c.kind {
+            MatchCriterionKind::All => {
+                if c.negate {
+                    return MatchEval::NoMatch;
+                }
+            }
+            // Scope item 3: ignore Match version and evaluate the block generally.
+            MatchCriterionKind::Version(_) => {}
+            MatchCriterionKind::OriginalHost(pats) => {
+                let m = pattern_list_matches(pats, alias, true);
+                let ok = if c.negate { !m } else { m };
+                if !ok {
+                    return MatchEval::NoMatch;
+                }
+            }
+            MatchCriterionKind::Host(pats) => {
+                let m = pattern_list_matches(pats, eff_host, true);
+                let ok = if c.negate { !m } else { m };
+                if !ok {
+                    return MatchEval::NoMatch;
+                }
+            }
+            MatchCriterionKind::User(pats) => {
+                let m = eff_user
+                    .as_deref()
+                    .is_some_and(|u| pattern_list_matches(pats, u, false));
+                let ok = if c.negate { !m } else { m };
+                if !ok {
+                    return MatchEval::NoMatch;
+                }
+            }
+            MatchCriterionKind::LocalUser(names) => {
+                runtime_conds.push(RuleCondition::LocalUser {
+                    names: names.clone(),
+                    negate: c.negate,
+                });
+            }
+            MatchCriterionKind::LocalNetwork(cidrs) => {
+                runtime_conds.push(RuleCondition::LocalNetwork {
+                    cidrs: cidrs.clone(),
+                    negate: c.negate,
+                });
+            }
+            MatchCriterionKind::SessionType(types) => {
+                let mut mapped = Vec::new();
+                for t in types {
+                    match t.to_ascii_lowercase().as_str() {
+                        "shell" => {
+                            if !mapped.contains(&RuleSessionType::Shell) {
+                                mapped.push(RuleSessionType::Shell);
+                            }
+                        }
+                        "sftp" | "subsystem" => {
+                            if !mapped.contains(&RuleSessionType::Sftp) {
+                                mapped.push(RuleSessionType::Sftp);
+                            }
+                        }
+                        other => {
+                            notes.push(format!(
+                                "Match sessiontype '{other}' has no direct VaultCRT equivalent"
+                            ));
+                        }
+                    }
+                }
+                if !mapped.is_empty() {
+                    runtime_conds.push(RuleCondition::SessionType {
+                        types: mapped,
+                        negate: c.negate,
+                    });
+                } else {
+                    runtime_conds.push(RuleCondition::Unsupported {
+                        criterion: format!("sessiontype {}", types.join(",")),
+                        negate: c.negate,
+                    });
+                }
+            }
+            MatchCriterionKind::Exec(cmd) => {
+                exec_cmd = Some(cmd.clone());
+                runtime_conds.push(RuleCondition::Exec {
+                    command: cmd.clone(),
+                    allow_exec: false,
+                    negate: c.negate,
+                });
+            }
+            MatchCriterionKind::Canonical => {
+                runtime_conds.push(RuleCondition::Unsupported {
+                    criterion: "canonical".into(),
+                    negate: c.negate,
+                });
+            }
+            MatchCriterionKind::Final => {
+                runtime_conds.push(RuleCondition::Unsupported {
+                    criterion: "final".into(),
+                    negate: c.negate,
+                });
+            }
+            MatchCriterionKind::Tagged(pats) => {
+                runtime_conds.push(RuleCondition::Unsupported {
+                    criterion: format!("tagged {}", pats.join(",")),
+                    negate: c.negate,
+                });
+            }
+            MatchCriterionKind::Command(pats) => {
+                runtime_conds.push(RuleCondition::Unsupported {
+                    criterion: format!("command {}", pats.join(",")),
+                    negate: c.negate,
+                });
+            }
+            MatchCriterionKind::Unknown(k, v) => {
+                let crit = match v {
+                    Some(val) => format!("{k} {val}"),
+                    None => k.clone(),
+                };
+                runtime_conds.push(RuleCondition::Unsupported {
+                    criterion: crit,
+                    negate: c.negate,
+                });
+            }
+        }
+    }
+
+    if runtime_conds.is_empty() {
+        MatchEval::StaticMatch
+    } else if runtime_conds.len() == 1 {
+        MatchEval::RuntimeRule(runtime_conds.remove(0), exec_cmd, notes)
+    } else {
+        MatchEval::RuntimeRule(RuleCondition::All(runtime_conds), exec_cmd, notes)
+    }
 }
 
 /// One resolved alias.
@@ -324,6 +765,10 @@ pub struct ResolvedHost {
     pub set_env: Option<Vec<String>>,
     /// `SendEnv` arguments in order, including `-PATTERN` removals.
     pub send_env: Vec<String>,
+    /// Runtime conditional rules derived from `Match` blocks for this alias.
+    pub rules: Vec<ConditionalRule>,
+    /// Unmapped `ssh_config` directives preserved read-only for display and export.
+    pub unmapped_options: Vec<UnmappedSshOption>,
     pub warnings: Vec<String>,
 }
 
@@ -366,8 +811,14 @@ fn ssh_seconds(value: &str) -> Option<u64> {
 }
 
 fn forward(key: &str, args: &[String]) -> Option<PortForward> {
-    let port_of =
-        |s: &str| -> Option<u16> { s.rsplit(':').next()?.parse::<u16>().ok().filter(|&p| p > 0) };
+    let allow_zero = key == "remoteforward";
+    let port_of = |s: &str| -> Option<u16> {
+        s.rsplit(':')
+            .next()?
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| allow_zero || p > 0)
+    };
     let listen_port = port_of(args.first()?)?;
     let listen_spec = args.first()?.as_str();
     let bind_host = match listen_spec.rsplit_once(':') {
@@ -416,6 +867,223 @@ fn forward(key: &str, args: &[String]) -> Option<PortForward> {
     })
 }
 
+/// Applies one block's options onto a `ResolvedHost` using OpenSSH first-value-wins semantics.
+#[allow(clippy::too_many_arguments)]
+fn apply_block_options<'a>(
+    alias: &str,
+    options: &'a [(String, String, Vec<String>)],
+    h: &mut ResolvedHost,
+    seen: &mut HashSet<&'a str>,
+    jump_seen: &mut bool,
+    identity_seen: &mut bool,
+    set_env_seen: &mut bool,
+    unmapped_seen: &mut HashSet<String>,
+) {
+    for (key, orig_key, args) in options {
+        let value = &args[0];
+        let first = seen.insert(key.as_str());
+        match key.as_str() {
+            "ciphers"
+            | "macs"
+            | "kexalgorithms"
+            | "hostkeyalgorithms"
+            | "pubkeyacceptedalgorithms"
+            | "pubkeyacceptedkeytypes"
+                if first =>
+            {
+                let idx = match key.as_str() {
+                    "ciphers" => 0,
+                    "macs" => 1,
+                    "kexalgorithms" => 2,
+                    "hostkeyalgorithms" => 3,
+                    _ => 4,
+                };
+                h.algorithms[idx] = Some(args.join(""));
+            }
+            "ciphers"
+            | "macs"
+            | "kexalgorithms"
+            | "hostkeyalgorithms"
+            | "pubkeyacceptedalgorithms"
+            | "pubkeyacceptedkeytypes" => {}
+            "setenv" if !*set_env_seen => {
+                *set_env_seen = true;
+                h.set_env = Some(args.clone());
+            }
+            "setenv" => {}
+            "sendenv" => h.send_env.extend(args.iter().cloned()),
+            "certificatefile" if first => {
+                if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
+                    h.certificate_file = Some(value.clone());
+                }
+            }
+            "certificatefile" => {}
+            "serveraliveinterval" if first => match ssh_seconds(value) {
+                Some(s) => h.server_alive_interval = Some(s),
+                None => h
+                    .warnings
+                    .push(format!("invalid ServerAliveInterval \"{value}\"; ignored")),
+            },
+            "serveraliveinterval" => {}
+            "serveralivecountmax" if first => {
+                if value != "3" {
+                    h.warnings.push(format!(
+                        "ServerAliveCountMax {value} not imported; VaultCRT uses 3"
+                    ));
+                }
+            }
+            "serveralivecountmax" => {}
+            "connecttimeout" if first => {
+                if !value.eq_ignore_ascii_case("none") {
+                    match ssh_seconds(value) {
+                        Some(s) => h.connect_timeout = Some(s),
+                        None => h
+                            .warnings
+                            .push(format!("invalid ConnectTimeout \"{value}\"; ignored")),
+                    }
+                }
+            }
+            "connecttimeout" => {}
+            "forwardagent" if first => match ssh_bool(value) {
+                Some(b) => h.forward_agent = Some(b),
+                None => h.warnings.push(format!(
+                    "ForwardAgent \"{value}\" not imported; only yes/no is supported"
+                )),
+            },
+            "forwardagent" => {}
+            "preferredauthentications" if first => {
+                h.preferred_authentications = Some(value.clone());
+            }
+            "preferredauthentications" => {}
+            "passwordauthentication" if first => {
+                h.password_authentication = ssh_bool(value);
+            }
+            "passwordauthentication" => {}
+            "hostname" if h.hostname.is_none() => {
+                h.hostname = Some(value.replace("%h", alias));
+            }
+            "hostname" => {}
+            "port" if h.port.is_none() => {
+                h.port = value.parse::<u16>().ok().filter(|&p| p > 0);
+            }
+            "port" => {}
+            "user" if h.user.is_none() => h.user = Some(value.clone()),
+            "user" => {}
+            "identityfile" if !*identity_seen => {
+                *identity_seen = true;
+                if !value.eq_ignore_ascii_case("none") {
+                    h.identity_file = Some(value.clone());
+                }
+            }
+            "identityfile" => {}
+            "proxyjump" if !*jump_seen => {
+                *jump_seen = true;
+                if !value.eq_ignore_ascii_case("none") {
+                    h.proxy_jump = value
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+            }
+            "proxyjump" => {}
+            "localforward" | "remoteforward" | "dynamicforward" => {
+                if let Some(f) = forward(key, args) {
+                    h.forwards.push(f);
+                }
+            }
+            _ => {
+                if unmapped_seen.insert(key.clone()) {
+                    h.unmapped_options.push(UnmappedSshOption {
+                        key: orig_key.clone(),
+                        value: args.join(" "),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Builds a sparse `SessionOverride` from a runtime `Match` block's options.
+fn override_from_match_block(
+    alias: &str,
+    block: &Block,
+    warnings: &mut Vec<String>,
+) -> SessionOverride {
+    let mut temp = ResolvedHost {
+        alias: alias.to_string(),
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
+    let (mut jump_seen, mut identity_seen, mut set_env_seen) = (false, false, false);
+    let mut unmapped_seen = HashSet::new();
+    apply_block_options(
+        alias,
+        &block.options,
+        &mut temp,
+        &mut seen,
+        &mut jump_seen,
+        &mut identity_seen,
+        &mut set_env_seen,
+        &mut unmapped_seen,
+    );
+    warnings.extend(temp.warnings.iter().cloned());
+
+    let mut ov = SessionOverride::default();
+    if let Some(auth) = auth_method_for(&temp, warnings) {
+        ov.auth_method = Some(auth);
+    }
+    if let Some(host) = temp.hostname {
+        ov.host = Some(host);
+    }
+    if let Some(port) = temp.port {
+        ov.port = Some(port);
+    }
+    if let Some(user) = temp.user {
+        ov.username = Some(user);
+    }
+    if let Some(id) = temp.identity_file {
+        ov.identity_file = Some(id);
+    }
+    if let Some(cert) = temp.certificate_file {
+        ov.certificate_file = Some(cert);
+    }
+    if let Some(ka) = temp.server_alive_interval {
+        ov.keepalive_secs = Some(ka);
+    }
+    if let Some(ct) = temp.connect_timeout {
+        ov.ssh_connect_timeout_secs = Some(ct);
+    }
+    if let Some(fa) = temp.forward_agent {
+        ov.forward_agent = Some(fa);
+    }
+    if jump_seen {
+        if temp.proxy_jump.is_empty() {
+            ov.jump_hosts = Some(vec![JumpHostEntry::Spec {
+                spec: "none".into(),
+            }]);
+        } else {
+            ov.jump_hosts = Some(
+                temp.proxy_jump
+                    .iter()
+                    .map(|tok| JumpHostEntry::Spec {
+                        spec: parse_jump_hop(tok)
+                            .map(|h| h.to_spec())
+                            .unwrap_or_else(|| tok.clone()),
+                    })
+                    .collect(),
+            );
+        }
+    }
+    if !temp.forwards.is_empty() {
+        ov.forwards = Some(temp.forwards);
+    }
+    if !temp.unmapped_options.is_empty() {
+        ov.unmapped_ssh_options = Some(temp.unmapped_options);
+    }
+    ov
+}
+
 fn resolve(blocks: &[Block]) -> Vec<ResolvedHost> {
     let mut aliases: Vec<String> = Vec::new();
     for b in blocks.iter().filter(|b| !b.is_match) {
@@ -432,112 +1100,111 @@ fn resolve(blocks: &[Block]) -> Vec<ResolvedHost> {
                 alias: alias.clone(),
                 ..Default::default()
             };
-            let (mut jump_seen, mut identity_seen) = (false, false);
-            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            let mut set_env_seen = false;
-            for block in blocks.iter().filter(|b| block_matches(b, &alias)) {
-                for (key, args) in &block.options {
-                    let value = &args[0];
-                    let first = seen.insert(key.as_str());
-                    match key.as_str() {
-                        "ciphers"
-                        | "macs"
-                        | "kexalgorithms"
-                        | "hostkeyalgorithms"
-                        | "pubkeyacceptedalgorithms"
-                        | "pubkeyacceptedkeytypes"
-                            if first =>
-                        {
-                            let idx = match key.as_str() {
-                                "ciphers" => 0,
-                                "macs" => 1,
-                                "kexalgorithms" => 2,
-                                "hostkeyalgorithms" => 3,
-                                _ => 4,
-                            };
-                            // Spaces after commas split arguments; rejoin them.
-                            h.algorithms[idx] = Some(args.join(""));
+            let (mut jump_seen, mut identity_seen, mut set_env_seen) = (false, false, false);
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut unmapped_seen: HashSet<String> = HashSet::new();
+
+            for block in blocks {
+                if !block.is_match {
+                    if host_block_matches(block, &alias) {
+                        apply_block_options(
+                            &alias,
+                            &block.options,
+                            &mut h,
+                            &mut seen,
+                            &mut jump_seen,
+                            &mut identity_seen,
+                            &mut set_env_seen,
+                            &mut unmapped_seen,
+                        );
+                    }
+                } else {
+                    match eval_match_block(block, &alias, &h) {
+                        MatchEval::NoMatch => {}
+                        MatchEval::StaticMatch => {
+                            apply_block_options(
+                                &alias,
+                                &block.options,
+                                &mut h,
+                                &mut seen,
+                                &mut jump_seen,
+                                &mut identity_seen,
+                                &mut set_env_seen,
+                                &mut unmapped_seen,
+                            );
                         }
-                        "setenv" if !set_env_seen => {
-                            set_env_seen = true;
-                            h.set_env = Some(args.clone());
-                        }
-                        "sendenv" => h.send_env.extend(args.iter().cloned()),
-                        "certificatefile" if first => {
-                            if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
-                                h.certificate_file = Some(value.clone());
+                        MatchEval::RuntimeRule(cond, exec_cmd, notes) => {
+                            h.warnings.extend(notes);
+                            let mut rule_warnings = Vec::new();
+                            let ov = override_from_match_block(&alias, block, &mut rule_warnings);
+                            h.warnings.extend(rule_warnings);
+                            if ov != SessionOverride::default() {
+                                let name = block
+                                    .raw_criteria
+                                    .as_deref()
+                                    .map(|c| format!("Match {c}"))
+                                    .unwrap_or_else(|| "Imported Match rule".into());
+                                h.rules.push(ConditionalRule {
+                                    name,
+                                    enabled: true,
+                                    when: cond,
+                                    set: Box::new(ov),
+                                    timeout_ms: None,
+                                    warn_on_check_failure: false,
+                                    on_check_error: Default::default(),
+                                    source: Some(RuleSource {
+                                        format: "ssh_config".into(),
+                                        file: block.source_file.clone(),
+                                        line: block.source_line,
+                                        criteria: block.raw_criteria.clone(),
+                                        exec_command: exec_cmd,
+                                    }),
+                                });
                             }
                         }
-                        "serveraliveinterval" if first => match ssh_seconds(value) {
-                            Some(s) => h.server_alive_interval = Some(s),
-                            None => h
-                                .warnings
-                                .push(format!("invalid ServerAliveInterval \"{value}\"; ignored")),
-                        },
-                        "serveralivecountmax" if first => {
-                            if value != "3" {
-                                h.warnings.push(format!(
-                                    "ServerAliveCountMax {value} not imported; VaultCRT uses 3"
-                                ));
-                            }
-                        }
-                        "connecttimeout" if first => {
-                            if !value.eq_ignore_ascii_case("none") {
-                                match ssh_seconds(value) {
-                                    Some(s) => h.connect_timeout = Some(s),
-                                    None => h.warnings.push(format!(
-                                        "invalid ConnectTimeout \"{value}\"; ignored"
-                                    )),
-                                }
-                            }
-                        }
-                        "forwardagent" if first => match ssh_bool(value) {
-                            Some(b) => h.forward_agent = Some(b),
-                            None => h.warnings.push(format!(
-                                "ForwardAgent \"{value}\" not imported; only yes/no is supported"
-                            )),
-                        },
-                        "preferredauthentications" if first => {
-                            h.preferred_authentications = Some(value.clone());
-                        }
-                        "passwordauthentication" if first => {
-                            h.password_authentication = ssh_bool(value);
-                        }
-                        "hostname" if h.hostname.is_none() => {
-                            h.hostname = Some(value.replace("%h", &alias));
-                        }
-                        "port" if h.port.is_none() => {
-                            h.port = value.parse::<u16>().ok().filter(|&p| p > 0);
-                        }
-                        "user" if h.user.is_none() => h.user = Some(value.clone()),
-                        "identityfile" if !identity_seen => {
-                            identity_seen = true;
-                            if !value.eq_ignore_ascii_case("none") {
-                                h.identity_file = Some(value.clone());
-                            }
-                        }
-                        "proxyjump" if !jump_seen => {
-                            jump_seen = true;
-                            if !value.eq_ignore_ascii_case("none") {
-                                h.proxy_jump = value
-                                    .split(',')
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                                    .collect();
-                            }
-                        }
-                        "localforward" | "remoteforward" | "dynamicforward" => {
-                            if let Some(f) = forward(key, args) {
-                                h.forwards.push(f);
-                            }
-                        }
-                        _ => {}
                     }
                 }
             }
             h
         })
         .collect()
+}
+
+/// Optional import mode: extracts values shared across all imported sessions (and `Host *`)
+/// into folder defaults and clears those matching fields from the child sessions.
+fn extract_shared_defaults(_blocks: &[Block], sessions: &mut [ImportedSession]) -> SessionOverride {
+    if sessions.is_empty() {
+        return SessionOverride::default();
+    }
+    let mut defaults = SessionOverride::default();
+
+    macro_rules! hoist_if_shared {
+        ($field:ident) => {
+            if let Some(first) = sessions[0].overrides.$field.clone()
+                && sessions
+                    .iter()
+                    .all(|s| s.overrides.$field.as_ref() == Some(&first))
+            {
+                defaults.$field = Some(first);
+                for s in sessions.iter_mut() {
+                    s.overrides.$field = None;
+                }
+            }
+        };
+    }
+
+    hoist_if_shared!(username);
+    hoist_if_shared!(port);
+    hoist_if_shared!(identity_file);
+    hoist_if_shared!(certificate_file);
+    hoist_if_shared!(keepalive_secs);
+    hoist_if_shared!(ssh_connect_timeout_secs);
+    hoist_if_shared!(forward_agent);
+    hoist_if_shared!(auth_method);
+    hoist_if_shared!(allow_legacy_ssh_algorithms);
+    hoist_if_shared!(ssh_algorithms);
+    hoist_if_shared!(environment);
+    defaults
 }
 
 /// One parsed ProxyJump hop: `[user@]host[:port]`.
@@ -641,7 +1308,6 @@ fn auth_method_for(h: &ResolvedHost, warnings: &mut Vec<String>) -> Option<AuthM
             ));
             return None;
         };
-        // Key first with a password fallback is what Auto does with a key file.
         if first == AuthMethod::PublicKey && methods.contains(&AuthMethod::Password) {
             return None;
         }
@@ -661,7 +1327,6 @@ fn session_from_host(h: &ResolvedHost) -> ImportedSession {
     if let Some(u) = h.user.clone().filter(|u| !u.is_empty()) {
         o.username = Some(u);
     }
-    // The key is stored without forcing public-key login; Auto tries it first.
     o.identity_file = h.identity_file.clone();
     o.certificate_file = h.certificate_file.clone();
     o.auth_method = auth_method_for(h, &mut warnings);
@@ -739,6 +1404,12 @@ fn session_from_host(h: &ResolvedHost) -> ImportedSession {
             enable_legacy_if_listed(&algs, &mut o.allow_legacy_ssh_algorithms, &mut warnings);
             o.ssh_algorithms = Some(algs);
         }
+    }
+    if !h.rules.is_empty() {
+        o.rules = Some(h.rules.clone());
+    }
+    if !h.unmapped_options.is_empty() {
+        o.unmapped_ssh_options = Some(h.unmapped_options.clone());
     }
     let mut jump_refs = Vec::new();
     for tok in &h.proxy_jump {
@@ -1365,5 +2036,173 @@ mod ipv6_bind_round_trip_tests {
             "{binds:?}"
         );
         assert!(forwards.iter().all(|f| f.binds_loopback_only()));
+    }
+
+    #[test]
+    fn imports_static_match_blocks_with_first_value_wins() {
+        let cfg = r#"
+Host web
+    HostName web.prod.example.com
+
+Match host *.prod.example.com
+    User prod-ops
+    Port 2200
+
+Match originalhost web
+    User ignored-later-user
+    ForwardAgent yes
+
+Match user prod-ops
+    ServerAliveInterval 45
+
+Match version OpenSSH_9.* host *.prod.example.com
+    ConnectTimeout 9
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, cfg).unwrap();
+        let bundle = SshConfigImporter.import(&path).unwrap();
+        let web = bundle.sessions().into_iter().find(|s| s.name == "web").unwrap();
+        assert_eq!(web.overrides.username.as_deref(), Some("prod-ops"));
+        assert_eq!(web.overrides.port, Some(2200));
+        assert_eq!(web.overrides.forward_agent, Some(true));
+        assert_eq!(web.overrides.keepalive_secs, Some(45));
+        assert_eq!(
+            web.overrides.ssh_connect_timeout_secs,
+            Some(9),
+            "Match version criterion is ignored and block applies"
+        );
+    }
+
+    #[test]
+    fn imports_runtime_match_blocks_as_conditional_rules() {
+        let cfg = r#"
+Host db
+    HostName 10.20.0.10
+
+Match host 10.20.* localnetwork 10.8.0.0/24
+    ProxyJump none
+    User vpn-db
+
+Match originalhost db exec "test -f ~/.on-vpn"
+    Port 2222
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, cfg).unwrap();
+        let bundle = SshConfigImporter.import(&path).unwrap();
+        let db = bundle.sessions().into_iter().find(|s| s.name == "db").unwrap();
+        let rules = db.overrides.rules.as_ref().expect("runtime rules stored");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0].when,
+            RuleCondition::LocalNetwork {
+                cidrs: vec!["10.8.0.0/24".into()],
+                negate: false
+            }
+        );
+        assert_eq!(rules[0].set.username.as_deref(), Some("vpn-db"));
+        assert_eq!(
+            rules[1].when,
+            RuleCondition::Exec {
+                command: "test -f ~/.on-vpn".into(),
+                allow_exec: false,
+                negate: false
+            }
+        );
+        assert_eq!(rules[1].set.port, Some(2222));
+    }
+
+    #[test]
+    fn preserves_unmapped_options_and_remote_forward_zero() {
+        let cfg = r#"
+Host edge
+    HostName edge.example.com
+    Compression yes
+    ControlMaster auto
+    RemoteForward 0 localhost:8080
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, cfg).unwrap();
+        let bundle = SshConfigImporter.import(&path).unwrap();
+        let edge = bundle.sessions().into_iter().find(|s| s.name == "edge").unwrap();
+        let unmapped = edge.overrides.unmapped_ssh_options.as_ref().unwrap();
+        assert_eq!(unmapped.len(), 2);
+        assert_eq!(unmapped[0].key, "Compression");
+        assert_eq!(unmapped[0].value, "yes");
+        let fwds = edge.overrides.forwards.as_ref().unwrap();
+        assert_eq!(fwds.len(), 1);
+        assert_eq!(fwds[0].kind, ForwardKind::Remote);
+        assert_eq!(fwds[0].bind_port, 0);
+        assert_eq!(fwds[0].target_port, 8080);
+    }
+
+    #[test]
+    fn imports_whole_folder_and_extracts_folder_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config"),
+            "Include conf.d/*.conf\nHost *\n  User ops\n  ServerAliveInterval 30\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("conf.d")).unwrap();
+        std::fs::write(
+            dir.path().join("conf.d/a.conf"),
+            "Host a\n  HostName 10.0.0.1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("extra.conf"),
+            "Host b\n  HostName 10.0.0.2\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("id_ed25519.pub"), "ssh-ed25519 AAAA").unwrap();
+
+        let bundle = SshConfigImporter
+            .import_with_options(
+                dir.path(),
+                &SshConfigImportOptions {
+                    extract_folder_defaults: true,
+                    include_system_config: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(bundle.session_count(), 2);
+        let ImportedNode::Folder {
+            defaults, children, ..
+        } = &bundle.roots[0]
+        else {
+            panic!("expected folder root");
+        };
+        assert_eq!(defaults.username.as_deref(), Some("ops"));
+        assert_eq!(defaults.keepalive_secs, Some(30));
+        for child in children {
+            if let ImportedNode::Session(s) = child {
+                assert_eq!(s.overrides.username, None, "hoisted to folder default");
+            }
+        }
+    }
+
+    #[test]
+    fn jump_cycles_are_kept_and_flagged_in_report() {
+        let cfg = r#"
+Host a
+    HostName a.example.com
+    ProxyJump b
+
+Host b
+    HostName b.example.com
+    ProxyJump a
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, cfg).unwrap();
+        let bundle = SshConfigImporter.import(&path).unwrap();
+        let mut tree = crate::config::SessionTree::default();
+        tree.roots.clear();
+        let report = crate::import::merge_bundle(&mut tree, &bundle, None, "", crate::import::DuplicatePolicy::Skip);
+        assert_eq!(report.imported, 2);
+        assert_eq!(report.jump_cycle_sessions.len(), 2);
     }
 }

@@ -13,6 +13,7 @@ pub mod local_pty;
 pub mod logon_actions;
 pub mod mock;
 pub mod recording;
+pub mod rules;
 pub mod sftp;
 pub mod ssh;
 pub mod ssh_config;

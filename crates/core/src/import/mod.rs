@@ -56,6 +56,7 @@ fn non_loopback_warning(rule: &crate::config::PortForward) -> String {
 pub enum ImportedNode {
     Folder {
         name: String,
+        defaults: SessionOverride,
         children: Vec<ImportedNode>,
     },
     Session(Box<ImportedSession>),
@@ -196,6 +197,8 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
     /// Jump host references resolved to imported/existing sessions.
     pub resolved_jumps: usize,
+    /// Paths of imported sessions whose jump-host chain forms a cycle (kept, flagged for user).
+    pub jump_cycle_sessions: Vec<String>,
 }
 
 fn locate_children(nodes: &[SessionNode], fid: Uuid) -> Option<&[SessionNode]> {
@@ -491,9 +494,12 @@ pub fn merge_bundle(
         if let Some((_, cfg)) = tree.resolve_session(id)
             && let Err(e) = tree.resolve_jump_chain(Some(id), &cfg)
         {
+            let path = tree.node_path(id).unwrap_or_default();
+            if matches!(e, crate::config::JumpHostError::Cycle { .. }) {
+                report.jump_cycle_sessions.push(path.clone());
+            }
             report.warnings.push(format!(
-                "{}: jump host chain problem: {e}",
-                tree.node_path(id).unwrap_or_default()
+                "{path}: jump host chain problem: {e}"
             ));
         }
     }
@@ -512,7 +518,11 @@ fn merge_nodes(
 ) {
     for node in nodes {
         match node {
-            ImportedNode::Folder { name, children } => {
+            ImportedNode::Folder {
+                name,
+                defaults,
+                children,
+            } => {
                 fn any(nodes: &[ImportedNode]) -> bool {
                     nodes.iter().any(|n| match n {
                         ImportedNode::Folder { children, .. } => any(children),
@@ -523,6 +533,15 @@ fn merge_nodes(
                     continue;
                 }
                 let id = ensure_folder(tree, folder, name);
+                if *defaults != SessionOverride::default()
+                    && let Some(fid) = id
+                    && let Some(SessionNode::Folder {
+                        defaults: existing, ..
+                    }) = tree.find_node_mut(fid)
+                    && *existing == SessionOverride::default()
+                {
+                    *existing = defaults.clone();
+                }
                 merge_nodes(tree, children, id, policy, report, pending, by_path);
             }
             ImportedNode::Session(s) => {
