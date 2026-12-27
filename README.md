@@ -19,6 +19,13 @@ VaultCRT is a cross-platform, SecureCRT-style terminal client for Linux and Wind
 - **Credentials:** a pluggable `CredentialStore` trait with an OS keychain backend, and an optional OpenBao backend planned behind the same trait.
 - **Built-in MCP test harness:** a loopback-only, token-authenticated Model Context Protocol server for UI automation and testing, compiled only with the `mcp-test` feature (excluded from default and release builds).
 
+## Documentation
+
+Format references for profile import and export, kept up to date as the importers change:
+
+- [`docs/securecrt-import-definition.md`](docs/securecrt-import-definition.md): SecureCRT `Config/Sessions` `.ini` trees and XML exports, and how they map to VaultCRT sessions (**File → Import Profiles...**).
+- [`docs/ssh_config-import-definition.md`](docs/ssh_config-import-definition.md): OpenSSH `ssh_config`, and how it maps to VaultCRT sessions for import and export (**File → Import Profiles...** / **File → Export Profiles...**).
+
 ## Crate layout
 
 | Crate | Path | Purpose |
