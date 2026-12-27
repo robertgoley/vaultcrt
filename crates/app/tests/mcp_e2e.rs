@@ -244,7 +244,16 @@ fn live_gui_mcp_end_to_end() {
         assert!(names.iter().any(|n| n == t), "missing tool {t}: {names:?}");
     }
 
-    let tabs = mcp.call_term("term_list_tabs", json!({}));
+    // The MCP server reports ready before the startup tab is registered.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let tabs = loop {
+        let tabs = mcp.call_term("term_list_tabs", json!({}));
+        let empty = tabs.as_array().is_some_and(Vec::is_empty);
+        if !empty || Instant::now() >= deadline {
+            break tabs;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     let tabs = tabs.as_array().expect("tab list");
     assert_eq!(tabs.len(), 1, "{tabs:?}");
     assert_eq!(tabs[0]["title"], "Mock Terminal");
