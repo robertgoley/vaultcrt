@@ -360,6 +360,10 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
             (crate::shorthand::AlgKind::Macs, "MACs"),
             (crate::shorthand::AlgKind::Kex, "KexAlgorithms"),
             (crate::shorthand::AlgKind::HostKey, "HostKeyAlgorithms"),
+            (
+                crate::shorthand::AlgKind::Pubkey,
+                "PubkeyAcceptedAlgorithms",
+            ),
         ] {
             let list = cfg.ssh_algorithms.get(kind).trim();
             if list.is_empty() {
@@ -914,6 +918,7 @@ mod tests {
             macs: "hmac-sha2-256".into(),
             kex: "curve25519-sha256,ecdh-sha2-nistp256".into(),
             host_key: "ssh-ed25519".into(),
+            pubkey: "ssh-ed25519,rsa-sha2-256".into(),
         };
         let mut tree = SessionTree::default();
         tree.roots.clear();
@@ -932,6 +937,7 @@ mod tests {
             "    MACs hmac-sha2-256\n",
             "    KexAlgorithms curve25519-sha256,ecdh-sha2-nistp256\n",
             "    HostKeyAlgorithms ssh-ed25519\n",
+            "    PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-256\n",
             "    SetEnv \"GREETING=hello there\" LANG=C.UTF-8\n",
         ] {
             assert!(
@@ -959,6 +965,7 @@ mod tests {
         let algs = SshAlgorithms {
             ciphers: "aes128-ctr,aes256-cbc".into(),
             host_key: "ssh-rsa,ssh-ed25519".into(),
+            pubkey: "ssh-rsa,rsa-sha2-256".into(),
             ..Default::default()
         };
         let mut tree = SessionTree::default();
@@ -981,6 +988,10 @@ mod tests {
         assert!(
             out.text
                 .contains("    HostKeyAlgorithms ssh-rsa,ssh-ed25519\n")
+        );
+        assert!(
+            out.text
+                .contains("    PubkeyAcceptedAlgorithms ssh-rsa,rsa-sha2-256\n")
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config");

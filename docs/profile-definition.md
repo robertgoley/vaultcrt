@@ -231,6 +231,7 @@ Both are optional tables, omitted from `sessions.toml` when empty, and replaced 
 | `ssh_algorithms.macs` | string | `""` | Same syntax. |
 | `ssh_algorithms.kex` | string | `""` | Same syntax. Key-exchange extension markers are always kept. |
 | `ssh_algorithms.host_key` | string | `""` | Same syntax. |
+| `ssh_algorithms.pubkey` | string | `""` | Same syntax (`PubkeyAcceptedAlgorithms`). Filters and orders signature algorithms offered for public-key, certificate and SSH-agent authentication. Empty keeps VaultCRT's default behavior. |
 
 Custom lists are validated on save and again at connect; an invalid list fails the connection. A saved jump session uses its own lists, and a raw jump spec uses the destination's.
 

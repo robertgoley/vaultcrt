@@ -852,6 +852,7 @@ mod tests {
             allow_legacy_ssh_algorithms: Some(false),
             ssh_algorithms: Some(SshAlgorithms {
                 ciphers: "aes128-ctr".into(),
+                pubkey: "ssh-ed25519,rsa-sha2-256".into(),
                 ..Default::default()
             }),
             ..Default::default()
