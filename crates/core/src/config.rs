@@ -720,6 +720,15 @@ pub struct SessionConfig {
     /// Ordered Logon Actions (expect/send automation) run after the session connects.
     #[serde(default)]
     pub logon_actions: Vec<LogonAction>,
+    /// Allow legacy SSH algorithms (CBC ciphers, DSA / ssh-rsa SHA-1 host keys, SHA-1 key
+    /// exchange and MACs) for this session. Default false: modern algorithms only.
+    #[serde(default)]
+    pub allow_legacy_ssh_algorithms: bool,
+    /// Allow ProxyJump hops that have no credentials of their own to reuse this
+    /// (destination) session's credentials. Default false: each hop uses its own
+    /// credentials or prompts individually.
+    #[serde(default)]
+    pub reuse_auth_on_jump_hosts: bool,
 }
 
 impl Default for SessionConfig {
@@ -747,6 +756,8 @@ impl Default for SessionConfig {
             logging: SessionLogConfig::default(),
             highlight_set: None,
             logon_actions: Vec::new(),
+            allow_legacy_ssh_algorithms: false,
+            reuse_auth_on_jump_hosts: false,
         }
     }
 }
@@ -807,6 +818,12 @@ pub struct SessionOverride {
     /// Logon Actions override; `None` inherits from Default/folder.
     #[serde(default)]
     pub logon_actions: Option<Vec<LogonAction>>,
+    /// Legacy SSH algorithms override; None inherits from Default/folder.
+    #[serde(default)]
+    pub allow_legacy_ssh_algorithms: Option<bool>,
+    /// Reuse destination credentials on jump hosts override; None inherits.
+    #[serde(default)]
+    pub reuse_auth_on_jump_hosts: Option<bool>,
 }
 
 impl SessionOverride {
@@ -885,6 +902,12 @@ impl SessionOverride {
         }
         if let Some(ref v) = self.logon_actions {
             base.logon_actions = v.clone();
+        }
+        if let Some(v) = self.allow_legacy_ssh_algorithms {
+            base.allow_legacy_ssh_algorithms = v;
+        }
+        if let Some(v) = self.reuse_auth_on_jump_hosts {
+            base.reuse_auth_on_jump_hosts = v;
         }
         base
     }
@@ -2824,5 +2847,69 @@ allow_non_loopback = false
         let dbg = format!("{f:?}");
         assert!(!dbg.contains("hunter2-socks"), "{dbg}");
         assert!(dbg.contains("[REDACTED]"));
+    }
+}
+
+#[cfg(test)]
+mod ssh_security_option_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_and_reuse_flags_default_off_inherit_and_round_trip() {
+        assert!(!SessionConfig::default().allow_legacy_ssh_algorithms);
+        assert!(!SessionConfig::default().reuse_auth_on_jump_hosts);
+
+        let folder_id = Uuid::new_v4();
+        let inherited_id = Uuid::new_v4();
+        let override_id = Uuid::new_v4();
+        let tree = SessionTree {
+            default_session: SessionConfig::default(),
+            roots: vec![SessionNode::Folder {
+                id: folder_id,
+                name: "Legacy".into(),
+                defaults: SessionOverride {
+                    allow_legacy_ssh_algorithms: Some(true),
+                    reuse_auth_on_jump_hosts: Some(true),
+                    ..Default::default()
+                },
+                children: vec![
+                    SessionNode::Session {
+                        id: inherited_id,
+                        name: "switch".into(),
+                        overrides: SessionOverride::default(),
+                    },
+                    SessionNode::Session {
+                        id: override_id,
+                        name: "modern".into(),
+                        overrides: SessionOverride {
+                            allow_legacy_ssh_algorithms: Some(false),
+                            reuse_auth_on_jump_hosts: Some(false),
+                            ..Default::default()
+                        },
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let (_, a) = tree.resolve_session(inherited_id).unwrap();
+        assert!(a.allow_legacy_ssh_algorithms);
+        assert!(a.reuse_auth_on_jump_hosts);
+        let (_, b) = tree.resolve_session(override_id).unwrap();
+        assert!(!b.allow_legacy_ssh_algorithms);
+        assert!(!b.reuse_auth_on_jump_hosts);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.toml");
+        tree.save_to_toml(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("allow_legacy_ssh_algorithms = true"),
+            "{text}"
+        );
+        assert!(text.contains("reuse_auth_on_jump_hosts = true"), "{text}");
+        let loaded = SessionTree::load_from_toml(&path).unwrap();
+        assert_eq!(loaded, tree);
+        let (_, a) = loaded.resolve_session(inherited_id).unwrap();
+        assert!(a.allow_legacy_ssh_algorithms && a.reuse_auth_on_jump_hosts);
     }
 }

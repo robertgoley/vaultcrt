@@ -95,6 +95,11 @@ Not stored: VaultCRT does not save window size, position, or layout. `eframe` is
 
 Hidden Logon Action payloads and SOCKS5 (`-D`) authentication passwords are never written to `sessions.toml`; only their secret keys are.
 
+SSH security options (Session Properties → SSH security; inheritable `Default → folder → session`, stored as `allow_legacy_ssh_algorithms` and `reuse_auth_on_jump_hosts`):
+
+- `allow_legacy_ssh_algorithms` (default `false`): SSH connections offer only modern algorithms (AEAD/CTR ciphers, ML-KEM/Curve25519/ECDH/SHA-2 Diffie-Hellman key exchange, Ed25519/ECDSA/RSA-SHA2 host keys, SHA-2 MACs). Set `true` only for legacy switches or appliances that require CBC ciphers, DSA (`ssh-dss`), `ssh-rsa` (SHA-1), SHA-1 key exchange, or HMAC-SHA1. A session-referenced jump host uses its own setting.
+- `reuse_auth_on_jump_hosts` (default `false`): each ProxyJump hop authenticates with its own credentials (a saved jump session's own stored password, key, or SSH agent; a raw `user@host` hop's `~/.ssh/config` `IdentityFile` or SSH agent). A hop with no saved or working credentials asks for them in a prompt labeled with the hop order (for example `Jump hop 1/2: user@bastion:22`), then the destination is asked last if its password or key passphrase is not saved. The destination's password is never sent to a jump host unless this option is `true`, which is intended only for same-environment AD/LDAP setups where the bastion and target share a login.
+
 ### Session log template tokens
 
 Log path templates are set per session, folder, or `Default` (Session Properties) and support SecureCRT-style tokens. A leading `~/` is expanded to the home directory. `%H` and `%S` are sanitized: `/ \ : * ? " < > |` and control characters are replaced with `_`, and an empty result becomes `session`.

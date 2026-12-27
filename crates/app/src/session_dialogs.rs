@@ -61,6 +61,10 @@ pub struct SessionForm {
     pub logon_inherit: bool,
     /// Logon Actions edited for this session (used when `logon_inherit` is false).
     pub logon_actions: Vec<vaultcrt_core::config::LogonAction>,
+    /// Allow legacy SSH algorithms (None = inherit).
+    pub allow_legacy_ssh_algorithms: Option<bool>,
+    /// Reuse destination credentials on jump hosts (None = inherit).
+    pub reuse_auth_on_jump_hosts: Option<bool>,
 }
 
 /// Editable row of the session dialog's Port Forwarding list (ports kept as text while typing).
@@ -329,6 +333,8 @@ impl Default for SessionForm {
             color_scheme: None,
             logon_inherit: true,
             logon_actions: Vec::new(),
+            allow_legacy_ssh_algorithms: None,
+            reuse_auth_on_jump_hosts: None,
         }
     }
 }
@@ -387,6 +393,8 @@ impl SessionForm {
             color_scheme: o.color_scheme.clone(),
             logon_inherit: o.logon_actions.is_none(),
             logon_actions: o.logon_actions.clone().unwrap_or_default(),
+            allow_legacy_ssh_algorithms: o.allow_legacy_ssh_algorithms,
+            reuse_auth_on_jump_hosts: o.reuse_auth_on_jump_hosts,
         }
     }
 
@@ -477,6 +485,8 @@ impl SessionForm {
         } else {
             Some(self.logon_actions.clone())
         };
+        o.allow_legacy_ssh_algorithms = self.allow_legacy_ssh_algorithms;
+        o.reuse_auth_on_jump_hosts = self.reuse_auth_on_jump_hosts;
         Ok((name, o))
     }
 }
@@ -842,6 +852,36 @@ fn session_form_ui(
                 tristate_bool(ui, "sf_log_auto", "Auto-start", &mut form.log_auto_start);
                 tristate_bool(ui, "sf_log_append", "Append", &mut form.log_append);
                 tristate_bool(ui, "sf_log_ts", "Timestamps", &mut form.log_timestamp_lines);
+            });
+            ui.end_row();
+            ui.label("SSH security:");
+            ui.vertical(|ui| {
+                tristate_bool(
+                    ui,
+                    "sf_legacy_ssh",
+                    "Allow legacy SSH algorithms",
+                    &mut form.allow_legacy_ssh_algorithms,
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Off by default. Turn on only for legacy switches/appliances that need CBC ciphers, DSA, or SHA-1.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                tristate_bool(
+                    ui,
+                    "sf_reuse_jump",
+                    "Reuse destination credentials on jump hosts",
+                    &mut form.reuse_auth_on_jump_hosts,
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Off by default: each jump host uses its own credentials or asks. Turn on only for same-environment AD/LDAP setups.",
+                    )
+                    .small()
+                    .weak(),
+                );
             });
             ui.end_row();
         });

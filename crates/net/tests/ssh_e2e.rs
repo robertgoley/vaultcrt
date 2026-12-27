@@ -520,7 +520,7 @@ fn base_params(
         host: "127.0.0.1".into(),
         port: addr.port(),
         username: TEST_USER.into(),
-        auth: SshAuth::Password(TEST_PASS.into()),
+        auth: SshAuth::Password(TEST_PASS.to_string().into()),
         term_env: "xterm-256color".into(),
         cols: 80,
         rows: 24,
@@ -530,6 +530,11 @@ fn base_params(
         user_known_hosts: None,
         host_key_prompt: prompt,
         jump_hops: Vec::new(),
+        allow_legacy_ssh_algorithms: false,
+        reuse_auth_on_jump_hosts: false,
+        hop_auth_prompt: None,
+        destination_auth_prompt: false,
+        session_name: None,
     }
 }
 
@@ -791,4 +796,218 @@ async fn live_local_remote_and_dynamic_socks5_forwarding() {
     let _ = client.disconnect().await;
     server_task.abort();
     echo_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// F-06: per-hop ProxyJump authentication
+// ---------------------------------------------------------------------------
+
+type SeenPasswords = Arc<Mutex<Vec<String>>>;
+
+#[derive(Clone)]
+struct PwHandler {
+    password: String,
+    seen: SeenPasswords,
+}
+
+impl server::Handler for PwHandler {
+    type Error = anyhow::Error;
+
+    async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.seen.lock().push(password.to_string());
+        if password == self.password {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::reject())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let target = format!("{host_to_connect}:{port_to_connect}");
+        if let Ok(mut upstream) = TcpStream::connect(&target).await {
+            reply.accept().await;
+            tokio::spawn(async move {
+                let mut stream = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+            });
+        }
+        Ok(())
+    }
+}
+
+struct PwServer {
+    password: String,
+    seen: SeenPasswords,
+}
+
+impl server::Server for PwServer {
+    type Handler = PwHandler;
+    fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+        PwHandler {
+            password: self.password.clone(),
+            seen: self.seen.clone(),
+        }
+    }
+}
+
+async fn start_pw_server(password: &str) -> (SocketAddr, SeenPasswords) {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    let mut cfg = server::Config::default();
+    cfg.keys.push(key);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: SeenPasswords = Arc::new(Mutex::new(Vec::new()));
+    let mut srv = PwServer {
+        password: password.to_string(),
+        seen: seen.clone(),
+    };
+    tokio::spawn(async move {
+        let _ = srv.run_on_socket(Arc::new(cfg), &listener).await;
+    });
+    (addr, seen)
+}
+
+fn jump_to(addr: SocketAddr) -> vaultcrt_net::ssh_config::JumpHop {
+    vaultcrt_net::ssh_config::JumpHop::new(
+        "127.0.0.1".into(),
+        addr.port(),
+        Some(TEST_USER.into()),
+        None,
+    )
+}
+
+fn hop_prompt<F>(f: F) -> vaultcrt_net::ssh::session::HopAuthPrompt
+where
+    F: Fn(vaultcrt_net::ssh::session::HopAuthChallenge) -> Option<String> + Send + Sync + 'static,
+{
+    Arc::new(move |c| {
+        let answer = f(c);
+        Box::pin(async move { answer.map(|s| s.into()) })
+    })
+}
+
+#[tokio::test]
+async fn jump_hop_without_own_auth_never_gets_destination_password_by_default() {
+    let (hop, hop_seen) = start_pw_server("hop-only-pass").await;
+    let (dest, _) = start_pw_server(TEST_PASS).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = base_params(dest, dir.path().join("known_hosts"), None);
+    params.jump_hops = vec![jump_to(hop)];
+    assert!(!params.reuse_auth_on_jump_hosts);
+    let err = SshClient::connect(&params).await.err().expect("must fail");
+    assert!(format!("{err:#}").contains("jump hop 1/2"), "{err:#}");
+    let seen = hop_seen.lock().clone();
+    assert!(
+        !seen.iter().any(|p| p == TEST_PASS),
+        "destination password was sent to the jump host: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_referenced_jump_hop_uses_its_own_credentials() {
+    let (hop, hop_seen) = start_pw_server("hop-own-pass").await;
+    let (dest, _) = start_pw_server(TEST_PASS).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = base_params(dest, dir.path().join("known_hosts"), None);
+    let mut h = jump_to(hop);
+    h.auth = Some(SshAuth::Password("hop-own-pass".to_string().into()));
+    h.session_name = Some("bastion".into());
+    params.jump_hops = vec![h];
+    SshClient::connect(&params)
+        .await
+        .expect("own hop credentials should authenticate");
+    assert_eq!(hop_seen.lock().clone(), vec!["hop-own-pass".to_string()]);
+}
+
+#[tokio::test]
+async fn hop_auth_prompt_runs_in_hop_order_then_destination() {
+    use vaultcrt_net::ssh::session::HopAuthChallenge;
+    let (hop1, _) = start_pw_server("hop1-pass").await;
+    let (hop2, _) = start_pw_server("hop2-pass").await;
+    let (dest, _) = start_pw_server(TEST_PASS).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = base_params(dest, dir.path().join("known_hosts"), None);
+    params.jump_hops = vec![jump_to(hop1), jump_to(hop2)];
+    params.auth = SshAuth::None;
+    params.destination_auth_prompt = true;
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    params.hop_auth_prompt = Some(hop_prompt(move |c: HopAuthChallenge| {
+        log2.lock().push(c.label());
+        if c.is_destination {
+            Some(TEST_PASS.to_string())
+        } else if c.index == 1 {
+            Some("hop1-pass".to_string())
+        } else {
+            Some("hop2-pass".to_string())
+        }
+    }));
+    SshClient::connect(&params)
+        .await
+        .expect("prompted hops should connect");
+    assert_eq!(
+        log.lock().clone(),
+        vec![
+            "Jump hop 1/3".to_string(),
+            "Jump hop 2/3".to_string(),
+            "Destination 3/3".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn hop_auth_prompt_cancel_aborts_cleanly() {
+    let (hop1, _) = start_pw_server("hop1-pass").await;
+    let (hop2, hop2_seen) = start_pw_server("hop2-pass").await;
+    let (dest, dest_seen) = start_pw_server(TEST_PASS).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = base_params(dest, dir.path().join("known_hosts"), None);
+    params.jump_hops = vec![jump_to(hop1), jump_to(hop2)];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls2 = calls.clone();
+    params.hop_auth_prompt = Some(hop_prompt(move |c| {
+        calls2.fetch_add(1, Ordering::SeqCst);
+        if c.index == 1 {
+            Some("hop1-pass".to_string())
+        } else {
+            None
+        }
+    }));
+    let err = SshClient::connect(&params)
+        .await
+        .err()
+        .expect("cancel must fail");
+    assert!(format!("{err:#}").contains("cancelled by user"), "{err:#}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(hop2_seen.lock().is_empty());
+    assert!(dest_seen.lock().is_empty());
+}
+
+#[tokio::test]
+async fn reuse_auth_on_jump_hosts_allows_destination_credentials() {
+    let (hop, hop_seen) = start_pw_server(TEST_PASS).await;
+    let (dest, _) = start_pw_server(TEST_PASS).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = base_params(dest, dir.path().join("known_hosts"), None);
+    params.jump_hops = vec![jump_to(hop)];
+    params.reuse_auth_on_jump_hosts = true;
+    SshClient::connect(&params)
+        .await
+        .expect("reuse opt-in should authenticate the hop with destination credentials");
+    assert_eq!(hop_seen.lock().clone(), vec![TEST_PASS.to_string()]);
 }

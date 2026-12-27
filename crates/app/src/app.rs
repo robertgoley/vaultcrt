@@ -64,7 +64,7 @@ use crate::find_bar::FindBarState;
 use crate::fonts::{BUILTIN_FONT_LABEL, FontManager};
 use crate::forwarding_manager::{ForwardAction, ForwardState, ForwardingManagerState};
 use crate::host_key_dialog::{
-    PendingCredential, PendingHostKey, PromptKind, show_credential_modal, show_host_key_modal,
+    PendingHopAuth, PendingHostKey, show_hop_auth_modal, show_host_key_modal,
 };
 use crate::quick_connect::{ConnectRequest, QuickConnectState};
 use crate::session_dialogs::{DialogOutcome, SessionDialog, SessionForm, show_dialog};
@@ -115,6 +115,16 @@ pub struct ConnectSpec {
     pub resolved_jumps: Vec<ResolvedJumpStep>,
     pub password: Option<String>,
     pub passphrase: Option<String>,
+    /// Saved credentials of session-referenced jump hosts, keyed by jump session id.
+    pub jump_session_auth: std::collections::HashMap<Uuid, JumpSessionAuth>,
+}
+
+/// What a session-referenced jump host authenticates with: its own saved settings.
+#[derive(Clone, Debug, Default)]
+pub struct JumpSessionAuth {
+    /// The jump session's own credentials, or None when it has none saved (prompt).
+    pub auth: Option<SshAuth>,
+    pub allow_legacy_ssh_algorithms: bool,
 }
 
 enum ConnEvent {
@@ -123,9 +133,9 @@ enum ConnEvent {
         challenge: HostKeyChallenge,
         reply: std::sync::mpsc::Sender<HostKeyDecision>,
     },
-    NeedCredential {
+    HopAuth {
         tab_id: Uuid,
-        kind: PromptKind,
+        challenge: vaultcrt_net::ssh::session::HopAuthChallenge,
         reply: oneshot::Sender<Option<String>>,
     },
     Connected {
@@ -260,7 +270,7 @@ pub struct VaultCRTApp {
     events_tx: Sender<ConnEvent>,
     events_rx: Receiver<ConnEvent>,
     host_key_queue: VecDeque<PendingHostKey>,
-    credential_queue: VecDeque<PendingCredential>,
+    hop_auth_queue: VecDeque<PendingHopAuth>,
     close_confirm: crate::close_confirm::CloseConfirmState,
 }
 
@@ -414,7 +424,7 @@ impl VaultCRTApp {
             events_tx,
             events_rx,
             host_key_queue: VecDeque::new(),
-            credential_queue: VecDeque::new(),
+            hop_auth_queue: VecDeque::new(),
             close_confirm: crate::close_confirm::CloseConfirmState::default(),
         };
 
@@ -1188,12 +1198,15 @@ impl VaultCRTApp {
                 password = self.credentials.get(key).ok().flatten();
             }
         }
+        let jump_session_auth =
+            resolve_jump_session_auth(&self.tree, self.credentials.as_ref(), &resolved_jumps);
         let tab_id = self.start_connection(ConnectSpec {
             title: name,
             cfg,
             resolved_jumps,
             password,
             passphrase: None,
+            jump_session_auth,
         });
         if let Some(id) = tab_id
             && let Some(tab) = self.tabs.get_mut(&id)
@@ -1261,12 +1274,15 @@ impl VaultCRTApp {
         }
 
         let resolved_jumps = self.tree.resolve_jump_chain(None, &cfg).unwrap_or_default();
+        let jump_session_auth =
+            resolve_jump_session_auth(&self.tree, self.credentials.as_ref(), &resolved_jumps);
         self.start_connection(ConnectSpec {
             title,
             cfg,
             resolved_jumps,
             password,
             passphrase: req.passphrase,
+            jump_session_auth,
         });
     }
 
@@ -1285,20 +1301,14 @@ impl VaultCRTApp {
                         reply,
                     });
                 }
-                ConnEvent::NeedCredential {
+                ConnEvent::HopAuth {
                     tab_id,
-                    kind,
+                    challenge,
                     reply,
                 } => {
-                    let title = self
-                        .tabs
-                        .get(&tab_id)
-                        .map(|t| t.title.clone())
-                        .unwrap_or_default();
-                    self.credential_queue.push_back(PendingCredential {
+                    self.hop_auth_queue.push_back(PendingHopAuth {
                         tab_id,
-                        title,
-                        kind,
+                        challenge,
                         input: String::new(),
                         reply,
                     });
@@ -1437,14 +1447,14 @@ impl VaultCRTApp {
             }
             return;
         }
-        if let Some(pending) = self.credential_queue.front_mut()
-            && let Some(answer) = show_credential_modal(ctx, pending)
-            && let Some(p) = self.credential_queue.pop_front()
+        if let Some(pending) = self.hop_auth_queue.front_mut()
+            && let Some(answer) = show_hop_auth_modal(ctx, pending)
+            && let Some(p) = self.hop_auth_queue.pop_front()
         {
             let _ = p.reply.send(answer);
         }
         if self.host_key_queue.is_empty()
-            && self.credential_queue.is_empty()
+            && self.hop_auth_queue.is_empty()
             && let Some(req) = self.quick_connect.show(ctx, &self.tree, self.allow_mock)
         {
             self.handle_quick_connect(req);
@@ -2853,23 +2863,57 @@ fn write_tab_status(tabs: &HashMap<Uuid, SessionTab>, id: Uuid, text: &str) {
     }
 }
 
-async fn ask_credential(
-    tab_id: Uuid,
-    kind: PromptKind,
-    tx: &Sender<ConnEvent>,
-    ctx: &egui::Context,
-) -> anyhow::Result<String> {
-    let (reply, rx) = oneshot::channel();
-    let _ = tx.send(ConnEvent::NeedCredential {
-        tab_id,
-        kind,
-        reply,
-    });
-    ctx.request_repaint();
-    match rx.await {
-        Ok(Some(secret)) => Ok(secret),
-        _ => anyhow::bail!("cancelled by user"),
+/// Resolves the saved credentials of every session-referenced jump host in steps.
+fn resolve_jump_session_auth(
+    tree: &SessionTree,
+    credentials: &dyn CredentialStore,
+    steps: &[ResolvedJumpStep],
+) -> std::collections::HashMap<Uuid, JumpSessionAuth> {
+    use vaultcrt_core::traits::AuthMethod;
+    let mut out = std::collections::HashMap::new();
+    for step in steps {
+        let ResolvedJumpStep::SessionHop { session_id, .. } = step else {
+            continue;
+        };
+        let Some((_, hop_cfg)) = tree.resolve_session(*session_id) else {
+            continue;
+        };
+        let stored = hop_cfg
+            .credential_ref
+            .as_deref()
+            .filter(|r| !r.starts_with("openbao://"))
+            .and_then(|r| {
+                credentials
+                    .get(r.strip_prefix("local://").unwrap_or(r))
+                    .ok()
+                    .flatten()
+            })
+            .filter(|p| !p.is_empty());
+        let auth = match hop_cfg.auth_method {
+            AuthMethod::PublicKey => hop_cfg
+                .identity_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(|p| SshAuth::KeyFile {
+                    path: vaultcrt_net::ssh::expand_tilde_pub(p),
+                    passphrase: None,
+                }),
+            AuthMethod::Agent => Some(SshAuth::Agent),
+            AuthMethod::Password | AuthMethod::Auto | AuthMethod::KeyboardInteractive => {
+                stored.map(|pw| SshAuth::Password(Zeroizing::new(pw)))
+            }
+            AuthMethod::KerberosGssapi | AuthMethod::Pkcs11 => None,
+        };
+        out.insert(
+            *session_id,
+            JumpSessionAuth {
+                auth,
+                allow_legacy_ssh_algorithms: hop_cfg.allow_legacy_ssh_algorithms,
+            },
+        );
     }
+    out
 }
 
 async fn connect_in_background(
@@ -2900,6 +2944,9 @@ async fn connect_in_background(
         }
         ProtocolKind::Ssh2 => {
             use vaultcrt_core::traits::AuthMethod;
+            // Secrets that are not known yet are asked for by the SSH task in connection
+            // order (jump hops first, then the destination) through hop_auth_prompt.
+            let mut destination_auth_prompt = false;
             let auth = match cfg.auth_method {
                 AuthMethod::PublicKey => {
                     let path = cfg
@@ -2907,23 +2954,27 @@ async fn connect_in_background(
                         .clone()
                         .ok_or_else(|| anyhow::anyhow!("no key file configured"))?;
                     let path = vaultcrt_net::ssh::expand_tilde_pub(&path);
-                    let mut passphrase = spec.passphrase.clone();
+                    let passphrase = spec.passphrase.clone();
                     if passphrase.is_none()
                         && let Ok(text) = vaultcrt_net::ssh::keys::read_key_file(&path)
                         && vaultcrt_net::ssh::keys::is_encrypted(&text)
                     {
-                        passphrase =
-                            Some(ask_credential(tab_id, PromptKind::KeyPassphrase, tx, ctx).await?);
+                        destination_auth_prompt = true;
                     }
-                    SshAuth::KeyFile { path, passphrase }
+                    SshAuth::KeyFile {
+                        path,
+                        passphrase: passphrase.map(Zeroizing::new),
+                    }
                 }
                 AuthMethod::Agent => SshAuth::Agent,
                 AuthMethod::Password | AuthMethod::Auto | AuthMethod::KeyboardInteractive => {
-                    let pw = match spec.password.clone() {
-                        Some(p) => p,
-                        None => ask_credential(tab_id, PromptKind::Password, tx, ctx).await?,
-                    };
-                    SshAuth::Password(pw)
+                    match spec.password.clone() {
+                        Some(p) => SshAuth::Password(Zeroizing::new(p)),
+                        None => {
+                            destination_auth_prompt = true;
+                            SshAuth::None
+                        }
+                    }
                 }
                 AuthMethod::KerberosGssapi | AuthMethod::Pkcs11 => {
                     anyhow::bail!(
@@ -2954,6 +3005,25 @@ async fn connect_in_background(
                 })
             });
 
+            let hop_tx = tx.clone();
+            let hop_ctx = ctx.clone();
+            let hop_prompt: vaultcrt_net::ssh::session::HopAuthPrompt = Arc::new(
+                move |challenge: vaultcrt_net::ssh::session::HopAuthChallenge| {
+                    let hop_tx = hop_tx.clone();
+                    let hop_ctx = hop_ctx.clone();
+                    Box::pin(async move {
+                        let (reply, rx) = oneshot::channel();
+                        let _ = hop_tx.send(ConnEvent::HopAuth {
+                            tab_id,
+                            challenge,
+                            reply,
+                        });
+                        hop_ctx.request_repaint();
+                        rx.await.ok().flatten().map(Zeroizing::new)
+                    })
+                },
+            );
+
             let home = vaultcrt_net::ssh::home_dir_pub();
             let user_known_hosts = home.join(".ssh/known_hosts");
             let ssh_cfg_hosts =
@@ -2969,12 +3039,14 @@ async fn connect_in_background(
                 for step in &spec.resolved_jumps {
                     match step {
                         ResolvedJumpStep::SessionHop {
+                            session_id,
+                            label,
                             host,
                             port,
                             username,
                             identity_file,
-                            ..
                         } => {
+                            let own = spec.jump_session_auth.get(session_id);
                             hops.push(vaultcrt_net::ssh_config::JumpHop {
                                 host: host.clone(),
                                 port: *port,
@@ -2982,6 +3054,12 @@ async fn connect_in_background(
                                 identity_file: identity_file
                                     .as_deref()
                                     .map(vaultcrt_net::ssh::expand_tilde_pub),
+                                // The jump session's own saved credentials; never the
+                                // destination's (unless reuse is explicitly enabled).
+                                auth: own.and_then(|o| o.auth.clone()),
+                                session_name: Some(label.clone()),
+                                allow_legacy_ssh_algorithms: own
+                                    .map(|o| o.allow_legacy_ssh_algorithms),
                             });
                         }
                         ResolvedJumpStep::RawSpec(raw) => {
@@ -3013,6 +3091,11 @@ async fn connect_in_background(
                 user_known_hosts: Some(user_known_hosts),
                 host_key_prompt: Some(prompt),
                 jump_hops,
+                allow_legacy_ssh_algorithms: cfg.allow_legacy_ssh_algorithms,
+                reuse_auth_on_jump_hosts: cfg.reuse_auth_on_jump_hosts,
+                hop_auth_prompt: Some(hop_prompt),
+                destination_auth_prompt,
+                session_name: Some(spec.title.clone()),
             };
             let client = SshClient::connect(&params).await?;
             let shell = client

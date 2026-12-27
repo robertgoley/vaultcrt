@@ -370,10 +370,8 @@ impl EncryptedFileCredentialStore {
             let raw = std::fs::read_to_string(&path)?;
             let blob: EncryptedBlob = serde_json::from_str(&raw)
                 .map_err(|e| CoreError::Storage(format!("parse vault blob: {e}")))?;
-            let plain = Zeroizing::new(
-                crypto::decrypt(&passphrase, &blob)
-                    .map_err(|e| CoreError::Storage(e.to_string()))?,
-            );
+            let plain = crypto::decrypt(&passphrase, &blob)
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
             let parsed: BTreeMap<String, String> = serde_json::from_slice(&plain)
                 .map_err(|e| CoreError::Storage(format!("parse vault map: {e}")))?;
             parsed

@@ -92,7 +92,8 @@ fn damaged() -> anyhow::Error {
     anyhow!("The encrypted credentials in the file are damaged.")
 }
 
-pub fn decrypt(passphrase: &str, blob: &EncryptedBlob) -> Result<Vec<u8>> {
+/// Decrypts `blob`, returning the plaintext in a buffer that is zeroized when dropped.
+pub fn decrypt(passphrase: &str, blob: &EncryptedBlob) -> Result<Zeroizing<Vec<u8>>> {
     if blob.kdf != KDF_ARGON2ID || blob.cipher != CIPHER_XCHACHA {
         bail!("Unsupported encryption ({} / {}).", blob.kdf, blob.cipher);
     }
@@ -114,6 +115,7 @@ pub fn decrypt(passphrase: &str, blob: &EncryptedBlob) -> Result<Vec<u8>> {
     let key = derive_key(passphrase, &salt, blob.m_cost, blob.t_cost, blob.p_cost)?;
     XChaCha20Poly1305::new((&*key).into())
         .decrypt(&XNonce::from(nonce), ciphertext.as_slice())
+        .map(Zeroizing::new)
         .map_err(|_| anyhow!("Wrong passphrase, or the file has been modified."))
 }
 
@@ -124,7 +126,7 @@ mod tests {
     #[test]
     fn encrypt_decrypt_and_tamper() {
         let blob = encrypt_with("pass", b"secret data", (1024, 1, 1)).unwrap();
-        assert_eq!(decrypt("pass", &blob).unwrap(), b"secret data");
+        assert_eq!(decrypt("pass", &blob).unwrap().as_slice(), b"secret data");
         assert!(decrypt("nope", &blob).is_err());
         let mut bad = blob.clone();
         let mut ct = B64.decode(&bad.ciphertext).unwrap();

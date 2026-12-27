@@ -1,4 +1,4 @@
-//! Host-key TOFU verification modal and credential prompt modal.
+//! Host-key TOFU verification modal and per-hop credential prompt modal.
 
 use eframe::egui::{self, Color32, RichText};
 use vaultcrt_net::ssh::session::{HostKeyChallenge, HostKeyDecision, HostKeyIssue};
@@ -86,35 +86,46 @@ pub fn show_host_key_modal(
     decision
 }
 
-/// What secret a credential prompt asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PromptKind {
-    Password,
-    KeyPassphrase,
-}
-
-/// A connection paused until the user supplies a password / key passphrase.
-pub struct PendingCredential {
+/// A jump hop (or destination) paused until the user supplies its password / passphrase.
+pub struct PendingHopAuth {
     pub tab_id: uuid::Uuid,
-    pub title: String,
-    pub kind: PromptKind,
+    pub challenge: vaultcrt_net::ssh::session::HopAuthChallenge,
     pub input: String,
     pub reply: tokio::sync::oneshot::Sender<Option<String>>,
 }
 
-/// Draws the credential prompt. Returns Some(Some(secret)) on OK, Some(None) on cancel.
-pub fn show_credential_modal(
+/// Draws the per-hop credential prompt. Returns Some(Some(secret)) on OK, Some(None) on cancel.
+pub fn show_hop_auth_modal(
     ctx: &egui::Context,
-    pending: &mut PendingCredential,
+    pending: &mut PendingHopAuth,
 ) -> Option<Option<String>> {
+    use vaultcrt_net::ssh::session::HopAuthKind;
+    let c = &pending.challenge;
     let mut result = None;
-    let label = match pending.kind {
-        PromptKind::Password => "Password",
-        PromptKind::KeyPassphrase => "Key passphrase",
+    let label = match c.kind {
+        HopAuthKind::Password => "Password",
+        HopAuthKind::Passphrase => "Key passphrase",
     };
-    let resp = egui::Modal::new(egui::Id::NULL.with("credential_prompt")).show(ctx, |ui| {
-        ui.set_width(380.0);
-        ui.heading(format!("{label} for {}", pending.title));
+    let resp = egui::Modal::new(egui::Id::NULL.with("hop_auth_prompt")).show(ctx, |ui| {
+        ui.set_width(400.0);
+        ui.heading(c.label());
+        let target = format!("{}@{}:{}", c.username, c.host, c.port);
+        match &c.session_name {
+            Some(name) => ui.label(format!("{target}  (session: {name})")),
+            None => ui.label(target),
+        };
+        if c.is_destination {
+            ui.label("Enter the credentials for the destination session.");
+        } else {
+            ui.label("This jump host has no saved credentials of its own.");
+        }
+        if c.retry {
+            ui.colored_label(
+                Color32::from_rgb(220, 90, 90),
+                "Authentication failed. Try again.",
+            );
+        }
+        ui.label(label);
         let edit = ui.add(
             egui::TextEdit::singleline(&mut pending.input)
                 .password(true)
@@ -133,6 +144,10 @@ pub fn show_credential_modal(
     });
     if resp.should_close() && result.is_none() {
         result = Some(None);
+    }
+    if result.is_some() {
+        use zeroize::Zeroize;
+        pending.input.zeroize();
     }
     result
 }

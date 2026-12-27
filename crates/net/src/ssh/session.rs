@@ -18,6 +18,7 @@ use russh::{ChannelMsg, Disconnect};
 use russh_sftp::client::SftpSession;
 use tokio::sync::mpsc;
 use vaultcrt_core::traits::{CoreError, CoreResult, ProtocolKind, Transport};
+use zeroize::Zeroizing;
 
 use crate::OutputSink;
 use crate::ssh::keys;
@@ -120,16 +121,86 @@ pub type HostKeyFuture = Pin<Box<dyn Future<Output = HostKeyDecision> + Send>>;
 pub type HostKeyPrompt = Arc<dyn Fn(HostKeyChallenge) -> HostKeyFuture + Send + Sync>;
 
 /// Authentication credentials supplied when opening an SSH session.
-#[derive(Clone, Debug)]
+///
+/// Passwords and key passphrases are held in zeroizing buffers and never printed by
+/// the Debug implementation.
+#[derive(Clone, PartialEq)]
 pub enum SshAuth {
-    Password(String),
+    Password(Zeroizing<String>),
     KeyFile {
         path: PathBuf,
-        passphrase: Option<String>,
+        passphrase: Option<Zeroizing<String>>,
     },
     /// Keys held by the SSH agent (SSH_AUTH_SOCK on Unix, OpenSSH named pipe / Pageant on Windows).
     Agent,
     None,
+}
+
+impl std::fmt::Debug for SshAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SshAuth::Password(_) => f.debug_tuple("Password").field(&"<redacted>").finish(),
+            SshAuth::KeyFile { path, passphrase } => f
+                .debug_struct("KeyFile")
+                .field("path", path)
+                .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            SshAuth::Agent => f.write_str("Agent"),
+            SshAuth::None => f.write_str("None"),
+        }
+    }
+}
+
+/// SSH algorithms offered during negotiation.
+///
+/// With allow_legacy false (the default) only modern algorithms are offered: AEAD and CTR
+/// ciphers, ML-KEM / Curve25519 / ECDH / SHA-2 Diffie-Hellman key exchange, Ed25519 / ECDSA /
+/// RSA-SHA2 host keys, and SHA-2 MACs. With allow_legacy true the legacy CBC ciphers,
+/// ssh-dss, ssh-rsa (SHA-1), SHA-1 key exchanges and HMAC-SHA1 are appended after the
+/// modern ones, so legacy switches and appliances stay reachable when opted in.
+pub fn preferred_algorithms(allow_legacy: bool) -> russh::Preferred {
+    use std::borrow::Cow;
+
+    let base = russh::Preferred::DEFAULT;
+    let mut kex: Vec<russh::kex::Name> = Vec::new();
+    for name in base.kex.iter() {
+        kex.push(*name);
+        // Offer NIST ECDH right after the Curve25519 variants.
+        if *name == russh::kex::CURVE25519_PRE_RFC_8731 {
+            kex.push(russh::kex::ECDH_SHA2_NISTP256);
+            kex.push(russh::kex::ECDH_SHA2_NISTP384);
+            kex.push(russh::kex::ECDH_SHA2_NISTP521);
+        }
+    }
+    let mut key: Vec<russh::keys::Algorithm> = base
+        .key
+        .iter()
+        .filter(|a| !matches!(a, russh::keys::Algorithm::Rsa { hash: None }))
+        .cloned()
+        .collect();
+    let mut cipher: Vec<russh::cipher::Name> = base.cipher.to_vec();
+    let mut mac: Vec<russh::mac::Name> = base.mac.to_vec();
+
+    if allow_legacy {
+        key.push(russh::keys::Algorithm::Rsa { hash: None });
+        key.push(russh::keys::Algorithm::Dsa);
+        cipher.push(russh::cipher::AES_256_CBC);
+        cipher.push(russh::cipher::AES_192_CBC);
+        cipher.push(russh::cipher::AES_128_CBC);
+        kex.push(russh::kex::DH_GEX_SHA1);
+        kex.push(russh::kex::DH_G14_SHA1);
+        kex.push(russh::kex::DH_G1_SHA1);
+        mac.push(russh::mac::HMAC_SHA1_ETM);
+        mac.push(russh::mac::HMAC_SHA1);
+    }
+
+    russh::Preferred {
+        kex: Cow::Owned(kex),
+        key: Cow::Owned(key),
+        cipher: Cow::Owned(cipher),
+        mac: Cow::Owned(mac),
+        ..base
+    }
 }
 
 /// Parameters for connecting an SSH2 session.
@@ -152,6 +223,19 @@ pub struct SshConnectParams {
     pub host_key_prompt: Option<HostKeyPrompt>,
     /// Optional ProxyJump hops (`-J`) to tunnel through before reaching `host:port`.
     pub jump_hops: Vec<crate::ssh_config::JumpHop>,
+    /// Offer legacy SSH algorithms (CBC, DSA, SHA-1) to the destination. Default false.
+    pub allow_legacy_ssh_algorithms: bool,
+    /// Allow jump hops without credentials of their own to reuse the destination's
+    /// credentials. Default false.
+    pub reuse_auth_on_jump_hosts: bool,
+    /// Interactive credential prompt for jump hops (and a destination whose password or
+    /// passphrase is not known yet). Asked in connection order.
+    pub hop_auth_prompt: Option<HopAuthPrompt>,
+    /// The destination password / key passphrase is not known yet: ask hop_auth_prompt
+    /// for it after every jump hop has authenticated.
+    pub destination_auth_prompt: bool,
+    /// Label of the destination session, shown in prompts.
+    pub session_name: Option<String>,
 }
 
 impl SshConnectParams {
@@ -443,14 +527,14 @@ async fn authenticate_handle(
 ) -> Result<()> {
     let authed = match auth {
         SshAuth::Password(pw) => handle
-            .authenticate_password(username, pw)
+            .authenticate_password(username, pw.as_str())
             .await
             .context("SSH password auth")?
             .success(),
         SshAuth::KeyFile { path, passphrase } => {
             let raw = keys::read_key_file(path)
                 .map_err(|e| anyhow!("read key {}: {e}", path.display()))?;
-            let key = keys::decode_key(&raw, passphrase.as_deref())
+            let key = keys::decode_key(&raw, passphrase.as_deref().map(|p| p.as_str()))
                 .map_err(|e| anyhow!("decode key {}: {e}", path.display()))?;
             let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
             let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
@@ -473,17 +557,285 @@ async fn authenticate_handle(
     Ok(())
 }
 
+/// What secret a hop credential prompt asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HopAuthKind {
+    Password,
+    Passphrase,
+}
+
+/// A credential request for one hop, raised in connection order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HopAuthChallenge {
+    /// 1-based position of this hop in connection order (the destination is last).
+    pub index: usize,
+    /// Total number of hops including the destination.
+    pub total: usize,
+    /// True when this request is for the final destination rather than a jump host.
+    pub is_destination: bool,
+    pub username: String,
+    pub host: String,
+    pub port: u16,
+    /// Saved session name, if the hop is a saved VaultCRT session.
+    pub session_name: Option<String>,
+    pub kind: HopAuthKind,
+    /// True when an earlier attempt for this hop failed.
+    pub retry: bool,
+}
+
+impl HopAuthChallenge {
+    /// Short label such as "Jump hop 1/3" or "Destination 3/3".
+    pub fn label(&self) -> String {
+        if self.is_destination {
+            format!("Destination {}/{}", self.index, self.total)
+        } else {
+            format!("Jump hop {}/{}", self.index, self.total)
+        }
+    }
+}
+
+pub type HopAuthFuture = Pin<Box<dyn Future<Output = Option<Zeroizing<String>>> + Send>>;
+/// Async callback asking the user for a hop's password or key passphrase.
+/// Returning None cancels the connection.
+pub type HopAuthPrompt = Arc<dyn Fn(HopAuthChallenge) -> HopAuthFuture + Send + Sync>;
+
+/// Where a hop's credentials come from before any interactive prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HopAuthSource {
+    /// The hop's own saved credentials or IdentityFile.
+    Own(SshAuth),
+    /// The destination session's credentials (only with reuse_auth_on_jump_hosts).
+    Destination(SshAuth),
+    /// Nothing saved: try the SSH agent, then prompt.
+    AgentOrPrompt,
+}
+
+/// Decides which credentials a jump hop starts with. The destination's credentials are
+/// only ever used when reuse is explicitly enabled and the hop has nothing of its own.
+pub fn hop_auth_source(
+    hop: &crate::ssh_config::JumpHop,
+    destination_auth: &SshAuth,
+    reuse_destination: bool,
+) -> HopAuthSource {
+    if let Some(auth) = &hop.auth {
+        return HopAuthSource::Own(auth.clone());
+    }
+    if let Some(path) = &hop.identity_file {
+        return HopAuthSource::Own(SshAuth::KeyFile {
+            path: path.clone(),
+            passphrase: None,
+        });
+    }
+    if reuse_destination {
+        return HopAuthSource::Destination(destination_auth.clone());
+    }
+    HopAuthSource::AgentOrPrompt
+}
+
+fn key_needs_passphrase(path: &std::path::Path) -> bool {
+    keys::read_key_file(path)
+        .map(|text| keys::is_encrypted(&text))
+        .unwrap_or(false)
+}
+
+async fn try_auth(handle: &mut Handle<ClientHandler>, username: &str, auth: &SshAuth) -> bool {
+    match auth {
+        SshAuth::Password(pw) => handle
+            .authenticate_password(username, pw.as_str())
+            .await
+            .map(|r| r.success())
+            .unwrap_or(false),
+        SshAuth::KeyFile { path, passphrase } => {
+            let Ok(raw) = keys::read_key_file(path) else {
+                return false;
+            };
+            let Ok(key) = keys::decode_key(&raw, passphrase.as_deref().map(|p| p.as_str())) else {
+                return false;
+            };
+            let hash_alg = handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+            handle
+                .authenticate_publickey(username, key_with_alg)
+                .await
+                .map(|r| r.success())
+                .unwrap_or(false)
+        }
+        SshAuth::Agent => authenticate_with_agent(handle, username)
+            .await
+            .unwrap_or(false),
+        SshAuth::None => handle
+            .authenticate_none(username)
+            .await
+            .map(|r| r.success())
+            .unwrap_or(false),
+    }
+}
+
+/// Authenticates one jump hop with its own credentials, prompting in place when needed.
+async fn authenticate_jump_hop(
+    handle: &mut Handle<ClientHandler>,
+    params: &SshConnectParams,
+    hop: &crate::ssh_config::JumpHop,
+    index: usize,
+    total: usize,
+) -> Result<()> {
+    let username = hop.username.as_deref().unwrap_or(&params.username);
+    let source = hop_auth_source(hop, &params.auth, params.reuse_auth_on_jump_hosts);
+    let mut attempted: Option<SshAuth> = None;
+    let mut ok = false;
+    match &source {
+        HopAuthSource::Own(auth) | HopAuthSource::Destination(auth) => {
+            // A key that needs a passphrase we don't have goes straight to the prompt.
+            let missing_passphrase = matches!(
+                auth,
+                SshAuth::KeyFile { path, passphrase: None } if key_needs_passphrase(path)
+            );
+            if !missing_passphrase {
+                ok = try_auth(handle, username, auth).await;
+            }
+            attempted = Some(auth.clone());
+        }
+        HopAuthSource::AgentOrPrompt => {
+            ok = try_auth(handle, username, &SshAuth::Agent).await;
+        }
+    }
+    if ok {
+        return Ok(());
+    }
+    let Some(prompt) = &params.hop_auth_prompt else {
+        bail!(
+            "SSH authentication failed for jump hop {index}/{total} {username}@{}:{} (no saved credentials for this hop)",
+            hop.host,
+            hop.port
+        );
+    };
+    let key_path = match &attempted {
+        Some(SshAuth::KeyFile { path, .. }) => Some(path.clone()),
+        _ => None,
+    };
+    let kind = match &key_path {
+        Some(path) if key_needs_passphrase(path) => HopAuthKind::Passphrase,
+        _ => HopAuthKind::Password,
+    };
+    for attempt in 0..3 {
+        let answer = prompt(HopAuthChallenge {
+            index,
+            total,
+            is_destination: false,
+            username: username.to_string(),
+            host: hop.host.clone(),
+            port: hop.port,
+            session_name: hop.session_name.clone(),
+            kind,
+            retry: attempt > 0
+                || attempted.is_some() && !matches!(source, HopAuthSource::AgentOrPrompt),
+        })
+        .await;
+        let Some(secret) = answer else {
+            bail!("cancelled by user");
+        };
+        let auth = match (&kind, &key_path) {
+            (HopAuthKind::Passphrase, Some(path)) => SshAuth::KeyFile {
+                path: path.clone(),
+                passphrase: Some(secret),
+            },
+            _ => SshAuth::Password(secret),
+        };
+        if try_auth(handle, username, &auth).await {
+            return Ok(());
+        }
+    }
+    bail!(
+        "SSH authentication failed for jump hop {index}/{total} {username}@{}:{}",
+        hop.host,
+        hop.port
+    )
+}
+
+/// Authenticates the final destination, prompting after all jump hops when its secret
+/// is not known yet.
+async fn authenticate_destination(
+    handle: &mut Handle<ClientHandler>,
+    params: &SshConnectParams,
+) -> Result<()> {
+    if !params.destination_auth_prompt {
+        return authenticate_handle(handle, &params.username, &params.host, &params.auth).await;
+    }
+    let total = params.jump_hops.len() + 1;
+    let Some(prompt) = &params.hop_auth_prompt else {
+        bail!("cancelled by user");
+    };
+    let key_path = match &params.auth {
+        SshAuth::KeyFile { path, .. } => Some(path.clone()),
+        _ => None,
+    };
+    let kind = if key_path.is_some() {
+        HopAuthKind::Passphrase
+    } else {
+        HopAuthKind::Password
+    };
+    for attempt in 0..3 {
+        let answer = prompt(HopAuthChallenge {
+            index: total,
+            total,
+            is_destination: true,
+            username: params.username.clone(),
+            host: params.host.clone(),
+            port: params.port,
+            session_name: params.session_name.clone(),
+            kind,
+            retry: attempt > 0,
+        })
+        .await;
+        let Some(secret) = answer else {
+            bail!("cancelled by user");
+        };
+        let auth = match &key_path {
+            Some(path) => SshAuth::KeyFile {
+                path: path.clone(),
+                passphrase: Some(secret),
+            },
+            None => SshAuth::Password(secret),
+        };
+        if try_auth(handle, &params.username, &auth).await {
+            return Ok(());
+        }
+    }
+    bail!(
+        "SSH authentication failed for {}@{}",
+        params.username,
+        params.host
+    )
+}
+
+fn client_config(params: &SshConnectParams, allow_legacy: bool) -> client::Config {
+    let mut config = client::Config {
+        preferred: preferred_algorithms(allow_legacy),
+        ..Default::default()
+    };
+    if params.keepalive_secs > 0 {
+        config.keepalive_interval = Some(Duration::from_secs(params.keepalive_secs));
+        config.keepalive_max = 3;
+    }
+    config
+}
+
 impl SshClient {
     pub async fn connect(params: &SshConnectParams) -> Result<Self> {
-        let mut config = client::Config::default();
-        if params.keepalive_secs > 0 {
-            config.keepalive_interval = Some(Duration::from_secs(params.keepalive_secs));
-            config.keepalive_max = 3;
-        }
-        let config = Arc::new(config);
+        let config = Arc::new(client_config(params, params.allow_legacy_ssh_algorithms));
         let mut jump_handles: Vec<Arc<Handle<ClientHandler>>> = Vec::new();
+        let hop_total = params.jump_hops.len() + 1;
 
-        for hop in &params.jump_hops {
+        for (hop_idx, hop) in params.jump_hops.iter().enumerate() {
+            let hop_legacy = hop
+                .allow_legacy_ssh_algorithms
+                .unwrap_or(params.allow_legacy_ssh_algorithms);
+            let hop_config = Arc::new(client_config(params, hop_legacy));
             let hop_handler = ClientHandler {
                 host: hop.host.clone(),
                 port: hop.port,
@@ -503,25 +855,21 @@ impl SshClient {
                     )
                     .await
                     .with_context(|| format!("ProxyJump channel to {}:{}", hop.host, hop.port))?;
-                client::connect_stream(config.clone(), ch.into_stream(), hop_handler)
+                client::connect_stream(hop_config.clone(), ch.into_stream(), hop_handler)
                     .await
                     .with_context(|| {
                         format!("ProxyJump SSH handshake to {}:{}", hop.host, hop.port)
                     })?
             } else {
-                client::connect(config.clone(), (hop.host.as_str(), hop.port), hop_handler)
-                    .await
-                    .with_context(|| format!("ProxyJump connect to {}:{}", hop.host, hop.port))?
+                client::connect(
+                    hop_config.clone(),
+                    (hop.host.as_str(), hop.port),
+                    hop_handler,
+                )
+                .await
+                .with_context(|| format!("ProxyJump connect to {}:{}", hop.host, hop.port))?
             };
-            let hop_user = hop.username.as_deref().unwrap_or(&params.username);
-            let hop_auth = match &hop.identity_file {
-                Some(path) => SshAuth::KeyFile {
-                    path: path.clone(),
-                    passphrase: None,
-                },
-                None => params.auth.clone(),
-            };
-            authenticate_handle(&mut hop_handle, hop_user, &hop.host, &hop_auth).await?;
+            authenticate_jump_hop(&mut hop_handle, params, hop, hop_idx + 1, hop_total).await?;
             jump_handles.push(Arc::new(hop_handle));
         }
 
@@ -559,7 +907,7 @@ impl SshClient {
                 .with_context(|| format!("SSH connect to {}:{}", params.host, params.port))?
         };
 
-        authenticate_handle(&mut handle, &params.username, &params.host, &params.auth).await?;
+        authenticate_destination(&mut handle, params).await?;
 
         Ok(Self {
             handle: Arc::new(handle),
@@ -927,5 +1275,139 @@ pub struct ForwardSet {
 impl ForwardSet {
     pub fn is_empty(&self) -> bool {
         self.local.is_empty() && self.remote.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::ssh_config::JumpHop;
+
+    fn names<T: AsRef<str>>(v: &[T]) -> Vec<String> {
+        v.iter().map(|x| x.as_ref().to_string()).collect()
+    }
+
+    fn key_names(p: &russh::Preferred) -> Vec<String> {
+        p.key.iter().map(|k| k.to_string()).collect()
+    }
+
+    fn is_legacy(name: &str) -> bool {
+        name.contains("cbc")
+            || name == "ssh-dss"
+            || name == "ssh-rsa"
+            || name.starts_with("hmac-sha1")
+            || matches!(
+                name,
+                "diffie-hellman-group1-sha1"
+                    | "diffie-hellman-group14-sha1"
+                    | "diffie-hellman-group-exchange-sha1"
+            )
+    }
+
+    #[test]
+    fn modern_preferred_algorithms_exclude_legacy() {
+        let p = preferred_algorithms(false);
+        let mut all = names(&p.kex);
+        all.extend(key_names(&p));
+        all.extend(names(&p.cipher));
+        all.extend(names(&p.mac));
+        for n in &all {
+            assert!(!is_legacy(n), "legacy algorithm offered by default: {n}");
+        }
+        let ciphers = names(&p.cipher);
+        assert!(ciphers.iter().any(|c| c == "chacha20-poly1305@openssh.com"));
+        assert!(ciphers.iter().any(|c| c == "aes256-ctr"));
+        let kex = names(&p.kex);
+        assert!(kex.iter().any(|k| k == "mlkem768x25519-sha256"));
+        assert!(kex.iter().any(|k| k == "curve25519-sha256"));
+        assert!(kex.iter().any(|k| k == "ecdh-sha2-nistp256"));
+        assert!(kex.iter().any(|k| k == "diffie-hellman-group14-sha256"));
+        let keys = key_names(&p);
+        assert!(keys.iter().any(|k| k == "ssh-ed25519"));
+        assert!(keys.iter().any(|k| k == "rsa-sha2-256"));
+        assert!(names(&p.mac).iter().any(|m| m == "hmac-sha2-256"));
+    }
+
+    #[test]
+    fn legacy_preferred_algorithms_include_legacy_after_modern() {
+        let p = preferred_algorithms(true);
+        let ciphers = names(&p.cipher);
+        for c in ["aes256-cbc", "aes192-cbc", "aes128-cbc"] {
+            assert!(ciphers.iter().any(|x| x == c), "missing {c}");
+        }
+        assert!(
+            ciphers.iter().position(|c| c == "aes256-ctr")
+                < ciphers.iter().position(|c| c == "aes256-cbc")
+        );
+        let keys = key_names(&p);
+        assert!(keys.iter().any(|k| k == "ssh-dss"));
+        assert!(keys.iter().any(|k| k == "ssh-rsa"));
+        assert!(
+            keys.iter().position(|k| k == "ssh-ed25519") < keys.iter().position(|k| k == "ssh-dss")
+        );
+        let kex = names(&p.kex);
+        for k in [
+            "diffie-hellman-group1-sha1",
+            "diffie-hellman-group14-sha1",
+            "diffie-hellman-group-exchange-sha1",
+        ] {
+            assert!(kex.iter().any(|x| x == k), "missing {k}");
+        }
+        let macs = names(&p.mac);
+        assert!(macs.iter().any(|m| m == "hmac-sha1"));
+        assert!(macs.iter().any(|m| m == "hmac-sha1-etm@openssh.com"));
+    }
+
+    #[test]
+    fn ssh_auth_debug_redacts_secrets() {
+        let pw = SshAuth::Password("hunter2-secret".to_string().into());
+        let dbg = format!("{pw:?}");
+        assert!(!dbg.contains("hunter2-secret"), "{dbg}");
+        assert!(dbg.contains("<redacted>"));
+        let key = SshAuth::KeyFile {
+            path: PathBuf::from("/home/u/.ssh/id_ed25519"),
+            passphrase: Some("phrase-secret".to_string().into()),
+        };
+        let dbg = format!("{key:?}");
+        assert!(!dbg.contains("phrase-secret"), "{dbg}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("id_ed25519"));
+        let hop = JumpHop {
+            auth: Some(SshAuth::Password("hop-secret".to_string().into())),
+            ..JumpHop::new("bastion".into(), 22, None, None)
+        };
+        let dbg = format!("{hop:?}");
+        assert!(!dbg.contains("hop-secret"), "{dbg}");
+        assert_eq!(format!("{:?}", SshAuth::Agent), "Agent");
+    }
+
+    #[test]
+    fn hop_auth_source_rules() {
+        let dest = SshAuth::Password("dest-pass".to_string().into());
+        let bare = JumpHop::new("bastion".into(), 22, None, None);
+        assert_eq!(
+            hop_auth_source(&bare, &dest, false),
+            HopAuthSource::AgentOrPrompt
+        );
+        assert_eq!(
+            hop_auth_source(&bare, &dest, true),
+            HopAuthSource::Destination(dest.clone())
+        );
+        let own = JumpHop {
+            auth: Some(SshAuth::Password("own".to_string().into())),
+            ..JumpHop::new("bastion".into(), 22, None, None)
+        };
+        assert_eq!(
+            hop_auth_source(&own, &dest, true),
+            HopAuthSource::Own(SshAuth::Password("own".to_string().into()))
+        );
+        let keyed = JumpHop::new("bastion".into(), 22, None, Some(PathBuf::from("/k")));
+        assert_eq!(
+            hop_auth_source(&keyed, &dest, false),
+            HopAuthSource::Own(SshAuth::KeyFile {
+                path: PathBuf::from("/k"),
+                passphrase: None
+            })
+        );
     }
 }

@@ -63,7 +63,7 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 
 ## In Progress
 
-_None currently active — pick any item from the backlog below._
+- **Bucket 1 security hardening (target `v0.1.0-alpha.10`)**: Wave 1 done — `F-08` in-memory secret zeroization (`SshAuth` passwords/passphrases in `Zeroizing`, `crypto::decrypt()` returns `Zeroizing<Vec<u8>>`, redacted `SshAuth`/`JumpHop` Debug), `F-05` modern SSH algorithms by default with inheritable per-session `allow_legacy_ssh_algorithms`, and `F-06` per-hop ProxyJump auth with hop-order interactive prompts and opt-in `reuse_auth_on_jump_hosts`. Remaining: `F-07`, `F-09`, `F-11`–`F-15`, and replacing `chrono`.
 
 ---
 

@@ -361,12 +361,57 @@ fn forward(key: &str, args: &[String]) -> Option<Forward> {
 }
 
 /// One resolved SSH jump hop for ProxyJump (`-J`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct JumpHop {
     pub host: String,
     pub port: u16,
     pub username: Option<String>,
     pub identity_file: Option<PathBuf>,
+    /// Credentials belonging to this hop itself (from its own saved VaultCRT session).
+    /// None means the hop has no saved credentials of its own.
+    pub auth: Option<crate::ssh::session::SshAuth>,
+    /// Saved VaultCRT session name, when this hop references a session.
+    pub session_name: Option<String>,
+    /// Legacy SSH algorithm setting of this hop's own session. None uses the
+    /// destination session's setting.
+    pub allow_legacy_ssh_algorithms: Option<bool>,
+}
+
+impl std::fmt::Debug for JumpHop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JumpHop")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("identity_file", &self.identity_file)
+            .field("auth", &self.auth)
+            .field("session_name", &self.session_name)
+            .field(
+                "allow_legacy_ssh_algorithms",
+                &self.allow_legacy_ssh_algorithms,
+            )
+            .finish()
+    }
+}
+
+impl JumpHop {
+    /// A hop with no saved credentials of its own.
+    pub fn new(
+        host: String,
+        port: u16,
+        username: Option<String>,
+        identity_file: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            host,
+            port,
+            username,
+            identity_file,
+            auth: None,
+            session_name: None,
+            allow_legacy_ssh_algorithms: None,
+        }
+    }
 }
 
 /// Parses a single OpenSSH destination spec `[user@]host[:port]` (supports IPv6 `[::1]:2222`).
@@ -450,19 +495,14 @@ fn expand_jump_token(
         for nested in &cfg.proxy_jump {
             expand_jump_token(nested, config_hosts, visited, out, depth + 1);
         }
-        out.push(JumpHop {
-            host: cfg.hostname.clone().unwrap_or_else(|| host.clone()),
-            port: port.or(cfg.port).unwrap_or(22),
-            username: user.or_else(|| cfg.user.clone()),
-            identity_file: cfg.identity_file.as_deref().map(expand_tilde),
-        });
+        out.push(JumpHop::new(
+            cfg.hostname.clone().unwrap_or_else(|| host.clone()),
+            port.or(cfg.port).unwrap_or(22),
+            user.or_else(|| cfg.user.clone()),
+            cfg.identity_file.as_deref().map(expand_tilde),
+        ));
     } else {
-        out.push(JumpHop {
-            host,
-            port: port.unwrap_or(22),
-            username: user,
-            identity_file: None,
-        });
+        out.push(JumpHop::new(host, port.unwrap_or(22), user, None));
     }
 }
 #[cfg(test)]
