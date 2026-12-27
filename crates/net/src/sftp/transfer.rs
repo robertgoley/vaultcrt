@@ -234,8 +234,25 @@ fn local_name(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Longest file name component most filesystems accept (bytes on Unix, UTF-16 units on
+/// Windows; a UTF-8 name never has more UTF-16 units than bytes).
+pub(crate) const MAX_NAME_BYTES: usize = 255;
+
+/// Builds a hidden sibling name `.{name}{marker}{suffix}`, shortening `name` (on a character
+/// boundary) when the result would exceed [`MAX_NAME_BYTES`]. The marker and random suffix
+/// are always kept, so the name stays recognizable and unique.
+pub(crate) fn bounded_sibling_name(name: &str, marker: &str, suffix: &str) -> String {
+    let overhead = 1 + marker.len() + suffix.len();
+    let budget = MAX_NAME_BYTES.saturating_sub(overhead);
+    let mut end = name.len().min(budget);
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(".{}{marker}{suffix}", &name[..end])
+}
+
 fn part_name(name: &str) -> String {
-    format!(".{name}.vaultcrt-part-{}", random_suffix())
+    bounded_sibling_name(name, ".vaultcrt-part-", &random_suffix())
 }
 
 impl Planner<'_> {
@@ -257,9 +274,32 @@ impl Planner<'_> {
                 return Ok(());
             }
         };
+        let mut meta = meta;
         if meta.file_type().is_symlink() {
-            self.skip(format!("Skipped symlink {}", local.display()));
-            return Ok(());
+            // Symlinks inside folders are never followed. A symlink the user selected
+            // directly is followed once, like the earlier single-file upload: its target's
+            // contents are uploaded under the symlink's own name.
+            if depth != 0 {
+                self.skip(format!("Skipped symlink {}", local.display()));
+                return Ok(());
+            }
+            meta = match tokio::fs::metadata(local).await {
+                Ok(m) => m,
+                Err(e) => {
+                    self.skip(format!(
+                        "Skipped symlink {}: cannot read its target: {e}",
+                        local.display()
+                    ));
+                    return Ok(());
+                }
+            };
+            if meta.is_dir() {
+                self.skip(format!(
+                    "Skipped symlink {}: it points to a folder",
+                    local.display()
+                ));
+                return Ok(());
+            }
         }
         let Some(name) = local_name(local) else {
             self.skip(format!(
@@ -321,7 +361,31 @@ impl Planner<'_> {
             }
         };
         match meta.file_type() {
-            FileType::Symlink => self.skip(format!("Skipped symlink {remote}")),
+            FileType::Symlink if depth != 0 => self.skip(format!("Skipped symlink {remote}")),
+            FileType::Symlink => {
+                // A directly selected symlink is followed, like the earlier single-file
+                // download, and saved under the symlink's own name.
+                match self.sftp.metadata(remote).await {
+                    Ok(target) if target.file_type() == FileType::File => {
+                        self.bytes += target.size.unwrap_or(0);
+                        self.files += 1;
+                        self.nodes.push(Node::File {
+                            local,
+                            remote: remote.to_string(),
+                        });
+                    }
+                    Ok(target) if target.file_type() == FileType::Dir => {
+                        self.skip(format!("Skipped symlink {remote}: it points to a folder"))
+                    }
+                    Ok(_) => self.skip(format!(
+                        "Skipped symlink {remote}: it does not point to a regular file"
+                    )),
+                    Err(e) => self.skip(format!(
+                        "Skipped symlink {remote}: cannot read its target: {}",
+                        describe(&e)
+                    )),
+                }
+            }
             FileType::Dir => {
                 if depth >= MAX_TRANSFER_DEPTH {
                     self.skip(format!(
@@ -431,6 +495,26 @@ struct Runner<'a> {
     /// Remembered apply-to-all answer.
     all: Option<OverwriteDecision>,
     summary: TransferSummary,
+}
+
+/// Moves the finished local temporary file `tmp` onto `dest` with a single rename, which
+/// replaces an existing regular file or symlink (the symlink itself, never its target) on
+/// Unix and Windows. If the rename fails, `dest` is left as it was and `tmp` is removed.
+/// When `dest` is an existing regular file, its permissions are copied to `tmp` first so the
+/// replacement keeps them.
+async fn place_local_file(tmp: &Path, dest: &Path) -> Result<(), String> {
+    if let Ok(meta) = tokio::fs::symlink_metadata(dest).await
+        && meta.is_file()
+        && let Err(e) = tokio::fs::set_permissions(tmp, meta.permissions()).await
+    {
+        let _ = tokio::fs::remove_file(tmp).await;
+        return Err(format!("keep permissions of local {}: {e}", dest.display()));
+    }
+    if let Err(e) = tokio::fs::rename(tmp, dest).await {
+        let _ = tokio::fs::remove_file(tmp).await;
+        return Err(format!("finish download {}: {e}", dest.display()));
+    }
+    Ok(())
 }
 
 impl Runner<'_> {
@@ -569,7 +653,10 @@ impl Runner<'_> {
             return Err(e);
         }
         // Re-check right before replacing, in case the answer took a while.
-        self.check_cancel()?;
+        if let Err(e) = self.check_cancel() {
+            let _ = self.sftp.remove_file(&tmp).await;
+            return Err(e);
+        }
         let placed = match remote_existing(self.sftp, remote).await {
             Existing::None => self
                 .sftp
@@ -577,26 +664,15 @@ impl Runner<'_> {
                 .await
                 .map_err(|e| describe(&e)),
             Existing::File | Existing::Symlink | Existing::Other => {
-                // Never write through an existing symlink: remove the link itself first.
-                if remote_existing(self.sftp, remote).await == Existing::Symlink {
-                    let _ = self.sftp.remove_file(remote).await;
-                    self.sftp
-                        .rename(&tmp, remote)
-                        .await
-                        .map_err(|e| describe(&e))
-                } else {
-                    match super::remote::replace_file(self.sftp, &tmp, remote).await {
-                        Ok(true) => Ok(()),
-                        // Could not move the original aside: remove it and rename.
-                        Ok(false) => {
-                            let _ = self.sftp.remove_file(remote).await;
-                            self.sftp
-                                .rename(&tmp, remote)
-                                .await
-                                .map_err(|e| describe(&e))
-                        }
-                        Err(e) => Err(e),
-                    }
+                // The existing file, or the symlink itself, is moved aside and only deleted
+                // once the new file is in place; if placing it fails the original is moved
+                // back. The original is never deleted first.
+                match super::remote::replace_file(self.sftp, &tmp, remote).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(format!(
+                        "could not move the existing {remote} aside; it was left unchanged"
+                    )),
+                    Err(e) => Err(e),
                 }
             }
             Existing::Dir => Err(format!("{remote} is a folder")),
@@ -641,25 +717,11 @@ impl Runner<'_> {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(StepError::Cancelled);
         }
-        // Replace the destination itself; an existing local symlink is removed, never followed.
-        if matches!(
-            local_existing(local).await,
-            Existing::File | Existing::Symlink | Existing::Other
-        ) && let Err(e) = tokio::fs::remove_file(local).await
-        {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(StepError::Failed(format!(
-                "replace local {}: {e}",
-                local.display()
-            )));
-        }
-        if let Err(e) = tokio::fs::rename(&tmp, local).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(StepError::Failed(format!(
-                "finish download {}: {e}",
-                local.display()
-            )));
-        }
+        // Replace the destination itself in one step; rename replaces an existing file or
+        // symlink and never follows a destination symlink.
+        place_local_file(&tmp, local)
+            .await
+            .map_err(StepError::Failed)?;
         self.summary.downloaded += 1;
         self.control.file_done();
         Ok(())
@@ -855,5 +917,99 @@ mod tests {
         let p = part_name("a.txt");
         assert!(p.starts_with(".a.txt.vaultcrt-part-"));
         assert!(!p.contains('/'));
+    }
+
+    #[test]
+    fn long_sibling_names_stay_within_name_limits() {
+        let short = part_name("a.txt");
+        assert!(short.starts_with(".a.txt.vaultcrt-part-"));
+        assert_eq!(short.len(), ".a.txt.vaultcrt-part-".len() + 12);
+
+        let long = "n".repeat(250);
+        let p = part_name(&long);
+        assert!(p.len() <= MAX_NAME_BYTES, "{}", p.len());
+        assert!(p.starts_with(".nnn"));
+        assert!(p.contains(".vaultcrt-part-"));
+
+        let exact = "x".repeat(MAX_NAME_BYTES);
+        assert!(part_name(&exact).len() <= MAX_NAME_BYTES);
+
+        // Multi-byte characters are never split.
+        let wide = "é".repeat(200);
+        let p = part_name(&wide);
+        assert!(p.len() <= MAX_NAME_BYTES);
+        assert!(p.trim_start_matches('.').starts_with('é') || p.starts_with(".é"));
+
+        let backup = bounded_sibling_name(&long, ".ternaryshell-old-", "0123456789ab");
+        assert!(backup.len() <= MAX_NAME_BYTES);
+        assert!(backup.ends_with(".ternaryshell-old-0123456789ab"));
+    }
+
+    #[tokio::test]
+    async fn local_replace_overwrites_regular_file_and_keeps_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest.txt");
+        let tmp = dir.path().join(".dest.txt.vaultcrt-part-test");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o640)).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        place_local_file(&tmp, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(!tmp.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_replace_failure_keeps_original_and_removes_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("folder");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("inside.txt"), b"keep").unwrap();
+        let tmp = dir.path().join(".folder.vaultcrt-part-test");
+        std::fs::write(&tmp, b"new").unwrap();
+        let err = place_local_file(&tmp, &dest).await.unwrap_err();
+        assert!(err.contains("finish download"), "{err}");
+        assert!(dest.is_dir());
+        assert_eq!(std::fs::read(dest.join("inside.txt")).unwrap(), b"keep");
+        assert!(!tmp.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_replace_replaces_symlink_without_touching_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"victim").unwrap();
+        let dest = dir.path().join("dest.txt");
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+        let tmp = dir.path().join(".dest.txt.vaultcrt-part-test");
+        std::fs::write(&tmp, b"new").unwrap();
+        place_local_file(&tmp, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        assert!(!dest.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(!tmp.exists());
+    }
+
+    #[tokio::test]
+    async fn long_local_names_can_be_placed() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "L".repeat(240);
+        let dest = dir.path().join(&name);
+        let tmp = dir.path().join(part_name(&name));
+        std::fs::write(&tmp, b"data").unwrap();
+        std::fs::write(&dest, b"old").unwrap();
+        place_local_file(&tmp, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"data");
     }
 }

@@ -260,6 +260,19 @@ impl russh_sftp::server::Handler for TestSftpHandler {
     ) -> Result<Status, Self::Error> {
         let from = self.resolve(oldpath.as_ref());
         let to = self.resolve(newpath.as_ref());
+        // Test hook: a file whose name contains "noaside" cannot be moved aside to a
+        // `.ternaryshell-old-` backup, simulating a server that refuses that rename.
+        let from_name = from
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let to_name = to
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if from_name.contains("noaside") && to_name.contains("ternaryshell-old") {
+            return Err(StatusCode::PermissionDenied);
+        }
         std::fs::rename(from, to).map_err(|_| StatusCode::Failure)?;
         Ok(Status {
             id,
@@ -2108,6 +2121,296 @@ async fn recursive_transfers_skip_symlinks_and_never_write_through_them() {
     );
     assert_eq!(std::fs::read(dst.join("d/ok.txt")).unwrap(), b"ok");
     assert!(!dst.join("d/rlink").exists());
+
+    let _ = client.disconnect().await;
+    server_task.abort();
+}
+
+fn leftovers(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains("vaultcrt-part") || n.contains("ternaryshell-old"))
+        .collect()
+}
+
+async fn overwrite_all(
+    sftp: &Arc<russh_sftp::client::SftpSession>,
+    roots: Vec<TransferRoot>,
+) -> vaultcrt_net::sftp::transfer::TransferSummary {
+    let control = TransferControl::new();
+    let task = {
+        let (sftp, control) = (sftp.clone(), control.clone());
+        tokio::spawn(async move { run_transfers(&sftp, roots, &control).await })
+    };
+    loop {
+        if task.is_finished() {
+            break;
+        }
+        if control.pending_prompt().is_some() {
+            control.answer(OverwriteDecision::Overwrite, true);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    task.await.unwrap()
+}
+
+#[tokio::test]
+async fn remote_overwrite_that_cannot_move_original_aside_leaves_it_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sftp_root = tmp.path().join("remote_root");
+    std::fs::create_dir_all(&sftp_root).unwrap();
+    let (addr, server_task) = start_test_ssh_server(sftp_root.clone()).await;
+    let (client, sftp) = connect_sftp(addr, tmp.path().join("known_hosts")).await;
+
+    let src = tmp.path().join("noaside.txt");
+    std::fs::write(&src, b"new contents").unwrap();
+    std::fs::write(sftp_root.join("noaside.txt"), b"original").unwrap();
+    let summary = overwrite_all(
+        &sftp,
+        vec![TransferRoot::Upload {
+            local: src,
+            remote_dir: "/".into(),
+        }],
+    )
+    .await;
+    assert_eq!(summary.uploaded, 0, "{summary:?}");
+    assert_eq!(summary.skipped, 1, "{summary:?}");
+    assert!(
+        summary.notes.iter().any(|n| n.contains("left unchanged")),
+        "{summary:?}"
+    );
+    assert_eq!(
+        std::fs::read(sftp_root.join("noaside.txt")).unwrap(),
+        b"original"
+    );
+    assert!(
+        leftovers(&sftp_root).is_empty(),
+        "{:?}",
+        leftovers(&sftp_root)
+    );
+
+    let _ = client.disconnect().await;
+    server_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_symlink_overwrite_replaces_the_link_and_keeps_its_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sftp_root = tmp.path().join("remote_root");
+    std::fs::create_dir_all(&sftp_root).unwrap();
+    let (addr, server_task) = start_test_ssh_server(sftp_root.clone()).await;
+    let (client, sftp) = connect_sftp(addr, tmp.path().join("known_hosts")).await;
+
+    let target = sftp_root.join("target.txt");
+    std::fs::write(&target, b"target").unwrap();
+    std::os::unix::fs::symlink(&target, sftp_root.join("link.txt")).unwrap();
+    let src = tmp.path().join("link.txt");
+    std::fs::write(&src, b"replacement").unwrap();
+    let summary = overwrite_all(
+        &sftp,
+        vec![TransferRoot::Upload {
+            local: src,
+            remote_dir: "/".into(),
+        }],
+    )
+    .await;
+    assert_eq!(summary.uploaded, 1, "{summary:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"target");
+    assert!(
+        !sftp_root
+            .join("link.txt")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read(sftp_root.join("link.txt")).unwrap(),
+        b"replacement"
+    );
+    assert!(
+        leftovers(&sftp_root).is_empty(),
+        "{:?}",
+        leftovers(&sftp_root)
+    );
+
+    let _ = client.disconnect().await;
+    server_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn directly_selected_symlinks_to_files_are_transferred_under_their_own_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sftp_root = tmp.path().join("remote_root");
+    std::fs::create_dir_all(&sftp_root).unwrap();
+    let (addr, server_task) = start_test_ssh_server(sftp_root.clone()).await;
+    let (client, sftp) = connect_sftp(addr, tmp.path().join("known_hosts")).await;
+
+    // Upload a directly selected symlink to a file.
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(src.join("folder")).unwrap();
+    std::fs::write(src.join("real.txt"), b"real contents").unwrap();
+    std::os::unix::fs::symlink(src.join("real.txt"), src.join("alias.txt")).unwrap();
+    std::os::unix::fs::symlink(src.join("folder"), src.join("aliasdir")).unwrap();
+    let control = TransferControl::new();
+    let summary = run_transfers(
+        &sftp,
+        vec![TransferRoot::Upload {
+            local: src.join("alias.txt"),
+            remote_dir: "/".into(),
+        }],
+        &control,
+    )
+    .await;
+    assert_eq!(summary.uploaded, 1, "{summary:?}");
+    assert_eq!(
+        std::fs::read(sftp_root.join("alias.txt")).unwrap(),
+        b"real contents"
+    );
+    assert!(
+        !sftp_root
+            .join("alias.txt")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // A directly selected symlink to a folder is skipped with a note.
+    let control = TransferControl::new();
+    let summary = run_transfers(
+        &sftp,
+        vec![TransferRoot::Upload {
+            local: src.join("aliasdir"),
+            remote_dir: "/".into(),
+        }],
+        &control,
+    )
+    .await;
+    assert_eq!(summary.uploaded, 0, "{summary:?}");
+    assert!(
+        summary
+            .notes
+            .iter()
+            .any(|n| n.contains("points to a folder")),
+        "{summary:?}"
+    );
+    assert!(!sftp_root.join("aliasdir").exists());
+
+    // Download a directly selected remote symlink to a file.
+    std::fs::write(sftp_root.join("server.txt"), b"server contents").unwrap();
+    std::os::unix::fs::symlink("server.txt", sftp_root.join("slink.txt")).unwrap();
+    std::os::unix::fs::symlink(".", sftp_root.join("dlink")).unwrap();
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let control = TransferControl::new();
+    let summary = run_transfers(
+        &sftp,
+        vec![TransferRoot::Download {
+            remote: "/slink.txt".into(),
+            local_dir: dst.clone(),
+        }],
+        &control,
+    )
+    .await;
+    assert_eq!(summary.downloaded, 1, "{summary:?}");
+    assert_eq!(
+        std::fs::read(dst.join("slink.txt")).unwrap(),
+        b"server contents"
+    );
+
+    let control = TransferControl::new();
+    let summary = run_transfers(
+        &sftp,
+        vec![TransferRoot::Download {
+            remote: "/dlink".into(),
+            local_dir: dst.clone(),
+        }],
+        &control,
+    )
+    .await;
+    assert_eq!(summary.downloaded, 0, "{summary:?}");
+    assert!(
+        summary
+            .notes
+            .iter()
+            .any(|n| n.contains("points to a folder")),
+        "{summary:?}"
+    );
+    assert!(!dst.join("dlink").exists());
+
+    let _ = client.disconnect().await;
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn long_file_names_transfer_without_exceeding_name_limits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sftp_root = tmp.path().join("remote_root");
+    std::fs::create_dir_all(&sftp_root).unwrap();
+    let (addr, server_task) = start_test_ssh_server(sftp_root.clone()).await;
+    let (client, sftp) = connect_sftp(addr, tmp.path().join("known_hosts")).await;
+
+    let name = format!("{}.txt", "n".repeat(236));
+    assert_eq!(name.len(), 240);
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join(&name), b"long upload").unwrap();
+    let control = TransferControl::new();
+    let summary = run_transfers(
+        &sftp,
+        vec![TransferRoot::Upload {
+            local: src.join(&name),
+            remote_dir: "/".into(),
+        }],
+        &control,
+    )
+    .await;
+    assert_eq!(summary.uploaded, 1, "{summary:?}");
+    assert_eq!(
+        std::fs::read(sftp_root.join(&name)).unwrap(),
+        b"long upload"
+    );
+
+    // Overwrite it so the remote backup name is exercised too.
+    std::fs::write(src.join(&name), b"long upload 2").unwrap();
+    let summary = overwrite_all(
+        &sftp,
+        vec![TransferRoot::Upload {
+            local: src.join(&name),
+            remote_dir: "/".into(),
+        }],
+    )
+    .await;
+    assert_eq!(summary.uploaded, 1, "{summary:?}");
+    assert_eq!(
+        std::fs::read(sftp_root.join(&name)).unwrap(),
+        b"long upload 2"
+    );
+    assert!(
+        leftovers(&sftp_root).is_empty(),
+        "{:?}",
+        leftovers(&sftp_root)
+    );
+
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let control = TransferControl::new();
+    let summary = run_transfers(
+        &sftp,
+        vec![TransferRoot::Download {
+            remote: format!("/{name}"),
+            local_dir: dst.clone(),
+        }],
+        &control,
+    )
+    .await;
+    assert_eq!(summary.downloaded, 1, "{summary:?}");
+    assert_eq!(std::fs::read(dst.join(&name)).unwrap(), b"long upload 2");
+    assert!(leftovers(&dst).is_empty(), "{:?}", leftovers(&dst));
 
     let _ = client.disconnect().await;
     server_task.abort();

@@ -206,10 +206,10 @@ pub fn random_suffix() -> String {
 pub async fn replace_file(sftp: &SftpSession, tmp: &str, path: &str) -> Result<bool, String> {
     let aside = remote_join(
         &remote_parent(path),
-        &format!(
-            ".{}.ternaryshell-old-{}",
+        &super::transfer::bounded_sibling_name(
             remote_name(path),
-            random_suffix()
+            ".ternaryshell-old-",
+            &random_suffix(),
         ),
     );
     if sftp.rename(path, aside.clone()).await.is_err() {
