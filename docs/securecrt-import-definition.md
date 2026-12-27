@@ -16,6 +16,7 @@
 | 2026-12-22 | 0.1.1 | Added a "See also" link to the new `ssh_config` import definition. No content changes. |
 | 2026-12-27 | 0.2 | Alpha.14: support-status table rewritten against the importer implemented in alpha.8 (`crates/core/src/import/securecrt.rs`, `mod.rs`) as of `e8906db`; added §19 (implementation differences and suspected bugs); marked open questions the implementation touches. |
 | 2026-12-27 | 0.3 | Alpha.15: XML `<dword>` read as decimal; `Z:` lists and XML `<array>` parsed; V2/V3 local and reverse forward tables imported; top-level `Default_*` templates skipped; keepalive and color scheme mapped. Status table and §19 updated. |
+| 2026-12-27 | 0.4 | Alpha.15 released (`v0.1.0-alpha.15`). Status table now lists the algorithm lists and environment variables imported since alpha.15, and says that a disabled `Idle NO-OP Check` inherits VaultCRT's 30 s keepalive. |
 
 ## VaultCRT import support status
 
@@ -54,7 +55,9 @@ Legend: **Supported** = implemented as specified in this document (tests noted w
 | Terminal | `Normal Font v2` / `Mac Normal Font v2` | Decode family and point size (§12.2) | **Not implemented** (blobs not decoded). Instead, plain `Font Name` and `Font Size` keys are read if present; size is the absolute value, accepted for 6–96 and clamped. |
 | Terminal | `Scrollback` | Map to `scrollback_lines` | **Supported.** |
 | Terminal | `Color Scheme` | Map by name | **Supported** for built-in schemes: matched case-insensitively; `<None>`, `System Color Scheme` and empty inherit; unknown names warn and inherit. Custom schemes in `sessions.toml` are not matched. |
-| Keepalive | `Idle NO-OP Check`, `Idle NO-OP Timeout` | Map to `keepalive_secs` | **Partial.** For SSH2 sessions, `Idle NO-OP Check` = 1 sets `keepalive_secs` to `Idle NO-OP Timeout` (60 if missing or 0). `Idle NO-OP Check` = 0, SecureCRT's default, inherits VaultCRT's keepalive instead of disabling it. Other protocols are left unchanged. |
+| Keepalive | `Idle NO-OP Check`, `Idle NO-OP Timeout` | Map to `keepalive_secs` | **Partial.** For SSH2 sessions, `Idle NO-OP Check` = 1 sets `keepalive_secs` to `Idle NO-OP Timeout` (60 if missing or 0). `Idle NO-OP Check` = 0, SecureCRT's default, inherits VaultCRT's keepalive (30 s unless a parent sets another value) instead of disabling it. Other protocols are left unchanged. |
+| Algorithms | `Cipher List`, `MAC List`, `Key Exchange Algorithms`, `Host Key Algorithms` | Map to `ssh_algorithms` | **Supported** for SSH2 sessions, keeping SecureCRT's order. `Host Key Algorithms` is imported only when `Use Global Host Key Algorithms` is 0. Unsupported names are dropped with a warning. Legacy names are kept, and a stored list that names any of them sets the session's `allow_legacy_ssh_algorithms` to true, with a warning. If nothing usable remains, the list stays inherited. See §19.3 item 19. |
+| Environment | `Environment Variables`, `SSH2 Environment Variables` | Map to `environment.set` | **Partial.** SecureCRT stores SSH environment variables globally in `Global.ini`, which a Sessions export does not include. A session or `Default.ini` list with either name is imported when present; secret-looking names are imported with a warning. `environment.send` is not set. See §19.3 item 20. |
 | Logging | `Log Filename V2` / `Log Filename`, `Start Log Upon Connect`, `Log Timestamp Each Line` | Map to `logging` (§12.4) | **Partial.** Template copied as written (no `${VDS_*}` expansion or token translation). `auto_start` from `Start Log Upon Connect`. `append` = false only when `Log Mode` = 0. `timestamp_lines` is always false; `Log Timestamp Each Line` is not read. |
 | Logon | Login scripts | Warn when enabled | **Partial.** Warns `login script skipped` only when a key containing "login script" exists **and** `Login Script V3` is non-empty. `Use Login Script` and V4 are not checked. VaultCRT now has `logon_actions`, but nothing is converted into them. |
 | Extras | `Description` | Report only | **Skipped** in effect: ignored silently. |
@@ -624,7 +627,7 @@ D:"Port"=00000017
 
 Assuming import into a new folder `SecureCRT` with empty `defaults`, in diff mode, and with `default_session` taken from `Default.ini`:
 
-- `default_session`: protocol Ssh2, port 22, emulation Xterm, scrollback 500, keepalive 0 (`Idle NO-OP Check`=0). Host, username, identity, jumps and forwards stay at VaultCRT defaults.
+- `default_session`: protocol Ssh2, port 22, emulation Xterm, scrollback 500, keepalive inherited (`Idle NO-OP Check`=0 leaves `keepalive_secs` unset, so VaultCRT's 30 s default applies). Host, username, identity, jumps and forwards stay at VaultCRT defaults.
 - Folder `SecureCRT`:
   - Session `bastion`: overrides { host: bastion.example.com, username: ops }. Everything else is inherited.
   - Folder `Production`:

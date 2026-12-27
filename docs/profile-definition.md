@@ -2,7 +2,7 @@
 
 **Purpose.** This is the living reference for VaultCRT's native session/profile model: what `sessions.toml` stores today, how `Default` and folder inheritance resolve it, and how the SecureCRT and OpenSSH `ssh_config` importers and the `ssh_config` exporter map onto it. It then lists the imported concepts that have no native field yet, recommends schema additions, and describes the shorthand configuration UI elements.
 
-**Status.** Descriptive for the current schema on `main` (alpha.14 feature set). The [Shorthand configuration UI](#6-shorthand-configuration-ui-implemented) is implemented. The [recommended schema additions](#5-gaps-and-recommended-schema-additions) are proposals except `environment` and `ssh_algorithms`, which are implemented.
+**Status.** Descriptive for the current schema on `main` (released as `v0.1.0-alpha.15`). The [Shorthand configuration UI](#6-shorthand-configuration-ui-implemented) is implemented. The [recommended schema additions](#5-gaps-and-recommended-schema-additions) are proposals except `environment` and `ssh_algorithms`, which are implemented.
 
 **See also.** [securecrt-import-definition.md](securecrt-import-definition.md) and [ssh_config-import-definition.md](ssh_config-import-definition.md), the format specs for the two importers (backlog #7).
 
@@ -18,8 +18,9 @@
 | 2026-12-27 | 0.1.3 | Added the `paste_control_chars` preference. |
 | 2026-12-27 | 0.1.4 | `copy_selection_to_clipboard` now defaults to `true`. |
 | 2026-12-27 | 0.2 | Implemented all 11 shorthand UI elements and recorded their locations. Added the `environment` and `ssh_algorithms` fields. |
-| 2026-12-27 | 0.4 | Alpha.15: importers and exporter map `environment` and `ssh_algorithms`; unmatched inline jump hops become sessions in `Imported jump hosts`; secret-looking environment names warn instead of being refused; added `preferences.resolve_inline_jumps_via_ssh_config`. |
 | 2026-12-27 | 0.3 | Alpha.15 importer fixes: updated the mapping columns and gap list for keepalive, certificate, agent forwarding, connect timeout, color scheme, auth method, jump hosts and forwards. |
+| 2026-12-27 | 0.4 | Alpha.15: importers and exporter map `environment` and `ssh_algorithms`; unmatched inline jump hops become sessions in `Imported jump hosts`; secret-looking environment names warn instead of being refused; added `preferences.resolve_inline_jumps_via_ssh_config`. |
+| 2026-12-27 | 0.5 | Alpha.15 released (`v0.1.0-alpha.15`). Recorded that imported legacy algorithm lists turn on `allow_legacy_ssh_algorithms`, corrected the jump-host mapping for unmatched inline hops, noted `-o SendEnv=` in the pasted ssh command, and fixed the `environment.send` example. |
 
 ## Contents
 
@@ -124,7 +125,7 @@ Mapping columns describe **what the current code does** as of alpha.15: "SecureC
 | `identity_file` | optional string (path) | unset | Replace | `Identity Filename V2`, else `Identity Filename` | First `IdentityFile` only (`none` → unset) | `IdentityFile` |
 | `certificate_file` | optional string (path to `*-cert.pub`) | unset | Replace; `""` clears | — | First `CertificateFile` (connect-time `~/.ssh/config` lookup applies when unset) | — |
 | `credential_ref` | optional string: key in the credential store, `local://<key>`, or `openbao://…` (stub) | unset | Replace | — (saved `Password` / `Password V2` blobs are never imported; warning) | — | Never written |
-| `allow_legacy_ssh_algorithms` | bool | `false` | Replace | — | — | — |
+| `allow_legacy_ssh_algorithms` | bool | `false` | Replace | Set to `true` when an imported algorithm list names a legacy algorithm | Set to `true` when an imported algorithm list names a legacy algorithm | Not written; re-importing an exported list that names legacy algorithms turns it on again |
 | `forward_agent` | bool | `false` | Replace | — (`Enable Agent Forwarding` not read) | `ForwardAgent yes`/`no` | — |
 
 Passwords and key passphrases are never stored in `sessions.toml`. `credential_ref` only names an entry in the OS keyring or the encrypted `vault.enc`.
@@ -133,7 +134,7 @@ Passwords and key passphrases are never stored in `sessions.toml`. `credential_r
 
 | Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
 |---|---|---|---|---|---|---|
-| `jump_hosts` | list of `{ kind = "session", session_id = "…" }` or `{ kind = "spec", spec = "[user@]host[:port]" }`, outermost hop first | `[]` | Whole-list replace | `Firewall Name` = `Session:<path>` with `Use Firewall` ≠ 0 → `session` reference resolved after insertion; named firewalls → warning | `ProxyJump` hops: an imported alias whose user and port are unset or equal → `session`; otherwise an inline `spec` keeping its user and port | `ProxyJump`, session references written as their exported alias |
+| `jump_hosts` | list of `{ kind = "session", session_id = "…" }` or `{ kind = "spec", spec = "[user@]host[:port]" }`, outermost hop first | `[]` | Whole-list replace | `Firewall Name` = `Session:<path>` with `Use Firewall` ≠ 0 → `session` reference resolved after insertion; named firewalls → warning | `ProxyJump` hops: an imported alias whose user and port are unset or equal → `session`; otherwise, unless `preferences.resolve_inline_jumps_via_ssh_config` is on, a `session` link to a jump-host session in the top-level `Imported jump hosts` folder (host as written, plus port and user if given; one session per unique user, host and port, reused on re-import). With that preference on, the hop stays an inline `spec` | `ProxyJump`, session references written as their exported alias |
 | `proxy_jump` | optional string, legacy comma-separated specs | unset | Replace | — | — | Used only when `jump_hosts` is empty (legacy fallback) |
 | `reuse_auth_on_jump_hosts` | bool | `false` | Replace | — | — | — |
 
@@ -277,7 +278,7 @@ These are not per-session profile fields, but they are stored in the same file a
 | Character encoding | SecureCRT `Output Transformer Name` | No field (terminal is UTF-8) |
 | Login scripts | SecureCRT `Login Script*` | Warning only; native `logon_actions` exist but scripts are encrypted and not imported |
 
-Implementation differences and suspected importer bugs are listed in §19 of each companion definition. Some rows are **importer gaps, not schema gaps**: `logging.timestamp_lines`, SecureCRT's `Enable Agent Forwarding`, `environment` and `ssh_algorithms` already have native fields. Mapping them needs no schema change.
+Implementation differences and suspected importer bugs are listed in §19 of each companion definition. Some rows are **importer gaps, not schema gaps**: `logging.timestamp_lines` and SecureCRT's `Enable Agent Forwarding` already have native fields. Mapping them needs no schema change. `environment.set` and `ssh_algorithms` are mapped by both importers since alpha.15; `environment.send` is mapped from ssh_config `SendEnv`.
 
 ### 5.2 Recommended additions
 
@@ -307,7 +308,7 @@ Proposed additions, roughly in priority order:
    ```toml
    [overrides.environment]
    set = { LANG = "en_US.UTF-8" }
-   send = ["LC_*", "-LC_SECRET"]
+   send = ["LC_*", "TZ"]
    ```
 6. **Remote command.**
    ```toml
@@ -378,7 +379,7 @@ Common input rules: single-line inputs are limited to 4096 bytes and reject line
 1. **One-line target.** `[user@]host[:port]` with bracketed IPv6 (`ops@[2001:db8::1]:2222`). Fills host, and username and port when given. **Where:** top of Quick Connect, and **Quick target** above Hostname in Session Properties.
 2. **Forward shorthand.** `L [bind:]port:host:hostport`, `R …`, `D [bind:]port` (`-L` also accepted), bracketed IPv6. The bind defaults to `127.0.0.1`; `*` or an empty bind means `0.0.0.0`. `allow_non_loopback` is never set by the shorthand, so a non-loopback `-L`/`-D` still needs the existing opt-in. Unix-socket forwards are refused. **Where:** above the Port Forwarding table in Session Properties, and at the top of the Forwarding Manager, which adds a stopped forward to a chosen live SSH tab.
 3. **Jump chain.** Comma-separated hops, outermost first, at most 16. A hop that matches a saved session path or a unique session name becomes a `session` reference; anything else must be `[user@]host[:port]`. Ambiguous names, repeats, cycles and non-SSH2 sessions are errors. `none` clears the chain. Credentials stay per hop. **Where:** the JumpHosts (ProxyJump) section of Session Properties, with **Edit as text** to load the current chain.
-4. **Paste an ssh command line.** Supports the destination (including `ssh://` URIs), `-p`, `-l`, `-i` (first key only, sets public-key auth), `-J`, `-L`/`-R`/`-D`, `-A`/`-a`, and `-o` `HostName`, `Port`, `User`, `IdentityFile`, `CertificateFile`, `ProxyJump`, `ForwardAgent`, `LocalForward`, `RemoteForward`, `DynamicForward`, `ServerAliveInterval`, `ConnectTimeout`, `SetEnv`, `Ciphers`, `MACs`, `KexAlgorithms` and `HostKeyAlgorithms` (modern names only). Other options and any remote command are listed as not applied. The command is never run. `-A` only shows an unchecked **Enable agent forwarding for this session** box. **Where:** Quick Connect (**Paste ssh command**, or paste the command into the target field), and **New session from ssh command...** in the File menu and the Session Manager root, folder and session context menus, which continues into a prefilled New Session dialog.
+4. **Paste an ssh command line.** Supports the destination (including `ssh://` URIs), `-p`, `-l`, `-i` (first key only, sets public-key auth), `-J`, `-L`/`-R`/`-D`, `-A`/`-a`, and `-o` `HostName`, `Port`, `User`, `IdentityFile`, `CertificateFile`, `ProxyJump`, `ForwardAgent`, `LocalForward`, `RemoteForward`, `DynamicForward`, `ServerAliveInterval`, `ConnectTimeout`, `SetEnv`, `SendEnv`, `Ciphers`, `MACs`, `KexAlgorithms` and `HostKeyAlgorithms` (modern names only; a list with legacy or unsupported names is not applied). Other options and any remote command are listed as not applied. The command is never run. `-A` only shows an unchecked **Enable agent forwarding for this session** box. **Where:** Quick Connect (**Paste ssh command**, or paste the command into the target field), and **New session from ssh command...** in the File menu and the Session Manager root, folder and session context menus, which continues into a prefilled New Session dialog.
 5. **Presets.** "Network device (SSH)" and "Network device (Telnet)" set the protocol, VT100 and `anti_idle` on. "Legacy device" sets SSH2 and `allow_legacy_ssh_algorithms` on, with a warning. Telnet also shows a warning. **Where:** the top of the New Session dialog, and **Apply preset...** on a session or folder in the Session Manager (a folder's defaults are changed).
 6. **Bulk create from a host list.** One `target` or `name,target` per line; `#` comments and blank lines are skipped; at most 500. Only `host` and any given `username` and `port` are stored, so everything else inherits from the folder. Duplicate names are refused. **Where:** **New sessions from list...** on a Session Manager folder.
 7. **Logon action one-liner.** `expect => send` with `\r \n \t \e \0 \xHH \\` escapes. `secret:` creates a hidden step with an empty send; the secret is then typed into that step's masked Send field and stored in the credential store. Text typed after `secret:` is discarded. A plain send after a password-like prompt shows a warning. **Where:** above the step list in the Logon Actions editor.
