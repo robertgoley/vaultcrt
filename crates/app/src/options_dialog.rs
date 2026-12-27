@@ -255,6 +255,15 @@ fn general_ui(ui: &mut egui::Ui, state: &mut OptionsDialogState, tree: &mut Sess
             .weak(),
     );
     ui.separator();
+    ui.heading("Paste");
+    ui.checkbox(
+        &mut tree.preferences.confirm_multiline_paste,
+        "Confirm before pasting multiple lines",
+    )
+    .on_hover_text(
+        "When on (default), pasting text that contains more than one line shows the line count          and a preview first, so a paste cannot run several commands by accident.",
+    );
+    ui.separator();
     ui.heading("Remote clipboard (OSC 52)");
     ui.label("Programs running in a session can ask to write the system clipboard with OSC 52.");
     for policy in vaultcrt_core::config::Osc52ClipboardPolicy::ALL {

@@ -1156,6 +1156,10 @@ pub struct AppPreferences {
     /// is locked automatically. `0` (default) disables auto-lock.
     #[serde(default)]
     pub vault_auto_lock_minutes: u32,
+    /// Ask for confirmation before sending pasted text that contains more than one line.
+    /// Default `true`.
+    #[serde(default = "default_true")]
+    pub confirm_multiline_paste: bool,
 }
 
 impl Default for AppPreferences {
@@ -1166,6 +1170,7 @@ impl Default for AppPreferences {
             credential_backend: CredentialBackend::Auto,
             osc52_clipboard_policy: Osc52ClipboardPolicy::Disabled,
             vault_auto_lock_minutes: 0,
+            confirm_multiline_paste: true,
         }
     }
 }
@@ -3327,5 +3332,21 @@ mod vault_auto_lock_tests {
         assert!(text.contains("ssh_connect_timeout_secs = 40"), "{text}");
         let back: SessionConfig = toml::from_str(&text).unwrap();
         assert_eq!(back, merged);
+    }
+}
+
+#[cfg(test)]
+mod paste_pref_tests {
+    use super::*;
+
+    #[test]
+    fn confirm_multiline_paste_defaults_on_and_round_trips() {
+        assert!(AppPreferences::default().confirm_multiline_paste);
+        let legacy: AppPreferences = toml::from_str("").unwrap();
+        assert!(legacy.confirm_multiline_paste);
+        let off: AppPreferences = toml::from_str("confirm_multiline_paste = false").unwrap();
+        assert!(!off.confirm_multiline_paste);
+        let text = toml::to_string(&off).unwrap();
+        assert!(text.contains("confirm_multiline_paste = false"));
     }
 }

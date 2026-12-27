@@ -366,6 +366,8 @@ pub struct VaultCRTApp {
     host_key_queue: VecDeque<PendingHostKey>,
     /// Remote OSC 52 clipboard writes awaiting user confirmation (Prompt policy).
     osc52_queue: VecDeque<PendingOsc52>,
+    /// Multi-line paste waiting for confirmation: (tab, text, bracketed mode at paste time).
+    pending_paste: Option<(Uuid, String, bool)>,
     hop_auth_queue: VecDeque<PendingHopAuth>,
     /// Keyboard-interactive challenges awaiting the user's responses.
     kbd_queue: VecDeque<crate::host_key_dialog::PendingKbdInteractive>,
@@ -550,6 +552,7 @@ impl VaultCRTApp {
             events_rx,
             host_key_queue: VecDeque::new(),
             osc52_queue: VecDeque::new(),
+            pending_paste: None,
             hop_auth_queue: VecDeque::new(),
             kbd_queue: VecDeque::new(),
             host_key_manager: crate::host_key_manager::HostKeyManagerState::default(),
@@ -2131,6 +2134,62 @@ impl VaultCRTApp {
         }
         self.show_vault_unlock_modal(ctx);
         self.show_app_close_confirm(ctx);
+        self.show_paste_confirm_modal(ctx);
+    }
+
+    /// Confirmation before a multi-line paste is sent to the session.
+    fn show_paste_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some((tab_id, text, bracketed)) = self.pending_paste.clone() else {
+            return;
+        };
+        if !self.tabs.contains_key(&tab_id) {
+            self.pending_paste = None;
+            return;
+        }
+        let mut send = false;
+        let mut cancel = false;
+        let resp = egui::Modal::new(egui::Id::NULL.with("multiline_paste_modal")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading("Paste multiple lines?");
+            let lines = terminal_widget::paste_line_count(&text);
+            ui.label(format!(
+                "The pasted text has {lines} lines. Pasting it may run commands immediately."
+            ));
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(terminal_widget::paste_preview(&text, 12, 2000))
+                            .monospace(),
+                    );
+                });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Paste").clicked() {
+                    send = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            cancel = true;
+        }
+        if send {
+            if let Some(tab) = self.tabs.get(&tab_id)
+                && tab.transport.is_connected()
+            {
+                // Same encoding as a direct paste: newline normalization, bracketed-paste
+                // markers, and control-character sanitizing in bracketed mode.
+                let bytes = vaultcrt_term::input::encode_paste(&text, bracketed);
+                let _ = tab.transport.send_bytes(&bytes);
+            }
+            self.pending_paste = None;
+        } else if cancel {
+            self.pending_paste = None;
+        }
     }
 
     fn show_vault_unlock_modal(&mut self, ctx: &egui::Context) {
@@ -3913,6 +3972,10 @@ struct TermTabViewer<'a> {
     highlight_cache: &'a HashMap<String, Arc<vaultcrt_term::keywords::CompiledHighlights>>,
     middle_click_close_tab: bool,
     middle_clicked_tabs: Vec<Uuid>,
+    /// Ask before sending a multi-line paste.
+    confirm_multiline_paste: bool,
+    /// Multi-line paste held back for confirmation.
+    pending_paste: Option<(Uuid, String, bool)>,
 }
 
 impl TabViewer for TermTabViewer<'_> {
@@ -3995,6 +4058,7 @@ impl TabViewer for TermTabViewer<'_> {
             alive,
             find.as_ref(),
             keywords,
+            self.confirm_multiline_paste,
         );
 
         if resp.activated {
@@ -4003,6 +4067,9 @@ impl TabViewer for TermTabViewer<'_> {
         }
         if !resp.input.is_empty() {
             let _ = tab.transport.send_bytes(&resp.input);
+        }
+        if let Some(paste) = resp.pending_paste {
+            self.pending_paste = Some((*tab_id, paste.0, paste.1));
         }
         if resp.reconnect {
             self.reconnect_requested.push(*tab_id);
@@ -4366,6 +4433,8 @@ impl eframe::App for VaultCRTApp {
                     highlight_cache: &self.highlight_cache,
                     middle_click_close_tab: self.tree.preferences.middle_click_close_tab,
                     middle_clicked_tabs: Vec::new(),
+                    confirm_multiline_paste: self.tree.preferences.confirm_multiline_paste,
+                    pending_paste: None,
                 };
                 DockArea::new(&mut self.dock_state)
                     .style(Style::from_egui(ui.style().as_ref()))
@@ -4374,6 +4443,9 @@ impl eframe::App for VaultCRTApp {
                 pending_close = viewer.pending_close;
                 reconnect_requested = viewer.reconnect_requested;
                 pending_new_tab = viewer.pending_new_tab;
+                if viewer.pending_paste.is_some() {
+                    self.pending_paste = viewer.pending_paste.take();
+                }
                 pending_split = viewer.pending_split;
             });
 
@@ -4456,6 +4528,8 @@ mod middle_click_close_tests {
             highlight_cache: &HashMap::new(),
             middle_click_close_tab,
             middle_clicked_tabs: Vec::new(),
+            confirm_multiline_paste: false,
+            pending_paste: None,
         };
         f(&mut viewer)
     }
@@ -4563,6 +4637,8 @@ mod middle_click_close_tests {
                     highlight_cache: &HashMap::new(),
                     middle_click_close_tab: *middle_click_close_tab,
                     middle_clicked_tabs: Vec::new(),
+                    confirm_multiline_paste: false,
+                    pending_paste: None,
                 };
                 DockArea::new(dock)
                     .style(Style::from_egui(ui.style().as_ref()))

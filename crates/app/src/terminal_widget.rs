@@ -8,6 +8,48 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// True when pasted text has more than one line. A single trailing line break (common when
+/// copying one line) does not count as another line.
+pub fn is_multiline_paste(text: &str) -> bool {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    normalized.trim_end_matches('\n').contains('\n')
+}
+
+/// Number of lines in pasted text (a single trailing line break is not counted).
+pub fn paste_line_count(text: &str) -> usize {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    trimmed.split('\n').count()
+}
+
+/// Short preview of pasted text for the confirmation dialog: control characters shown as
+/// visible escapes, at most `max_lines` lines and `max_chars` characters.
+pub fn paste_preview(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::new();
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    for (i, line) in lines.iter().take(max_lines).enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        for c in line.chars() {
+            if out.chars().count() >= max_chars {
+                out.push('…');
+                return out;
+            }
+            if c.is_control() && c != '\t' {
+                out.push_str(&format!("<{:02X}>", c as u32));
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    if lines.len() > max_lines {
+        out.push_str(&format!("\n… ({} more lines)", lines.len() - max_lines));
+    }
+    out
+}
+
 /// Direction for splitting a terminal pane from its context menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitDir {
@@ -184,6 +226,9 @@ pub struct TermResponse {
     pub cursor_cell: Option<Rect>,
     /// A command chosen in the pane's menu (text size, save as quick command).
     pub action: Option<Action>,
+    /// Multi-line pasted text held back for confirmation, with the bracketed-paste mode
+    /// that was active when it was pasted.
+    pub pending_paste: Option<(String, bool)>,
 }
 
 pub fn cell_size(ctx: &egui::Context, font_size: f32) -> Vec2 {
@@ -577,6 +622,7 @@ pub fn show(
     alive: bool,
     find: Option<&FindHighlights>,
     keywords: Option<&keywords::CompiledHighlights>,
+    confirm_multiline_paste: bool,
 ) -> TermResponse {
     let mut out = TermResponse::default();
     let id = *view.id.get_or_insert_with(|| {
@@ -718,6 +764,18 @@ pub fn show(
                 // and Ctrl+Shift+V (and the menu) copy and paste, as in other terminals there.
                 // Windows Terminal's habits also work there: Ctrl+C copies while text is
                 // selected, and Ctrl+V pastes.
+                Event::Paste(text)
+                    if alive && confirm_multiline_paste && is_multiline_paste(&text) =>
+                {
+                    let requested =
+                        PASTE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    if cfg!(target_os = "macos") || cfg!(windows) || shift || requested {
+                        out.pending_paste = Some((text, mode.contains(TermMode::BRACKETED_PASTE)));
+                    } else {
+                        typed.push(0x16); // Ctrl+V
+                    }
+                }
                 Event::Paste(text) if alive => {
                     let requested =
                         PASTE_REQUESTED.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -1875,5 +1933,32 @@ mod color_override_tests {
         );
         assert_eq!(fg, Color32::from_rgb(0, 0, 128));
         assert_eq!(bg, Some(scheme.ansi[2]));
+    }
+}
+
+#[cfg(test)]
+mod paste_confirm_tests {
+    use super::*;
+
+    #[test]
+    fn multiline_detection_ignores_single_trailing_newline() {
+        assert!(!is_multiline_paste("ls -la"));
+        assert!(!is_multiline_paste("ls -la\n"));
+        assert!(!is_multiline_paste("ls -la\r\n"));
+        assert!(is_multiline_paste("a\nb"));
+        assert!(is_multiline_paste("a\r\nb\r\n"));
+        assert!(is_multiline_paste("a\rb"));
+        assert_eq!(paste_line_count("a\nb\n"), 2);
+        assert_eq!(paste_line_count("a\nb\nc"), 3);
+        assert_eq!(paste_line_count("single"), 1);
+    }
+
+    #[test]
+    fn preview_escapes_controls_and_truncates() {
+        assert_eq!(paste_preview("a\x03b\nc", 12, 2000), "a<03>b\nc");
+        let p = paste_preview("1\n2\n3\n4", 2, 2000);
+        assert!(p.starts_with("1\n2"));
+        assert!(p.contains("2 more lines"));
+        assert!(paste_preview(&"x".repeat(50), 12, 10).ends_with('…'));
     }
 }

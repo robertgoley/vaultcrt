@@ -140,6 +140,10 @@ SFTP transfers (SFTP panel):
 - If a destination file already exists, the panel asks **Overwrite**, **Skip**, or **Cancel**, with an **Apply to all** checkbox for the rest of the queue.
 - Symbolic links are not followed during recursive transfers: they are skipped and reported in the status line. Folder recursion stops at 32 levels. Every downloaded entry, including entries inside folders, must be a single safe file name (`safe_local_download_path`); names containing path separators, `..`, or a Windows drive prefix are refused. Windows OpenSSH drive roots (`C:`, `D:`, ...) can still be browsed from the virtual root `/`, but a drive root itself is not downloaded as a folder because `C:` is not a safe local folder name.
 
+Multi-line paste confirmation (Options -> Global Options -> General -> Paste; stored as `preferences.confirm_multiline_paste`):
+
+- `confirm_multiline_paste` (default `true`): when pasted text contains more than one line, VaultCRT shows a confirmation with the line count and a preview before sending it, with **Paste** and **Cancel** buttons. A single trailing line break does not count as a second line. Confirmed pastes are sent with the same encoding as any other paste: newlines normalized to CR, bracketed-paste markers when the remote application enabled bracketed paste, and control characters removed in bracketed mode. Set `false` to paste multiple lines immediately. Input sent programmatically (for example by the MCP test server) does not go through the paste path and is not affected.
+
 ### SSH host key verification
 
 VaultCRT verifies SSH host keys against its own `known_hosts` file in the config directory and against your `~/.ssh/known_hosts` (read-only). Both raw host keys and OpenSSH host certificates are supported.
