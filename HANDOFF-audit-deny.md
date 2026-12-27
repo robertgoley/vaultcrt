@@ -20,12 +20,15 @@ Add cargo audit and cargo deny (advisories, licenses, bans, sources) to VaultCRT
 ## Licenses found
 MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, 0BSD, BSL-1.0, Unlicense, MPL-2.0 (option-ext), OFL-1.1 and Ubuntu-font-1.0 (epaint_default_fonts). GPL-2.0-only (self_cell) and LGPL-2.1-or-later (r-efi) only as OR alternatives; not allowed outright.
 
+## Done since last WIP
+- .cargo/audit.toml ignores RUSTSEC-2026-0724 with reason; cargo audit exits 0 with 4 unmaintained warnings.
+- .github/workflows/audit.yml added (push main, PRs, daily 06:17 UTC; taiki-e/install-action pinned, cargo-audit 0.23.0, cargo-deny 0.22.3). actionlint and zizmor clean.
+- README: "Dependency audit" subsection under Build and test.
+- FEATURES_IN_PROGRESS.md: alpha.16 bullet.
+- THIRD_PARTY_NOTICES.md: added section 5 for crate dependency licenses (it previously listed only adapted source repositories).
+
 ## Next steps
-- Decide unmaintained reporting in deny.toml (no warn level exists; "none" or default "workspace" both pass here).
-- .cargo/audit.toml ignore for cargo audit.
-- CI workflow audit.yml (push main, PRs, daily schedule).
-- Cross-check THIRD_PARTY_NOTICES.md.
-- Docs: FEATURES_IN_PROGRESS.md alpha.16, README.
+- Run full local checks (fmt, check, clippy, test, mcp-test variants).
 - Full checks, rebase onto origin/main, merge to main without this file, watch CI.
 
 ## Open decisions

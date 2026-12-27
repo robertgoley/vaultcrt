@@ -1,0 +1,13 @@
+# cargo-audit configuration for VaultCRT.
+# Run locally: cargo audit
+# CI runs it alongside cargo deny (see .github/workflows/audit.yml).
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0724: zbus 5.19.0 (medium, CVSS 5.5), denial of service when a
+    # D-Bus message carries an unknown header field. Linux only. Pulled in by
+    # eframe -> accesskit_unix (AT-SPI accessibility) and keyring ->
+    # secret-service (Linux keychain). Fixed in zbus >= 6.9.0, a major version
+    # bump; dependents require zbus ^5 and no newer stable eframe/keyring moves
+    # to zbus 6. Ignored pending Robert's decision. Keep in sync with deny.toml.
+    "RUSTSEC-2026-0724",
+]

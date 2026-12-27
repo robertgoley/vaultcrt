@@ -143,3 +143,17 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
+
+---
+
+## 5. Rust crate dependencies
+
+VaultCRT's Rust dependencies (listed in `Cargo.lock`) are separate works used under their own licenses. Their licenses are checked by `cargo deny check licenses` (see `deny.toml`) and are limited to licenses compatible with distributing an MIT-licensed binary:
+
+- MIT, Apache-2.0, and Apache-2.0 WITH LLVM-exception
+- BSD-2-Clause, BSD-3-Clause, ISC, Zlib, 0BSD, BSL-1.0, and Unlicense
+- Unicode-3.0
+- MPL-2.0 (`option-ext`, used unmodified)
+- OFL-1.1 and Ubuntu-font-1.0 (the fonts bundled by `epaint_default_fonts`, egui's default fonts)
+
+`GPL-2.0-only` (`self_cell`) and `LGPL-2.1-or-later` (`r-efi`) appear only as alternatives in crates that are also offered under Apache-2.0 or MIT; VaultCRT uses those crates under the permissive option. Run `cargo deny list` to see each crate and its license.

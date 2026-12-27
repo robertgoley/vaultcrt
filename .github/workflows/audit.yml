@@ -1,0 +1,41 @@
+# Dependency advisory and license checks (cargo-audit and cargo-deny).
+#
+# Runs on pushes to main, on pull requests, and once a day so newly published
+# RustSec advisories and yanked crates are caught without a code change.
+name: Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # 06:17 UTC daily (01:17 AM ET in winter, 02:17 AM ET in summer)
+    - cron: "17 6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: cargo audit and cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      # Prebuilt binaries, pinned to the versions used locally.
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+
+      - name: cargo deny (advisories, licenses, bans, sources)
+        run: cargo deny --locked check advisories licenses bans sources
+
+      - name: cargo audit
+        run: cargo audit
