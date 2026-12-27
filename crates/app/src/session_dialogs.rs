@@ -24,6 +24,8 @@ pub struct ShorthandState {
     pub jump: String,
     pub logon: String,
     pub env: String,
+    /// Draft of the "Forward local variables" field; `None` shows the stored list.
+    pub env_send: Option<String>,
     pub preset: Option<Preset>,
     pub custom_algs_open: bool,
     pub effective_tab: bool,
@@ -578,7 +580,7 @@ impl SessionForm {
                 self.forwards.clear();
                 self.shorthand.reset_keys.push("forwards");
             }
-            "environment" => self.environment = None,
+            "environment" | "environment_send" => self.environment = None,
             "ssh_connect_timeout_secs" => self.ssh_connect_timeout_secs.clear(),
             "auto_reconnect" => self.auto_reconnect = None,
             "auto_reconnect_max_attempts" => self.auto_reconnect_max_attempts.clear(),
@@ -1325,11 +1327,43 @@ fn environment_ui(ui: &mut egui::Ui, form: &mut SessionForm, inherited: &Environ
     for w in sh::secretish_env_warnings(&current) {
         sui::warn_label(ui, w);
     }
+    ui.add_space(4.0);
+    ui.label("Forward local variables (names or patterns)");
+    let mut text = form
+        .shorthand
+        .env_send
+        .clone()
+        .unwrap_or_else(|| current.send.join(" "));
+    if ui
+        .add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("LANG LC_*")
+                .desired_width(260.0),
+        )
+        .changed()
+    {
+        match sh::parse_send_patterns(&text) {
+            Ok(send) => {
+                let mut next = form
+                    .environment
+                    .clone()
+                    .unwrap_or_else(|| inherited.clone());
+                next.send = send;
+                form.environment = Some(next);
+                form.shorthand.env_send = None;
+            }
+            Err(e) => {
+                sui::err_label(ui, e);
+                form.shorthand.env_send = Some(text);
+            }
+        }
+    }
     if form.environment.is_some() && ui.small_button("Inherit environment").clicked() {
         form.environment = None;
+        form.shorthand.env_send = None;
     }
     ui.label(
-        RichText::new("Sent with SSH env requests when the shell opens. The server must allow each name in AcceptEnv. Stored in plain text; do not use secrets.")
+        RichText::new("Forwarded variables are read from this computer's environment when the connection opens; their values are never saved. Nothing is forwarded unless listed here. Sent with SSH env requests when the shell opens. The server must allow each name in AcceptEnv. Stored in plain text; do not use secrets.")
             .small()
             .weak(),
     );

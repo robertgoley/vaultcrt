@@ -374,6 +374,10 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
                 text.push_str(&format!("    {keyword} {}\n", quote(list)));
             }
         }
+        if !cfg.environment.send.is_empty() {
+            let pats: Vec<String> = cfg.environment.send.iter().map(|p| quote(p)).collect();
+            text.push_str(&format!("    SendEnv {}\n", pats.join(" ")));
+        }
         if !cfg.environment.set.is_empty() {
             // unsafe_field already rejected control characters and double quotes.
             let pairs: Vec<String> = cfg
@@ -989,6 +993,43 @@ mod tests {
         let cfg = imported.resolve_session(id).unwrap().1;
         assert_eq!(cfg.ssh_algorithms, algs);
         assert!(cfg.allow_legacy_ssh_algorithms);
+    }
+
+    #[test]
+    fn send_environment_round_trips_through_ssh_config() {
+        use crate::shorthand::EnvironmentConfig;
+        let mut env = EnvironmentConfig::default();
+        env.set.insert("LANG".into(), "C".into());
+        env.send = vec!["LC_*".into(), "TZ".into()];
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        tree.roots.push(session(
+            "fwd",
+            SessionOverride {
+                host: Some("fwd.example.com".into()),
+                environment: Some(env.clone()),
+                ..Default::default()
+            },
+        ));
+        let out = export_ssh_config(&tree, &ExportScope::All);
+        assert!(
+            out.text.contains(
+                "    SendEnv LC_* TZ
+"
+            ),
+            "{}",
+            out.text
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, &out.text).unwrap();
+        let bundle = SshConfigImporter.import(&path).unwrap();
+        let mut imported = SessionTree::default();
+        imported.roots.clear();
+        merge_bundle(&mut imported, &bundle, None, "", DuplicatePolicy::Skip);
+        let id = imported.find_session_by_name("fwd").unwrap();
+        let cfg = imported.resolve_session(id).unwrap().1;
+        assert_eq!(cfg.environment, env);
     }
 }
 

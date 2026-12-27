@@ -224,6 +224,7 @@ Both are optional tables, omitted from `sessions.toml` when empty, and replaced 
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `environment.set` | map of `NAME` to value | empty | Sent as SSH `env` requests on the destination shell channel. The server must allow the name in `AcceptEnv`. Plain text; must not hold secrets. |
+| `environment.send` | list of names or `*`/`?` patterns | empty | `SendEnv`: at connect time, each local process environment variable whose name matches an entry is sent with its local value. `environment.set` wins on a name conflict. No built-in list: empty forwards nothing. Only names and patterns are stored, never the forwarded values. Entries use letters, digits, `_`, `*` and `?` (up to 128 characters); secret-looking entries get a non-blocking warning. The whole `environment` table is inherited or replaced as one unit. |
 | `ssh_algorithms.ciphers` | string | `""` | OpenSSH-style list: `a,b`, `+a`, `-a` or `^a`. Empty keeps the preset list. |
 | `ssh_algorithms.macs` | string | `""` | Same syntax. |
 | `ssh_algorithms.kex` | string | `""` | Same syntax. Key-exchange extension markers are always kept. |
@@ -264,7 +265,7 @@ These are not per-session profile fields, but they are stored in the same file a
 | `ClearAllForwardings`, `GatewayPorts`, `ExitOnForwardFailure` | ssh_config | Ignored |
 | `ProxyCommand` | ssh_config | Ignored |
 | `Match` blocks | ssh_config | Ignored (no warning) |
-| Environment | ssh_config `SetEnv`, `SendEnv` | `SetEnv` maps to `environment.set` (alpha.15); `SendEnv` has no field and is reported with an import warning |
+| Environment | ssh_config `SetEnv`, `SendEnv` | `SetEnv` maps to `environment.set` and `SendEnv` maps to `environment.send` (alpha.15) |
 | Remote command / no TTY | ssh_config `RemoteCommand`, `RequestTTY` | No field |
 | Crypto lists | ssh_config `Ciphers`, `MACs`, `KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` | The first four map to `ssh_algorithms` (alpha.15), resolved to explicit lists; legacy algorithms are kept and turn on the session's `allow_legacy_ssh_algorithms`; no `PubkeyAcceptedAlgorithms` field |
 | Compression | ssh_config `Compression` | No field |
@@ -302,7 +303,7 @@ Proposed additions, roughly in priority order:
    ```toml
    description = "Core router, rack 4"
    ```
-5. **Environment variables.** Implemented as `environment.set`; `send` is not implemented.
+5. **Environment variables.** Implemented as `environment.set` and `environment.send` (alpha.15).
    ```toml
    [overrides.environment]
    set = { LANG = "en_US.UTF-8" }

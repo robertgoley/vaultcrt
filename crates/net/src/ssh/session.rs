@@ -1800,6 +1800,21 @@ impl SshClient {
                 .await
                 .with_context(|| format!("send environment variable {name}"))?;
         }
+        // Forward local variables named by the profile's environment.send patterns.
+        // Values are read at connect time and never stored or logged; only the name
+        // appears in an error.
+        if !env.send.is_empty() {
+            let local: Vec<(String, String)> = std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect();
+            for (name, value) in env.forwarded(local.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            {
+                channel
+                    .set_env(false, name.as_str(), value.as_str())
+                    .await
+                    .with_context(|| format!("forward local environment variable {name}"))?;
+            }
+        }
         channel
             .request_pty(false, term_env, cols, rows, 0, 0, &[])
             .await

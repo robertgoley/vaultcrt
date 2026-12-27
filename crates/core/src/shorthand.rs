@@ -718,11 +718,15 @@ pub fn logon_looks_secret(a: &LogonAction) -> bool {
 pub struct EnvironmentConfig {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub set: BTreeMap<String, String>,
+    /// Local variable names or `*`/`?` patterns (`SendEnv`) forwarded with their local
+    /// values at connect time. Empty forwards nothing; there is no built-in list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub send: Vec<String>,
 }
 
 impl EnvironmentConfig {
     pub fn is_empty(&self) -> bool {
-        self.set.is_empty()
+        self.set.is_empty() && self.send.is_empty()
     }
 
     /// Validates every variable (also used for hand-edited files at connect time).
@@ -733,8 +737,100 @@ impl EnvironmentConfig {
         for (k, v) in &self.set {
             validate_env(k, v)?;
         }
+        if self.send.len() > MAX_ENV_VARS {
+            return Err(format!(
+                "at most {MAX_ENV_VARS} forwarded variable patterns"
+            ));
+        }
+        for p in &self.send {
+            validate_send_pattern(p)?;
+        }
         Ok(())
     }
+
+    /// Local variables to forward: every `(name, value)` in `local` whose name matches a
+    /// `send` pattern and is not already in `set` (`set` wins on conflicts).
+    pub fn forwarded<'a>(
+        &self,
+        local: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (name, value) in local {
+            if self.set.contains_key(name) || out.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            if self.send.iter().any(|p| glob_match(p, name)) {
+                out.push((name.to_string(), value.to_string()));
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+/// Case-sensitive `*`/`?` glob match for forwarded variable patterns.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// A forwarded-variable entry: a variable name that may contain `*` and `?`.
+pub fn validate_send_pattern(p: &str) -> R<()> {
+    let mut chars = p.chars();
+    let ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '*' || c == '?')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '*' | '?'))
+        && p.len() <= 128;
+    if !ok {
+        return Err(format!(
+            "{p:?}: forwarded variable names use letters, digits, '_', '*' and '?', up to 128 characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Parses a whitespace- or comma-separated list of forwarded variable names/patterns.
+pub fn parse_send_patterns(input: &str) -> R<Vec<String>> {
+    check_line(input, "forwarded variables")?;
+    let mut out: Vec<String> = Vec::new();
+    for tok in input.split(|c: char| c.is_whitespace() || c == ',') {
+        if tok.is_empty() {
+            continue;
+        }
+        validate_send_pattern(tok)?;
+        if !out.iter().any(|o| o == tok) {
+            out.push(tok.to_string());
+        }
+    }
+    if out.len() > MAX_ENV_VARS {
+        return Err(format!(
+            "at most {MAX_ENV_VARS} forwarded variable patterns"
+        ));
+    }
+    Ok(out)
 }
 
 pub(crate) fn validate_env(name: &str, value: &str) -> R<()> {
@@ -780,6 +876,7 @@ pub fn secretish_env_warning(name: &str) -> Option<String> {
 pub fn secretish_env_warnings(env: &EnvironmentConfig) -> Vec<String> {
     env.set
         .keys()
+        .chain(env.send.iter())
         .filter_map(|k| secretish_env_warning(k))
         .collect()
 }
@@ -1359,6 +1456,23 @@ pub fn parse_ssh_command(input: &str, tree: &SessionTree) -> R<SshCommand> {
                             };
                             o.ssh_connect_timeout_secs.get_or_insert(s);
                         }
+                        "sendenv" => {
+                            // Accumulates like OpenSSH; a leading '-' removes earlier patterns
+                            // that match.
+                            for tok in val.split(|c: char| c.is_whitespace() || c == ',') {
+                                if tok.is_empty() {
+                                    continue;
+                                }
+                                if let Some(pat) = tok.strip_prefix('-') {
+                                    env.send.retain(|e| !glob_match(pat, e));
+                                    continue;
+                                }
+                                validate_send_pattern(tok).map_err(err)?;
+                                if !env.send.iter().any(|e| e == tok) {
+                                    env.send.push(tok.to_string());
+                                }
+                            }
+                        }
                         "setenv" => {
                             let e = parse_environment(val).map_err(err)?;
                             for (k, v) in e.set {
@@ -1588,6 +1702,22 @@ fn fields() -> Vec<Field> {
             }
         }),
         field!(environment, |c| plain(&format_environment(&c.environment))),
+        Field {
+            key: "environment_send",
+            is_set: |o| o.environment.as_ref().is_some_and(|e| !e.send.is_empty()),
+            clear: |o| {
+                if let Some(e) = &mut o.environment {
+                    e.send.clear();
+                }
+            },
+            show: |c| {
+                if c.environment.send.is_empty() {
+                    "(none)".into()
+                } else {
+                    plain(&c.environment.send.join(" "))
+                }
+            },
+        },
         field!(keepalive_secs, |c| c.keepalive_secs.to_string()),
         field!(ssh_connect_timeout_secs, |c| c
             .ssh_connect_timeout_secs

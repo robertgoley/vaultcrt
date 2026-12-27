@@ -181,6 +181,7 @@ Inline jump hosts (Options -> Global Options -> General; stored as `preferences.
 Optional SSH environment and custom algorithm settings (inheritable, omitted when empty):
 
 - `[...environment.set]` (default empty): `NAME = "value"` pairs sent as SSH `env` requests before the remote shell starts. The server only accepts names allowed by its `AcceptEnv`. Values are stored in plain text in `sessions.toml`; names that look like secrets are accepted with a warning.
+- `[...environment.send]` (default empty): names or `*`/`?` patterns of local environment variables (`SendEnv`) forwarded to the SSH server with their local values when the connection opens, alongside `environment.set` (`set` wins on conflicts). Nothing is forwarded unless listed; there is no built-in list. Only the names and patterns are stored in `sessions.toml`; forwarded values are never saved or logged. The server must allow each name in `AcceptEnv`. Edited in Session Properties → Environment → **Forward local variables (names or patterns)**.
 - `[...ssh_algorithms]` (default empty): custom `ciphers`, `macs`, `kex` and `host_key` lists in OpenSSH syntax (`a,b`, `+a`, `-a`, `^a`). Legacy algorithms are accepted only when `allow_legacy_ssh_algorithms` is on. An invalid list makes the connection fail.
 
 Changing the vault passphrase in the app (Options -> Global Options -> General -> Local Vault Locking -> **Change Vault Passphrase...**):

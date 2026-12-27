@@ -317,7 +317,8 @@ pub struct ResolvedHost {
     pub algorithms: [Option<String>; 4],
     /// Arguments of the first SetEnv line.
     pub set_env: Option<Vec<String>>,
-    pub send_env: bool,
+    /// `SendEnv` arguments in order, including `-PATTERN` removals.
+    pub send_env: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -448,7 +449,7 @@ fn resolve(blocks: &[Block]) -> Vec<ResolvedHost> {
                             set_env_seen = true;
                             h.set_env = Some(args.clone());
                         }
-                        "sendenv" => h.send_env = true,
+                        "sendenv" => h.send_env.extend(args.iter().cloned()),
                         "certificatefile" if first => {
                             if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
                                 h.certificate_file = Some(value.clone());
@@ -660,12 +661,6 @@ fn session_from_host(h: &ResolvedHost) -> ImportedSession {
         }
         o.forwards = Some(h.forwards.clone());
     }
-    if h.send_env {
-        warnings.push(
-            "SendEnv not imported: VaultCRT has no setting for forwarding local environment variables"
-                .into(),
-        );
-    }
     if let Some(pairs) = &h.set_env {
         let mut env = crate::shorthand::EnvironmentConfig::default();
         super::algorithms::import_environment(
@@ -676,6 +671,37 @@ fn session_from_host(h: &ResolvedHost) -> ImportedSession {
         );
         if !env.is_empty() {
             o.environment = Some(env);
+        }
+    }
+    if !h.send_env.is_empty() {
+        let mut send: Vec<String> = Vec::new();
+        for arg in &h.send_env {
+            if let Some(pat) = arg.strip_prefix('-') {
+                send.retain(|e| !crate::shorthand::glob_match(pat, e));
+                continue;
+            }
+            if let Err(e) = crate::shorthand::validate_send_pattern(arg) {
+                warnings.push(format!("SendEnv: {e}; not imported"));
+                continue;
+            }
+            if !send.contains(arg) {
+                send.push(arg.clone());
+            }
+        }
+        if send.len() > crate::shorthand::MAX_ENV_VARS {
+            send.truncate(crate::shorthand::MAX_ENV_VARS);
+            warnings.push(format!(
+                "SendEnv: only the first {} patterns were imported",
+                crate::shorthand::MAX_ENV_VARS
+            ));
+        }
+        for p in &send {
+            if let Some(w) = crate::shorthand::secretish_env_warning(p) {
+                warnings.push(format!("SendEnv: {w}"));
+            }
+        }
+        if !send.is_empty() {
+            o.environment.get_or_insert_with(Default::default).send = send;
         }
     }
     {
@@ -1031,7 +1057,7 @@ Host *
     }
 
     #[test]
-    fn imports_setenv_and_reports_sendenv() {
+    fn imports_setenv_and_sendenv() {
         let b = import_text(
             "Host a\n SetEnv LANG=C.UTF-8 \"GREETING=hello there\" DB_PASSWORD=hunter2\n SetEnv IGNORED=1\n SendEnv LC_*\n",
         );
@@ -1046,8 +1072,28 @@ Host *
                 .iter()
                 .any(|w| w.contains("DB_PASSWORD") && w.contains("secret"))
         );
-        assert!(a.warnings.iter().any(|w| w.contains("SendEnv")));
+        assert_eq!(env.send, vec!["LC_*"]);
+        assert!(!a.warnings.iter().any(|w| w.contains("not imported")));
         assert!(!a.warnings.iter().any(|w| w.contains("hunter2")));
+    }
+
+    #[test]
+    fn sendenv_accumulates_and_honors_removal() {
+        let b = import_text(
+            "Host a\n SendEnv LANG\n SendEnv LC_* TZ API_TOKEN\n SendEnv -LC_*\n SendEnv TERM\nHost b\n SendEnv -LANG\nHost *\n SendEnv LANG\n",
+        );
+        let a = find(&b, "a").overrides.environment.unwrap();
+        assert_eq!(a.send, vec!["LANG", "TZ", "API_TOKEN", "TERM"]);
+        // Host * adds LANG for b, then nothing removes it... order: matching blocks in file
+        // order, so b's own "-LANG" comes before the later Host * "LANG".
+        let bb = find(&b, "b").overrides.environment.unwrap();
+        assert_eq!(bb.send, vec!["LANG"]);
+        let a2 = find(&b, "a");
+        assert!(
+            a2.warnings
+                .iter()
+                .any(|w| w.contains("API_TOKEN") && w.contains("secret"))
+        );
     }
 
     #[test]

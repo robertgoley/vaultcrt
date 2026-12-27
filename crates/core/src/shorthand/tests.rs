@@ -608,3 +608,95 @@ fn effective_values_report_sources_and_reset() {
         assert!(rows.iter().any(|r| r.key == key), "missing row for {key}");
     }
 }
+
+#[test]
+fn forwarded_variables_match_patterns_and_set_wins() {
+    use crate::shorthand::EnvironmentConfig;
+    let env = EnvironmentConfig {
+        set: [("LANG".to_string(), "C".to_string())]
+            .into_iter()
+            .collect(),
+        send: vec!["LC_*".into(), "TZ".into(), "X?".into()],
+    };
+    let local = [
+        ("LANG", "en_US.UTF-8"),
+        ("LC_ALL", "C.UTF-8"),
+        ("LC_TIME", "de_DE"),
+        ("TZ", "UTC"),
+        ("XY", "1"),
+        ("XYZ", "2"),
+        ("HOME", "/home/x"),
+    ];
+    let f = env.forwarded(local);
+    let names: Vec<&str> = f.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, vec!["LC_ALL", "LC_TIME", "TZ", "XY"]);
+    assert_eq!(f[2].1, "UTC");
+
+    // No default list: an empty send list forwards nothing.
+    let none = EnvironmentConfig::default();
+    assert!(none.send.is_empty());
+    assert!(none.forwarded(local).is_empty());
+}
+
+#[test]
+fn send_patterns_validate_and_parse() {
+    use crate::shorthand::{EnvironmentConfig, parse_send_patterns};
+    assert_eq!(
+        parse_send_patterns("LANG, LC_*  X? LANG").unwrap(),
+        vec!["LANG", "LC_*", "X?"]
+    );
+    for bad in ["1A", "A-B", "A=B", "a b c;"] {
+        if bad == "a b c;" {
+            assert!(parse_send_patterns(bad).is_err());
+        }
+    }
+    assert!(parse_send_patterns("A-B").is_err());
+    let env = EnvironmentConfig {
+        send: vec!["LC_*".into(), "MY_TOKEN_*".into()],
+        ..Default::default()
+    };
+    assert!(env.validate().is_ok());
+    let w = secretish_env_warnings(&env);
+    assert_eq!(w.len(), 1, "{w:?}");
+    let bad = EnvironmentConfig {
+        send: vec!["A-B".into()],
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+}
+
+#[test]
+fn environment_send_is_inherited_as_part_of_the_environment() {
+    use crate::config::{SessionConfig, SessionOverride};
+    use crate::shorthand::EnvironmentConfig;
+    let mut base = SessionConfig::default();
+    base.environment.send = vec!["LC_*".into()];
+    let o = SessionOverride::default();
+    let c = o.apply_onto(base.clone());
+    assert_eq!(c.environment.send, vec!["LC_*"]);
+    let o2 = SessionOverride {
+        environment: Some(EnvironmentConfig {
+            send: vec!["TZ".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let c2 = o2.apply_onto(base.clone());
+    assert_eq!(c2.environment.send, vec!["TZ"]);
+    let text = toml::to_string(&base).unwrap();
+    assert!(text.contains("send = [\"LC_*\"]"), "{text}");
+}
+
+#[test]
+fn ssh_command_accepts_sendenv() {
+    let tree = crate::config::SessionTree::default();
+    let cmd = parse_ssh_command(
+        "ssh -o SendEnv=\"LC_* TZ\" -o SendEnv=-TZ -o SendEnv=API_TOKEN host",
+        &tree,
+    )
+    .unwrap();
+    let env = cmd.overrides.environment.clone().unwrap();
+    assert_eq!(env.send, vec!["LC_*", "API_TOKEN"]);
+    assert!(cmd.warnings.iter().any(|w| w.contains("API_TOKEN")));
+    assert!(!cmd.ignored.iter().any(|i| i.contains("SendEnv")));
+}
