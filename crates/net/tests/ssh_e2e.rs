@@ -1613,8 +1613,10 @@ async fn connect_timeout_excludes_host_key_prompt_time() {
 
 // Agent forwarding ------------------------------------------------------------
 
+#[cfg(unix)]
 static AGENT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg(unix)]
 #[derive(Clone)]
 struct AgentFwdHandler {
     handle: Arc<Mutex<Option<server::Handle>>>,
@@ -1681,6 +1683,7 @@ impl server::Handler for AgentFwdHandler {
     }
 }
 
+#[cfg(unix)]
 struct AgentFwdServer {
     opened: Arc<Mutex<Option<bool>>>,
 }
@@ -1695,6 +1698,7 @@ impl server::Server for AgentFwdServer {
     }
 }
 
+#[cfg(unix)]
 async fn start_agent_fwd_server() -> (SocketAddr, Arc<Mutex<Option<bool>>>) {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).unwrap();
