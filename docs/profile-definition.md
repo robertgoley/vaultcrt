@@ -4,7 +4,7 @@
 
 **Status.** Descriptive for the current schema on `main` (released as `v0.1.0-alpha.15`). The [Shorthand configuration UI](#6-shorthand-configuration-ui-implemented) is implemented. The [recommended schema additions](#5-gaps-and-recommended-schema-additions) are proposals except `environment` and `ssh_algorithms`, which are implemented.
 
-**See also.** [securecrt-import-definition.md](securecrt-import-definition.md) and [ssh_config-import-definition.md](ssh_config-import-definition.md), the format specs for the two importers (backlog #7).
+**See also.** [securecrt-import-definition.md](securecrt-import-definition.md) and [ssh_config-import-definition.md](ssh_config-import-definition.md), the format specs for the two importers (backlog #7). [conditional-rules-design.md](conditional-rules-design.md) is a proposal (not implemented) for runtime conditional rules and native checks, planned with the alpha.17 `ssh_config` work. [conditional-rules-design.md](conditional-rules-design.md) is a proposal (not implemented) for runtime conditional rules and native checks, planned with the alpha.17 `ssh_config` work.
 
 **Maintenance.** When a session field is added, renamed or given new inheritance behavior, or when an importer or exporter starts or stops mapping a key, update the field tables, the mapping columns and the gap list, and add a line to the revision history in the same commit.
 
@@ -21,6 +21,8 @@
 | 2026-12-27 | 0.3 | Alpha.15 importer fixes: updated the mapping columns and gap list for keepalive, certificate, agent forwarding, connect timeout, color scheme, auth method, jump hosts and forwards. |
 | 2026-12-27 | 0.4 | Alpha.15: importers and exporter map `environment` and `ssh_algorithms`; unmatched inline jump hops become sessions in `Imported jump hosts`; secret-looking environment names warn instead of being refused; added `preferences.resolve_inline_jumps_via_ssh_config`. |
 | 2026-12-27 | 0.5 | Alpha.15 released (`v0.1.0-alpha.15`). Recorded that imported legacy algorithm lists turn on `allow_legacy_ssh_algorithms`, corrected the jump-host mapping for unmatched inline hops, noted `-o SendEnv=` in the pasted ssh command, and fixed the `environment.send` example. |
+| 2026-12-27 | 0.6 | Linked the proposed [conditional rules design](conditional-rules-design.md) (not implemented). |
+| 2026-12-27 | 0.6 | Linked the proposed [conditional rules design](conditional-rules-design.md) (not implemented). |
 
 ## Contents
 
