@@ -11,6 +11,7 @@
 | Date | Revision | Summary |
 |---|---|---|
 | 2026-12-27 | 0.1 | Initial proposal for conditional rules, native checks and the optional failed-check warning dialog. |
+| 2026-12-27 | 0.2 | Recorded Robert's decision to leave rule precedence and rule list inheritance as written for now. Marked open questions 1 and 2 resolved. |
 
 ## Contents
 
@@ -68,9 +69,13 @@ Each rule is a table with:
 
 ### 2.2 Inheritance of rule lists
 
+**Decided for now (Robert, 2026-12-27):** leave inheritance as written.
+
 Unlike most list fields, `rules` is proposed to **accumulate** rather than replace: the effective rule list is the `Default` rules, then each ancestor folder's rules from outermost to innermost, then the session's own rules. A level that wants to drop inherited rules sets `rules_inherit = false`, which discards rules from less specific levels. This keeps a folder-wide "use the bastion off the VPN" rule working for sessions that add rules of their own.
 
 ### 2.3 Precedence: recommended behavior
+
+**Decided for now (Robert, 2026-12-27):** "Leave inheritance as is for now. That only matters when imports are more of the profile than created profiles." The precedence below stays as written. One consequence: a flattened imported session that stores a value on the session itself will not pick up a folder-level rule for that field. This may be revisited if imported profiles come to dominate over profiles created in VaultCRT.
 
 VaultCRT inheritance is "most specific level wins" (session over folder over `Default`). OpenSSH is "first obtained value wins" in file order. The recommendation combines them:
 
@@ -329,8 +334,8 @@ There is no "remember my choice" option in this proposal, so the dialog cannot s
 
 ## 9. Open questions
 
-1. **Precedence across levels.** This proposal recommends "more specific level wins, and a stored session value beats inherited rules". The alternative is strict OpenSSH order (global rules first, first value wins overall). Which should alpha.17 use?
-2. **Rule list inheritance.** Should `rules` accumulate across levels with a `rules_inherit = false` opt-out (proposed), or replace like other lists?
+1. ~~**Precedence across levels.** This proposal recommends "more specific level wins, and a stored session value beats inherited rules". The alternative is strict OpenSSH order (global rules first, first value wins overall). Which should alpha.17 use?~~ Resolved for now (2026-12-27): leave the precedence in §2.3 as written. Flattened imported sessions that store values will not pick up folder-level rules for those fields, so this may be revisited if imported profiles dominate.
+2. ~~**Rule list inheritance.** Should `rules` accumulate across levels with a `rules_inherit = false` opt-out (proposed), or replace like other lists?~~ Resolved for now (2026-12-27): leave the rule list inheritance in §2.2 as written.
 3. **`Match exec` execution.** Confirm the proposal that running imported `exec` commands is opt-in and off by default, and decide whether user-written `exec` rules, if allowed at all, follow the same switch.
 4. **Refused connections.** Should a refused TCP connection count as "not reachable" (proposed) or as "host is up"?
 5. **Interface state.** Should `interface_up` require the interface to be up only, or also to have an assigned non-link-local address, which better matches "VPN connected"?
