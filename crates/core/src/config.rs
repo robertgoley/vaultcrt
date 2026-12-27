@@ -1160,6 +1160,10 @@ pub struct AppPreferences {
     /// Default `true`.
     #[serde(default = "default_true")]
     pub confirm_multiline_paste: bool,
+    /// Show terminal bell alerts: a brief flash on the active terminal and a marker on
+    /// background tabs. Default `true`.
+    #[serde(default = "default_true")]
+    pub bell_alerts: bool,
 }
 
 impl Default for AppPreferences {
@@ -1171,6 +1175,7 @@ impl Default for AppPreferences {
             osc52_clipboard_policy: Osc52ClipboardPolicy::Disabled,
             vault_auto_lock_minutes: 0,
             confirm_multiline_paste: true,
+            bell_alerts: true,
         }
     }
 }
@@ -3348,5 +3353,19 @@ mod paste_pref_tests {
         assert!(!off.confirm_multiline_paste);
         let text = toml::to_string(&off).unwrap();
         assert!(text.contains("confirm_multiline_paste = false"));
+    }
+}
+
+#[cfg(test)]
+mod bell_pref_tests {
+    use super::*;
+
+    #[test]
+    fn bell_alerts_default_on_and_round_trip() {
+        assert!(AppPreferences::default().bell_alerts);
+        let legacy: AppPreferences = toml::from_str("").unwrap();
+        assert!(legacy.bell_alerts);
+        let off: AppPreferences = toml::from_str("bell_alerts = false").unwrap();
+        assert!(!off.bell_alerts);
     }
 }

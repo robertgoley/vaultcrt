@@ -141,7 +141,40 @@ struct SessionTab {
     sink: Option<vaultcrt_net::OutputSink>,
     /// Reconnect bookkeeping.
     reconnect: ReconnectState,
+    /// Last `bell_at` observed by the UI.
+    bell_seen: Option<std::time::Instant>,
+    /// A bell rang while this tab was in the background; cleared when it becomes active.
+    bell_marker: bool,
+    /// Until when the active terminal shows the bell flash.
+    bell_flash_until: Option<std::time::Instant>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BellAlert {
+    None,
+    Flash,
+    Mark,
+}
+
+/// What to do when the UI observes a tab's `bell_at`.
+fn bell_alert(
+    bell: Option<std::time::Instant>,
+    seen: Option<std::time::Instant>,
+    is_active: bool,
+    enabled: bool,
+) -> BellAlert {
+    if !enabled || bell.is_none() || bell == seen {
+        return BellAlert::None;
+    }
+    if is_active {
+        BellAlert::Flash
+    } else {
+        BellAlert::Mark
+    }
+}
+
+/// How long the visual bell flash lasts.
+const BELL_FLASH: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Per-tab reconnect state.
 #[derive(Default)]
@@ -1296,6 +1329,9 @@ impl VaultCRTApp {
                 connect_spec: None,
                 sink: None,
                 reconnect: ReconnectState::default(),
+                bell_seen: None,
+                bell_marker: false,
+                bell_flash_until: None,
             },
         );
         self.dock_state.push_to_focused_leaf(id);
@@ -1952,6 +1988,37 @@ impl VaultCRTApp {
                     self.sftp_panel.transfer = None;
                     self.sftp_panel.set_error(err);
                 }
+            }
+        }
+    }
+
+    /// Detects new terminal bells. A bell on the active tab starts a brief flash; a bell on a
+    /// background tab marks its title until the tab is focused.
+    fn poll_bells(&mut self, ctx: &egui::Context) {
+        let enabled = self.tree.preferences.bell_alerts;
+        let active = self.active_tab;
+        let now = std::time::Instant::now();
+        for (id, tab) in self.tabs.iter_mut() {
+            let bell = tab.shared.notes.lock().bell_at;
+            let is_active = active == Some(*id);
+            if is_active {
+                tab.bell_marker = false;
+            }
+            match bell_alert(bell, tab.bell_seen, is_active, enabled) {
+                BellAlert::None => {}
+                BellAlert::Flash => {
+                    tab.bell_flash_until = Some(now + BELL_FLASH);
+                    ctx.request_repaint();
+                }
+                BellAlert::Mark => {
+                    tab.bell_marker = true;
+                    ctx.request_repaint();
+                }
+            }
+            tab.bell_seen = bell;
+            if !enabled {
+                tab.bell_marker = false;
+                tab.bell_flash_until = None;
             }
         }
     }
@@ -3976,6 +4043,7 @@ struct TermTabViewer<'a> {
     confirm_multiline_paste: bool,
     /// Multi-line paste held back for confirmation.
     pending_paste: Option<(Uuid, String, bool)>,
+    bell_alerts: bool,
 }
 
 impl TabViewer for TermTabViewer<'_> {
@@ -3986,11 +4054,17 @@ impl TabViewer for TermTabViewer<'_> {
     }
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        self.tabs
-            .get(tab)
-            .map(|t| t.title.clone())
-            .unwrap_or_else(|| "Terminal".into())
-            .into()
+        let Some(t) = self.tabs.get(tab) else {
+            return "Terminal".into();
+        };
+        if self.bell_alerts && t.bell_marker && *self.active_tab != Some(*tab) {
+            egui::WidgetText::from(
+                egui::RichText::new(format!("{} ●", t.title))
+                    .color(egui::Color32::from_rgb(240, 180, 60)),
+            )
+        } else {
+            t.title.clone().into()
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab_id: &mut Self::Tab) {
@@ -4061,6 +4135,21 @@ impl TabViewer for TermTabViewer<'_> {
             self.confirm_multiline_paste,
         );
 
+        if let Some(until) = tab.bell_flash_until {
+            let now = std::time::Instant::now();
+            if self.bell_alerts && now < until {
+                let left = (until - now).as_secs_f32() / BELL_FLASH.as_secs_f32();
+                let alpha = (90.0 * left.clamp(0.0, 1.0)) as u8;
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                );
+                ui.ctx().request_repaint_after(until - now);
+            } else {
+                tab.bell_flash_until = None;
+            }
+        }
         if resp.activated {
             *self.active_tab = Some(*tab_id);
             self.registry.set_active(*tab_id);
@@ -4250,6 +4339,7 @@ impl eframe::App for VaultCRTApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events();
         self.poll_vault_auto_lock(ui.ctx());
+        self.poll_bells(ui.ctx());
         self.poll_osc52_clipboard(ui.ctx());
         let mut button_event: Option<ButtonBarEvent> = None;
 
@@ -4435,6 +4525,7 @@ impl eframe::App for VaultCRTApp {
                     middle_clicked_tabs: Vec::new(),
                     confirm_multiline_paste: self.tree.preferences.confirm_multiline_paste,
                     pending_paste: None,
+                    bell_alerts: self.tree.preferences.bell_alerts,
                 };
                 DockArea::new(&mut self.dock_state)
                     .style(Style::from_egui(ui.style().as_ref()))
@@ -4530,6 +4621,7 @@ mod middle_click_close_tests {
             middle_clicked_tabs: Vec::new(),
             confirm_multiline_paste: false,
             pending_paste: None,
+            bell_alerts: true,
         };
         f(&mut viewer)
     }
@@ -4639,6 +4731,7 @@ mod middle_click_close_tests {
                     middle_clicked_tabs: Vec::new(),
                     confirm_multiline_paste: false,
                     pending_paste: None,
+                    bell_alerts: true,
                 };
                 DockArea::new(dock)
                     .style(Style::from_egui(ui.style().as_ref()))
@@ -4776,5 +4869,27 @@ mod reconnect_tests {
         assert!(!reconnect_allowed_after(ConnectFailure::Cancelled));
         assert!(reconnect_allowed_after(ConnectFailure::Timeout));
         assert!(reconnect_allowed_after(ConnectFailure::Other));
+    }
+}
+
+#[cfg(test)]
+mod bell_alert_tests {
+    use super::*;
+
+    #[test]
+    fn new_bells_flash_active_tab_and_mark_background_tabs() {
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_millis(5);
+        // No bell yet.
+        assert_eq!(bell_alert(None, None, true, true), BellAlert::None);
+        // New bell on the active tab flashes; on a background tab it marks the tab.
+        assert_eq!(bell_alert(Some(t0), None, true, true), BellAlert::Flash);
+        assert_eq!(bell_alert(Some(t0), None, false, true), BellAlert::Mark);
+        // Same bell is not reported twice.
+        assert_eq!(bell_alert(Some(t0), Some(t0), true, true), BellAlert::None);
+        assert_eq!(bell_alert(Some(t1), Some(t0), false, true), BellAlert::Mark);
+        // Disabled alerts never flash or mark.
+        assert_eq!(bell_alert(Some(t0), None, true, false), BellAlert::None);
+        assert_eq!(bell_alert(Some(t0), None, false, false), BellAlert::None);
     }
 }

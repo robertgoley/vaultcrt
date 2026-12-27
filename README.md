@@ -144,6 +144,10 @@ Multi-line paste confirmation (Options -> Global Options -> General -> Paste; st
 
 - `confirm_multiline_paste` (default `true`): when pasted text contains more than one line, VaultCRT shows a confirmation with the line count and a preview before sending it, with **Paste** and **Cancel** buttons. A single trailing line break does not count as a second line. Confirmed pastes are sent with the same encoding as any other paste: newlines normalized to CR, bracketed-paste markers when the remote application enabled bracketed paste, and control characters removed in bracketed mode. Set `false` to paste multiple lines immediately. Input sent programmatically (for example by the MCP test server) does not go through the paste path and is not affected.
 
+Terminal bell alerts (Options -> Global Options -> General -> Terminal bell; stored as `preferences.bell_alerts`):
+
+- `bell_alerts` (default `true`): when a program rings the terminal bell (BEL) in the active terminal, the terminal flashes briefly (about 300 ms). A bell in a background tab adds a `●` marker to that tab's title, which clears when the tab becomes active. Set `false` to ignore bells visually. Bell alerts do not play a sound, and VaultCRT does not keep repainting while idle after a flash ends.
+
 ### SSH host key verification
 
 VaultCRT verifies SSH host keys against its own `known_hosts` file in the config directory and against your `~/.ssh/known_hosts` (read-only). Both raw host keys and OpenSSH host certificates are supported.
