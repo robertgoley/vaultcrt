@@ -1,0 +1,377 @@
+# VaultCRT Profile Definition
+
+**Purpose.** This is the living reference for VaultCRT's native session/profile model: what `sessions.toml` stores today, how `Default` and folder inheritance resolve it, and how the SecureCRT and OpenSSH `ssh_config` importers and the `ssh_config` exporter map onto it. It then lists the imported concepts that have no native field yet, recommends schema additions, and proposes shorthand configuration UI elements.
+
+**Status.** Descriptive for the current schema as of `main` at `e8906db` (the alpha.13 feature set, not yet tagged). Everything under [Recommended schema additions](#5-recommended-schema-additions) and [Shorthand configuration UI](#6-shorthand-configuration-ui-proposed-pending-roberts-choice) is a proposal, not implemented.
+
+**See also.** [securecrt-import-definition.md](securecrt-import-definition.md) and [ssh_config-import-definition.md](ssh_config-import-definition.md), the format specs for the two importers (backlog #7).
+
+**Maintenance.** When a session field is added, renamed or given new inheritance behavior, or when an importer or exporter starts or stops mapping a key, update the field tables, the mapping columns and the gap list, and add a line to the revision history in the same commit.
+
+## Revision history
+
+| Date | Revision | Summary |
+|---|---|---|
+| 2026-12-27 | 0.1 | Initial version. Documents the `sessions.toml` schema at `e8906db`, import/export mappings, the gap list, recommended schema additions, and shorthand UI candidates pending Robert's choice. |
+
+## Contents
+
+1. [Storage and file layout](#1-storage-and-file-layout)
+2. [Inheritance model](#2-inheritance-model)
+3. [Current session fields](#3-current-session-fields)
+4. [Other top-level tables](#4-other-top-level-tables)
+5. [Gaps and recommended schema additions](#5-gaps-and-recommended-schema-additions)
+6. [Shorthand configuration UI (Proposed, pending Robert's choice)](#6-shorthand-configuration-ui-proposed-pending-roberts-choice)
+7. [Compatibility and secret rules](#7-compatibility-and-secret-rules)
+8. [Open questions](#8-open-questions)
+
+---
+
+## 1. Storage and file layout
+
+All saved sessions live in `sessions.toml` in the VaultCRT config directory (overridable with `--config-dir`). The model is in `crates/core/src/config.rs`; the root type is `SessionTree`. The file is written atomically (sibling temp file, fsync, rename) with `0600` permissions on Unix. Window geometry and panel layout are kept separately in `ui_state.toml`.
+
+There is **no schema version field** today. Every struct uses `#[serde(default)]`, so missing keys take built-in defaults, and unknown keys are ignored when reading (and therefore dropped the next time an older build saves the file).
+
+Top-level layout:
+
+```toml
+[default_session]          # SessionConfig: concrete values, the root of inheritance
+# ... all session fields ...
+
+[[roots]]                  # SessionNode, kind = "session" or "folder", in display order
+kind = "session"
+id = "6f1c…"               # stable UUID
+name = "Local Shell"
+[roots.overrides]          # SessionOverride: only the fields this node sets
+protocol = "local-shell"
+
+[[roots]]
+kind = "folder"
+id = "0b7e…"
+name = "Lab"
+[roots.defaults]           # SessionOverride applied to everything inside the folder
+username = "admin"
+
+[[roots.children]]         # nested nodes; folders may nest to any depth
+kind = "session"
+id = "9a2d…"
+name = "lab-router-01 (SSH)"
+[roots.children.overrides]
+protocol = "ssh2"
+host = "10.0.0.1"
+
+[button_bar]               # Button Bar groups
+[preferences]              # application-wide UI preferences
+[[highlight_sets]]         # named keyword highlight sets
+[[command_groups]]         # Command Manager
+[[color_schemes]]          # custom color schemes
+[keymap]                   # keyboard shortcut overrides
+```
+
+Node identity: every folder and session has a UUID `id` and a display `name`. Jump-host references point at `id`, so renaming or moving a session keeps its references valid. Session names are not required to be unique.
+
+## 2. Inheritance model
+
+Resolution order for a session (`SessionTree::resolve_session`):
+
+1. Start from `default_session` (a full `SessionConfig`).
+2. Apply the `defaults` of each ancestor folder, outermost folder first.
+3. Apply the session's own `overrides`.
+
+Each override field is `Option<T>`. `None` (the key is absent) means **inherit**; `Some(value)` means **replace**. Rules that differ from plain replacement:
+
+| Field | Override behavior |
+|---|---|
+| `protocol` | Setting the protocol also resets `port` to that protocol's default port (SSH2 22, Telnet 23, Raw 23, others 0) unless the same override also sets `port`. |
+| `font_family`, `certificate_file`, `highlight_set` | `Some("")` (or whitespace) **clears** the value back to unset / no highlight set, instead of inheriting. |
+| `foreground_color`, `background_color` | `Some("")` clears back to the color scheme's color. Invalid colors are normalized away. |
+| `font_size` | Clamped to 8.0–32.0. |
+| `logging` | Field-wise merge: each `Some` sub-field of `SessionLogOverride` replaces that one logging setting. |
+| `log_file` | Legacy. If set and `logging.file_template` is still unset, it also becomes the log file template. |
+| `forwards`, `jump_hosts`, `logon_actions` | Whole-list replacement. `Some([])` clears an inherited list. |
+| `identity_file`, `credential_ref`, `proxy_jump`, `host`, `username` | Plain replacement when present. An empty string is stored as-is by the model; the Session Edit dialog writes `None` (inherit) when the field is left blank, so there is no UI way to override an inherited value with "empty". |
+
+Imported sessions are stored as overrides under the chosen target folder, so they inherit that folder's defaults and `default_session` for anything the source did not set. The SecureCRT importer fills defaults from `Default.ini` per key when a session leaves a key unset; it does not rewrite `default_session`.
+
+## 3. Current session fields
+
+Types: `SessionConfig` holds concrete values; `SessionOverride` holds the same fields as options. "Default" is the built-in value in `SessionConfig::default()`. Enum values are written in kebab-case (`local-shell`, `public-key`, `xterm256-color`).
+
+Mapping columns describe **what the current code does** at `e8906db`: "SecureCRT import" = `crates/core/src/import/securecrt.rs`, "ssh_config import" = `crates/core/src/import/ssh_config.rs`, "ssh_config export" = `crates/core/src/export/ssh_config.rs`. "—" means not mapped.
+
+### 3.1 Connection
+
+| Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
+|---|---|---|---|---|---|---|
+| `protocol` | `ssh2`, `telnet`, `raw`, `local-shell`, `mock`, `serial` (stub) | `ssh2` | Replace; also resets port to protocol default unless port is set too | `Protocol Name`: SSH2; SSH1 → SSH2 with warning; Telnet/Telnet-S → Telnet; Raw; Local Shell/Local; anything else → SSH2 with warning | Always `ssh2` | Only SSH2 sessions are exported; others are skipped and listed |
+| `host` | string | `""` | Replace | `Hostname` | `HostName` (`%h` → alias), else the alias | `HostName` (omitted when equal to the alias) |
+| `port` | u16 | 22 | Replace | `[SSH2] Port`, `[TELNET] Port`, `[RAW] Port`; else protocol default for non-SSH2 | `Port`, else 22 | `Port` when not 22 |
+| `username` | string | `""` | Replace | `Username` | `User` | `User` when non-empty |
+
+### 3.2 Authentication
+
+| Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
+|---|---|---|---|---|---|---|
+| `auth_method` | `auto`, `password`, `public-key`, `agent`, `keyboard-interactive`, `kerberos-gssapi` (stub), `pkcs11` (stub) | `auto` | Replace | `public-key` when `Use Identity File` ≠ 0 and an identity file is set; otherwise inherit | `public-key` when an `IdentityFile` is set; otherwise inherit | — |
+| `identity_file` | optional string (path) | unset | Replace | `Identity Filename V2`, else `Identity Filename` | First `IdentityFile` only (`none` → unset) | `IdentityFile` |
+| `certificate_file` | optional string (path to `*-cert.pub`) | unset | Replace; `""` clears | — | — (connect-time `~/.ssh/config` lookup still applies) | — |
+| `credential_ref` | optional string: key in the credential store, `local://<key>`, or `openbao://…` (stub) | unset | Replace | — (saved `Password` / `Password V2` blobs are never imported; warning) | — | Never written |
+| `allow_legacy_ssh_algorithms` | bool | `false` | Replace | — | — | — |
+| `forward_agent` | bool | `false` | Replace | — (`Enable Agent Forwarding` not read) | — (`ForwardAgent` not read) | — |
+
+Passwords and key passphrases are never stored in `sessions.toml`. `credential_ref` only names an entry in the OS keyring or the encrypted `vault.enc`.
+
+### 3.3 Jump hosts
+
+| Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
+|---|---|---|---|---|---|---|
+| `jump_hosts` | list of `{ kind = "session", session_id = "…" }` or `{ kind = "spec", spec = "[user@]host[:port]" }`, outermost hop first | `[]` | Whole-list replace | `Firewall Name` = `Session:<path>` with `Use Firewall` ≠ 0 → `session` reference resolved after insertion; named firewalls → warning | `ProxyJump` tokens: bare imported alias → `session`; tokens with user/port → `spec` | `ProxyJump`, session references written as their exported alias |
+| `proxy_jump` | optional string, legacy comma-separated specs | unset | Replace | — | — | Used only when `jump_hosts` is empty (legacy fallback) |
+| `reuse_auth_on_jump_hosts` | bool | `false` | Replace | — | — | — |
+
+`SessionTree::effective_jump_entries` uses `jump_hosts` when non-empty, otherwise splits legacy `proxy_jump` on commas into `spec` entries (`none` ignored). `resolve_jump_chain` expands `session` references recursively (a jump session's own jumps come first), and rejects cycles, missing sessions, non-SSH2 jump sessions and jump sessions without a host. Each hop authenticates with its own credentials unless `reuse_auth_on_jump_hosts` is set.
+
+### 3.4 Port forwarding
+
+`forwards` is a list of `PortForward` tables. Whole-list replacement; default `[]`.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `kind` | `local`, `remote`, `dynamic` | `dynamic` | `-L`, `-R`, `-D` |
+| `bind_host` | string, may be a comma-separated list of addresses | `127.0.0.1` | Local bind for `-L`/`-D`, remote bind for `-R`; brackets around IPv6 are stripped |
+| `bind_port` | u16 | 1080 | |
+| `target_host` | string | `""` | Unused for `dynamic` |
+| `target_port` | u16 | 0 | Unused for `dynamic` |
+| `enabled` | bool | `true` | |
+| `allow_non_loopback` | bool | `false` | Required before a `-L`/`-D` listener may bind a non-loopback address |
+| `socks_username` | optional string | unset | RFC 1929 username for a `-D` listener |
+| `socks_password_secret_ref` | optional string | unset | Credential-store key for the SOCKS5 password; the password itself is never written |
+
+Import/export mapping:
+
+| Source | Behavior |
+|---|---|
+| SecureCRT `Port Forward Table V2` / `Port Forward Table` | Best-effort parse of `name\|bind:port\|host:port\|…` entries; a `reverse` marker makes it `remote`; empty target makes it `dynamic`. `Port Forward Table V3` and `Reverse Forward Table V2`/`V3` are not read. |
+| ssh_config `LocalForward`, `RemoteForward`, `DynamicForward` | TCP forms mapped; `*` bind → `0.0.0.0`; Unix-socket forms dropped silently. |
+| Export | One line per bind address; SOCKS5 auth settings produce a warning and are not written. |
+
+### 3.5 Keepalive, timeouts and reconnect
+
+| Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
+|---|---|---|---|---|---|---|
+| `keepalive_secs` | u64 seconds | 30 | Replace | — (`Idle NO-OP Check` / `Idle NO-OP Timeout` not read) | — (`ServerAliveInterval` not read) | `ServerAliveInterval` when > 0 |
+| `ssh_connect_timeout_secs` | u64 seconds, 0 disables | 15 | Replace | — | — (`ConnectTimeout` not read) | — |
+| `auto_reconnect` | bool | `false` | Replace | — | — | — |
+| `auto_reconnect_max_attempts` | u32 | 5 | Replace | — | — | — |
+| `anti_idle` | bool (Telnet/Raw only) | `false` | Replace | — | — | — |
+| `anti_idle_interval_secs` | u64 seconds | 60 | Replace | — | — | — |
+| `anti_idle_string` | string with send-string escapes; must not be a secret | `""` | Replace | — | — | — |
+
+### 3.6 Terminal and appearance
+
+| Field | Type | Default | Inheritance | SecureCRT import | ssh_config import | ssh_config export |
+|---|---|---|---|---|---|---|
+| `emulation` | `vt100`, `vt220`, `linux`, `xterm`, `xterm256-color` | `xterm256-color` | Replace | `Emulation` (VT100, VT220, Linux, Xterm, Xterm-256color); others → warning, inherit | — | — |
+| `color_scheme` | string (scheme name) | `"TernaryShell Dark"` | Replace | — (`Color Scheme` not read) | — | — |
+| `font_family` | optional string (family or `.ttf`/`.otf` path) | unset (built-in font) | Replace; `""` clears | `Font Name` | — | — |
+| `font_size` | f32, 8.0–32.0 | 14.0 | Replace, clamped | `Font Size` (absolute value, accepted if 6–96) | — | — |
+| `foreground_color` | optional HTML color | unset (scheme) | Replace; `""` clears | — | — | — |
+| `background_color` | optional HTML color | unset (scheme) | Replace; `""` clears | — | — | — |
+| `scrollback_lines` | usize | 10 000 | Replace | `Scrollback` | — | — |
+| `highlight_set` | optional string naming a `[[highlight_sets]]` entry | unset | Replace; `""` clears | — | — | — |
+
+### 3.7 Logging and recording
+
+`logging` is a `SessionLogConfig` table (override type `SessionLogOverride`, merged field by field).
+
+| Field | Type | Default | SecureCRT import | ssh_config import | ssh_config export |
+|---|---|---|---|---|---|
+| `logging.file_template` | optional string; tokens `%Y %M %D %h %m %s %H %S %%` | unset | `Log Filename V2`, else `Log Filename` (SecureCRT `${VDS_*}` placeholders are not translated) | — | — |
+| `logging.auto_start` | bool | `false` | `Start Log Upon Connect` ≠ 0 | — | — |
+| `logging.append` | bool | `true` | `Log Mode` ≠ 0 | — | — |
+| `logging.timestamp_lines` | bool | `false` | Always `false` (`Log Timestamp Each Line` not read) | — | — |
+| `logging.strip_ansi_from_logs` | bool | `true` | Inherit | — | — |
+| `logging.record_cast` | bool | `false` | Inherit | — | — |
+| `logging.cast_file_template` | optional string | unset (`<config-dir>/logs/%Y%M%D-%h%m%s-%S.cast`) | Inherit | — | — |
+| `log_file` | optional string, legacy | unset | — | — | — |
+
+### 3.8 Logon actions
+
+`logon_actions` is an ordered list of `LogonAction` tables, run after connect. Whole-list replacement; default `[]`. Neither importer fills it (SecureCRT login scripts produce a warning).
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `expect` | string | `""` | Empty = send immediately; literal or regex |
+| `send` | string with escapes `\r \n \t \xHH \\` | `""` | Kept empty on disk when `hide_echo = true` |
+| `send_secret_ref` | optional string | unset | Credential-store key holding a hidden `send` payload |
+| `is_regex` | bool | `false` | |
+| `hide_echo` | bool | `false` | Secret step: stored in the credential store, never logged, masked if echoed |
+| `timeout_ms` | u64 | 10 000 | 0 = no timeout |
+| `enabled` | bool | `true` | |
+
+## 4. Other top-level tables
+
+These are not per-session profile fields, but they are stored in the same file and referenced by sessions:
+
+| Table | Contents |
+|---|---|
+| `button_bar` | `active_group`, `groups` (name → buttons), `group_order` |
+| `command_groups` | Command Manager saved commands |
+| `highlight_sets` | `name` + `rules` (`pattern`, `is_regex`, `case_sensitive`, `bold`, `foreground`, `background`, `enabled`); referenced by `highlight_set` |
+| `color_schemes` | Custom schemes; referenced by `color_scheme` |
+| `keymap` | Shortcut overrides |
+| `preferences` | `middle_click_close_tab` (false), `confirm_app_close` (true), `credential_backend` (`auto`/`local-vault`/`os-keyring`), `osc52_clipboard_policy` (`disabled`/`prompt`/`allow`), `vault_auto_lock_minutes` (0), `confirm_multiline_paste` (true), `bell_alerts` (true) |
+
+## 5. Gaps and recommended schema additions
+
+### 5.1 Imported concepts with no native field today
+
+| Concept | Source | Today |
+|---|---|---|
+| Multiple identity files | ssh_config `IdentityFile` (accumulates) | Only the first is imported |
+| `IdentitiesOnly`, `IdentityAgent` | ssh_config | Dropped |
+| Auth method order | SecureCRT `SSH2 Authentications V2`; ssh_config `PreferredAuthentications` and the `*Authentication` switches | Not read |
+| Global public key | SecureCRT `Use Global Public Key` + `SSH2.ini` | Not read |
+| Agent forwarding | SecureCRT `Enable Agent Forwarding`; ssh_config `ForwardAgent` | Native `forward_agent` exists, but neither importer maps it |
+| Client certificate | ssh_config `CertificateFile` | Native `certificate_file` exists, but the importer does not map it |
+| Keepalive | SecureCRT `Idle NO-OP *`; ssh_config `ServerAliveInterval`, `ServerAliveCountMax` | Native `keepalive_secs` exists; importers do not map it; no count-max field |
+| Connect timeout | ssh_config `ConnectTimeout` | Native `ssh_connect_timeout_secs` exists; importer does not map it |
+| Reverse forwards | SecureCRT `Reverse Forward Table V2`/`V3` | Not read |
+| Newer forward tables | SecureCRT `Port Forward Table V3` | Not read |
+| Unix-socket forwards, remote dynamic (`-R port` SOCKS) | ssh_config | Dropped silently |
+| `ClearAllForwardings`, `GatewayPorts`, `ExitOnForwardFailure` | ssh_config | Ignored |
+| `ProxyCommand` | ssh_config | Ignored |
+| `Match` blocks | ssh_config | Ignored (no warning) |
+| Environment | ssh_config `SetEnv`, `SendEnv` | No field |
+| Remote command / no TTY | ssh_config `RemoteCommand`, `RequestTTY` | No field |
+| Crypto lists | ssh_config `Ciphers`, `MACs`, `KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` | Only the boolean `allow_legacy_ssh_algorithms` |
+| Compression | ssh_config `Compression` | No field |
+| Host key policy | ssh_config `StrictHostKeyChecking`, `UserKnownHostsFile`, `HostKeyAlias` | No per-session field |
+| Address family / bind | ssh_config `AddressFamily`, `BindAddress` | No field |
+| Color scheme | SecureCRT `Color Scheme` | Native field exists; importer does not map it |
+| Log timestamps | SecureCRT `Log Timestamp Each Line` | Native field exists; importer does not map it |
+| Description / notes | SecureCRT `Description` | No field |
+| Character encoding | SecureCRT `Output Transformer Name` | No field (terminal is UTF-8) |
+| Login scripts | SecureCRT `Login Script*` | Warning only; native `logon_actions` exist but scripts are encrypted and not imported |
+
+Several rows are **importer gaps, not schema gaps**: `forward_agent`, `certificate_file`, `keepalive_secs`, `ssh_connect_timeout_secs`, `color_scheme` and `logging.timestamp_lines` already exist. Mapping them needs no schema change.
+
+### 5.2 Recommended additions
+
+Principles: additive only; every new field is optional with `#[serde(default)]` so existing files load unchanged; new fields follow the same `None` = inherit rule in `SessionOverride`; secrets are stored only as credential-store references; nothing imported is ever executed (`ProxyCommand`, `LocalCommand`, `Match exec`, `KnownHostsCommand`).
+
+Proposed additions, roughly in priority order:
+
+1. **Multiple identity files.** Keep `identity_file` as the first key for compatibility and add a list.
+   ```toml
+   identity_files = ["~/.ssh/id_ed25519", "~/.ssh/id_rsa"]
+   identities_only = true
+   identity_agent = "/run/user/1000/keyring/ssh"   # or "none"
+   ```
+2. **Authentication order.**
+   ```toml
+   auth_order = ["public-key", "keyboard-interactive", "password"]
+   ```
+3. **Keepalive failure count.**
+   ```toml
+   keepalive_count_max = 3
+   ```
+4. **Description / notes.**
+   ```toml
+   description = "Core router, rack 4"
+   ```
+5. **Environment variables.**
+   ```toml
+   [overrides.environment]
+   set = { LANG = "en_US.UTF-8" }
+   send = ["LC_*", "-LC_SECRET"]
+   ```
+6. **Remote command.**
+   ```toml
+   remote_command = "tmux attach"
+   request_tty = "auto"        # no | yes | force | auto
+   ```
+7. **Forward extensions.** Add fields to each `PortForward`:
+   ```toml
+   [[overrides.forwards]]
+   kind = "local"
+   bind_host = "127.0.0.1"
+   bind_port = 0
+   listen_socket = "/tmp/app.sock"     # Unix-socket listener (Linux; Windows AF_UNIX where supported)
+   target_socket = ""                  # Unix-socket target
+   remote_socks = false                # -R port with no target (remote dynamic)
+   ```
+   Plus session-level `exit_on_forward_failure = false`.
+8. **Proxy command** (stored and shown, run only after explicit per-session opt-in, never from an import without confirmation).
+   ```toml
+   proxy_command = "ssh -W %h:%p bastion"
+   ```
+   Prefer converting `ssh -W %h:%p <jump>` forms into `jump_hosts`.
+9. **Crypto lists** (advanced; legacy opt-in stays as is).
+   ```toml
+   [overrides.ssh_algorithms]
+   ciphers = "-aes128-cbc"
+   macs = ""
+   kex = ""
+   host_key = ""
+   pubkey_accepted = ""
+   ```
+10. **Connection options.**
+    ```toml
+    compression = false
+    address_family = "any"     # any | inet | inet6
+    bind_address = ""
+    ```
+11. **Host key policy.**
+    ```toml
+    strict_host_key_checking = "ask"   # ask | accept-new | yes
+    host_key_alias = ""
+    ```
+    Never import `no`/`off` as a silent bypass; warn instead.
+12. **Preserved unmapped options**, so export can round-trip what VaultCRT does not model.
+    ```toml
+    [overrides.imported_options]
+    source = "ssh_config"              # or "securecrt"
+    "IPQoS" = "lowdelay"
+    "ControlMaster" = "auto"
+    ```
+    Values are plain strings, never secrets, and are never executed.
+13. **Schema version**, to make future migrations explicit.
+    ```toml
+    schema_version = 2
+    ```
+    Absent means version 1 (today's format).
+
+Not recommended: storing `Match` blocks natively. Resolve statically decidable `Match` criteria at import time into per-session values and warn about the rest.
+
+## 6. Shorthand configuration UI (Proposed, pending Robert's choice)
+
+Robert asked for "some short hand configs UI elements that don't exist in either of the import profiles directly either", without naming specific ones. The candidates below are proposals only; none is implemented. Each shorthand would fill the normal structured fields, show the parsed result before saving, and never accept or display a secret.
+
+1. **One-line target.** A single `[user@]host[:port]` field in Quick Connect and Session Properties that fills username, host and port, with bracketed IPv6 (`ops@[2001:db8::1]:2222`). Example: `deploy@web1.example.com:2222`.
+2. **Forward shorthand.** One text line per rule using `ssh -L/-R/-D` syntax, including bind addresses and IPv6. Example: `L 8080:intranet:80`, `R 9000:localhost:9001`, `D 1080`, `L 0.0.0.0:8080:db:5432`.
+3. **Jump chain shorthand.** A comma-separated chain of hops, each a saved session name/path or `[user@]host[:port]`, outermost first. Example: `ops@jump1:2222, jump2`.
+4. **Paste an ssh command line.** Paste a full `ssh` command to create or fill a session: destination, `-p`, `-l`, `-i`, `-J`, `-L/-R/-D`, `-A`, `-o Key=Value` for supported keys; unknown options are listed, not applied. Example: `ssh -J ops@bastion -p 2222 -i ~/.ssh/id_ed25519 -L 8080:db:5432 deploy@app`.
+5. **Presets / templates.** Named starting points applied to a session or folder, for example "Network device" (Telnet or SSH, VT100, anti-idle on) and "Legacy device" (SSH2 with `allow_legacy_ssh_algorithms` on, shown with a warning). Example: choose "Legacy device" for an old switch.
+6. **Bulk create from a host list.** Paste lines of targets (optionally `name,target`) to create many sessions in a folder that share the folder defaults. Example: `core-sw1, admin@10.0.0.1` / `core-sw2, admin@10.0.0.2`.
+7. **Logon action one-liner.** Enter a step as `expect => send` with escapes, and `secret:` to mark a hidden send stored in the credential store. Example: `login: => admin\r` then `Password: => secret:`.
+8. **Environment shorthand.** Space-separated `NAME=VALUE` pairs for `SetEnv`. Example: `LANG=en_US.UTF-8 TERM_NOTE=lab`.
+9. **Algorithm preset selector.** "Modern" (default), "Legacy allowed", or "Custom list" instead of editing algorithm lists by hand. Example: "Legacy allowed" for `ssh-rsa`/`diffie-hellman-group14-sha1` devices.
+10. **Log file template builder.** Token buttons (`%Y %M %D %h %m %s %H %S`) with a live preview of the resulting path. Example: `logs/%S-%Y%M%D.log` → `logs/core-sw1-20261227.log`.
+11. **Effective-value viewer.** Not an input, but a read-only view in Session Properties showing each field's resolved value and where it came from (Default, folder, or session), with a "reset to inherited" action. Example: `keepalive_secs = 30 (from folder "Lab")`.
+
+## 7. Compatibility and secret rules
+
+- New fields must be optional with defaults; older files must load unchanged, and a missing `schema_version` means version 1.
+- Unknown keys are dropped when an older build re-saves `sessions.toml`. If preserved options (addition 12) matter, document that downgrading loses them.
+- Secrets never go in `sessions.toml`: no passwords, key passphrases, SOCKS5 passwords or hidden logon sends. Only references (`credential_ref`, `socks_password_secret_ref`, `send_secret_ref`) are stored. `anti_idle_string` and preserved imported options must not contain secrets.
+- Importers never decrypt SecureCRT `Password` / `Password V2` blobs and never execute imported commands.
+
+## 8. Open questions
+
+1. Which shorthand candidates in §6 does Robert want, and in which dialogs?
+2. Should `identity_file` stay as the primary key alongside a new `identity_files` list, or be migrated?
+3. Should preserved unmapped options be exported back to `ssh_config`?
+4. Should `proxy_command` be supported at all, given the execution risk?
+5. Should imported `Host *` / SecureCRT `Default.ini` values update `default_session` or the target folder's defaults?

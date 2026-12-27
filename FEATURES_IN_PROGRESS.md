@@ -63,6 +63,8 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 
 ## In Progress
 
+- **Profile definition reference**: [`docs/profile-definition.md`](docs/profile-definition.md) documents the current `sessions.toml` session schema (every field, type, default, inheritance, and SecureCRT / ssh_config import and export mapping), lists imported concepts with no native field, recommends schema additions, and proposes shorthand configuration UI candidates pending Robert's choice. Companion format specs: `docs/securecrt-import-definition.md` and `docs/ssh_config-import-definition.md`.
+
 - **alpha.13 improvements, wave 1 (items 1, 2, 3, 4, 9)**: implemented, not tagged.
   - **Keyboard-interactive login**: server name, instructions and prompts shown in a hop-labeled dialog; non-echo prompts masked; responses zeroized and never logged; at most 10 rounds; Cancel aborts. Falls back to keyboard-interactive when password/agent/none auth fails and the server offers it, and after partial success (for example key accepted, then keyboard-interactive required). A single hidden password prompt is answered once with the already-entered password. Applies to the destination and each jump hop in connection order. The Keyboard-Interactive auth method goes straight to the server prompts.
   - **SSH client certificates**: explicit session `certificate_file`, else `CertificateFile` from `~/.ssh/config`, else sibling `<key>-cert.pub`. Certificate tried first via `authenticate_openssh_cert`, plain key on rejection. Jump hops use their own certificate. `ssh-dss` certificates only with legacy algorithms; RSA certificates use SHA-2 unless legacy is enabled.
