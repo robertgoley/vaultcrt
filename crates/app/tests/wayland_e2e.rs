@@ -404,14 +404,23 @@ fn wayland_app_starts_as_native_wayland_client_and_mcp_is_ready() {
         "scale policy did not detect Wayland:\n{logs}"
     );
     let sockets = open_sockets(app.child.id());
-    let wayland_display = std::env::var("WAYLAND_DISPLAY").unwrap();
-    assert!(
-        sockets.iter().any(|s| s.ends_with(&wayland_display)),
-        "process is not connected to the Wayland socket {wayland_display}: {sockets:?}"
-    );
     assert!(
         !sockets.iter().any(|s| s.contains("X11-unix")),
         "process is connected to an X server: {sockets:?}"
+    );
+    // Verify sway sees our process as a native Wayland window (not XWayland).
+    // (/proc/<pid>/net/unix leaves the peer path empty on client-side Unix sockets.)
+    let tree_out = Command::new("swaymsg")
+        .args(["-t", "get_tree"])
+        .output()
+        .expect("run swaymsg -t get_tree");
+    assert!(tree_out.status.success(), "swaymsg get_tree failed");
+    let sway_tree = String::from_utf8_lossy(&tree_out.stdout);
+    let pid_needle = format!(r#""pid": {}"#, app.child.id());
+    assert!(
+        sway_tree.contains(&pid_needle),
+        "sway tree does not list VaultCRT pid {}: {sway_tree}",
+        app.child.id()
     );
 
     let tabs = app.mcp.call_term("term_list_tabs", json!({}));
@@ -448,6 +457,17 @@ fn wayland_copy_fills_clipboard_and_primary() {
     let grid = app.wait_grid_contains("WL-COPY-MARKER-77", Duration::from_secs(10));
     assert!(grid.contains("WL-COPY-MARKER-77"), "{grid}");
     std::thread::sleep(Duration::from_millis(300));
+
+    // Deliver a real Wayland key event so the client holds a valid input serial:
+    // synthetic MCP clicks do not generate compositor serials, and smithay-clipboard's
+    // last serial after wl_keyboard.enter is wl_keyboard.modifiers, which wlroots
+    // rejects for set_selection.
+    let status = Command::new("wtype")
+        .args(["-k", "F24"])
+        .status()
+        .expect("run wtype -k F24");
+    assert!(status.success(), "wtype failed: {status}");
+    std::thread::sleep(Duration::from_millis(100));
 
     app.select_all_and_copy();
 

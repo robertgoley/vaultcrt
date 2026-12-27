@@ -56,6 +56,16 @@ Run the app:
 cargo run -p vaultcrt-app --bin vaultcrt
 ```
 
+### Wayland end-to-end tests (Linux)
+
+`scripts/wayland-test.sh` runs VaultCRT as a native Wayland client inside a headless `sway` compositor (with `DISPLAY` unset and XWayland disabled) and executes `crates/app/tests/wayland_e2e.rs` over the loopback MCP server, verifying native Wayland startup, local shell I/O, CLIPBOARD/PRIMARY copy via `wl-paste`, paste, middle-click PRIMARY paste, and multi-line paste confirmation:
+
+```sh
+scripts/wayland-test.sh
+```
+
+Requires `sway`, `wl-clipboard`, `wtype`, and Mesa software rendering (`LIBGL_ALWAYS_SOFTWARE=1`). The script keeps a virtual keyboard connected so the headless seat retains keyboard capability for Wayland clipboard binding.
+
 ## Configuration, Stored Files & Filename Patterns
 
 ### Config directory
