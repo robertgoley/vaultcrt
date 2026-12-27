@@ -16,7 +16,7 @@ VaultCRT is a cross-platform, SecureCRT-style terminal client for Linux and Wind
 - **Host-key trust on first use:** a prompt for unknown or changed host keys, with Accept & Save, Accept Once and Reject.
 - **Port forwarding:** local (`-L`), remote (`-R`) and dynamic SOCKS5 (`-D`), configurable per session.
 - **Credentials:** a pluggable `CredentialStore` trait with an OS keychain backend, and an optional OpenBao backend planned behind the same trait.
-- **Built-in MCP test harness:** a loopback-only Model Context Protocol server for UI automation and testing.
+- **Built-in MCP test harness:** a loopback-only, token-authenticated Model Context Protocol server for UI automation and testing, compiled only with the `mcp-test` feature (excluded from default and release builds).
 
 ## Crate layout
 
@@ -71,7 +71,7 @@ On Unix the config directory is created (or reset) with `0700` permissions whene
 | `.vault.enc.<pid>.<seq>.tmp` | same directory | same directory | same directory | `0600` | Temporary sibling file used while saving `vault.enc`. |
 | `known_hosts` | `~/.config/vaultcrt/known_hosts` | `%APPDATA%\VaultCRT\known_hosts` | `<config-dir>/known_hosts` | `0600` | VaultCRT's own OpenSSH-format host-key file. Read on every SSH2 connection; written when you choose **Accept & Save** for an unknown or changed host key (entries previously written by VaultCRT for the same host are replaced). |
 | `known_hosts.tmp` | same directory | same directory | same directory | `0600` | Temporary file used while rewriting `known_hosts`, then renamed into place. |
-| `logs/%S-%Y%M%D-%h%m%s.log` | `~/.config/vaultcrt/logs/` | `%APPDATA%\VaultCRT\logs\` | `<config-dir>/logs/` | default umask (not forced to `0600`) | Default session log location and filename when no log path template is configured. Parent directories are created as needed. A configured template can place logs anywhere (see tokens below). |
+| `logs/%S-%Y%M%D-%h%m%s.log` | `~/.config/vaultcrt/logs/` | `%APPDATA%\VaultCRT\logs\` | `<config-dir>/logs/` | `0600` | Default session log location and filename when no log path template is configured. Parent directories are created as needed. A configured template can place logs anywhere (see tokens below). |
 | `~/.ssh/known_hosts` | `~/.ssh/known_hosts` | `%USERPROFILE%\.ssh\known_hosts` | not affected | read-only | Your OpenSSH known_hosts file, consulted read-only in addition to VaultCRT's own `known_hosts`. VaultCRT never writes to it. |
 | `~/.ssh/config` | `~/.ssh/config` | `%USERPROFILE%\.ssh\config` | not affected | read-only | Read at SSH2 connect time to resolve `ProxyJump` aliases; relative `Include` paths are resolved under `~/.ssh`. Also the default source suggested by **File → Import Profiles...** for the OpenSSH importer. |
 | SSH private keys | path set per session (`IdentityFile`) | same | same | read-only | Only the key file configured on the session (or on a jump hop / imported `IdentityFile`) is read, with a leading `~` expanded. VaultCRT does not scan for default keys such as `~/.ssh/id_ed25519`. |
@@ -86,7 +86,7 @@ Not stored: VaultCRT does not save window size, position, or layout. `eframe` is
 ### What `sessions.toml` contains
 
 - `[default_session]` and the session tree (`roots`): folders and sessions, with `Default → folder → session` inheritance, including per-session port forwards, logon actions (hidden steps store only a `send_secret_ref` key), logging options, and credential references (`credential_ref`).
-- `[preferences]`: app-wide preferences such as middle-click tab close, close confirmation, and the credential storage backend.
+- `[preferences]`: app-wide preferences such as middle-click tab close, close confirmation, the credential storage backend, and `osc52_clipboard_policy`.
 - `[[color_schemes]]`: custom terminal color schemes.
 - `[[highlight_sets]]`: named keyword highlight sets.
 - `[button_bar]`: Button Bar groups and buttons.
@@ -100,9 +100,21 @@ SSH security options (Session Properties → SSH security; inheritable `Default 
 - `allow_legacy_ssh_algorithms` (default `false`): SSH connections offer only modern algorithms (AEAD/CTR ciphers, ML-KEM/Curve25519/ECDH/SHA-2 Diffie-Hellman key exchange, Ed25519/ECDSA/RSA-SHA2 host keys, SHA-2 MACs). Set `true` only for legacy switches or appliances that require CBC ciphers, DSA (`ssh-dss`), `ssh-rsa` (SHA-1), SHA-1 key exchange, or HMAC-SHA1. A session-referenced jump host uses its own setting.
 - `reuse_auth_on_jump_hosts` (default `false`): each ProxyJump hop authenticates with its own credentials (a saved jump session's own stored password, key, or SSH agent; a raw `user@host` hop's `~/.ssh/config` `IdentityFile` or SSH agent). A hop with no saved or working credentials asks for them in a prompt labeled with the hop order (for example `Jump hop 1/2: user@bastion:22`), then the destination is asked last if its password or key passphrase is not saved. The destination's password is never sent to a jump host unless this option is `true`, which is intended only for same-environment AD/LDAP setups where the bastion and target share a login.
 
+Remote clipboard policy (Options -> Global Options -> General -> Remote clipboard (OSC 52); stored as `preferences.osc52_clipboard_policy`):
+
+- `osc52_clipboard_policy` (`disabled`, `prompt`, or `allow`; default `disabled`): controls what happens when a program in a session sends an OSC 52 request to write the system clipboard. `disabled` ignores the request. `allow` copies it to the system clipboard. `prompt` shows a confirmation dialog with the session name, the byte length, and a short preview, with Allow and Deny buttons. Remote clipboard reads (OSC 52 queries) are never answered.
+
+Session log contents (Session Properties -> Logging options -> Strip ANSI; inheritable Default -> folder -> session, stored as `logging.strip_ansi_from_logs`):
+
+- `strip_ansi_from_logs` (default `true`): plain-text session logs have ANSI / CSI / OSC / other ESC escape sequences removed, including sequences split across reads. Set `false` to record the raw bytes, escape sequences included. Session log files are created with 0600 permissions on Unix, and an existing log opened for appending is tightened to 0600.
+
+### SSH host key verification
+
+VaultCRT verifies raw SSH host keys against its own `known_hosts` file in the config directory and against your `~/.ssh/known_hosts` (read-only). It does not yet verify SSH host certificates signed by a `@cert-authority` entry; certificate-based host verification is tracked as a future backlog item in `FEATURES_IN_PROGRESS.md`.
+
 ### Session log template tokens
 
-Log path templates are set per session, folder, or `Default` (Session Properties) and support SecureCRT-style tokens. A leading `~/` is expanded to the home directory. `%H` and `%S` are sanitized: `/ \ : * ? " < > |` and control characters are replaced with `_`, and an empty result becomes `session`.
+Log path templates are set per session, folder, or `Default` (Session Properties) and support SecureCRT-style tokens. A leading `~/` is expanded to the home directory. `%H` and `%S` are sanitized: `/ \ : * ? " < > |` and control characters are replaced with `_`, and an empty result, `.`, `..`, or any all-dots result becomes `session`, so a host or session name can never turn a log path component into a directory traversal.
 
 | Token | Meaning | Format |
 | --- | --- | --- |
@@ -168,13 +180,15 @@ VAULTCRT_VAULT_PASSPHRASE='...' vaultcrt vault get <key>
 
 ## MCP UI testing
 
+The MCP automation server is only compiled into builds with the `mcp-test` Cargo feature (`cargo build -p vaultcrt-app --features mcp-test`). Default and release builds do not include it; passing `--mcp-listen` to such a build does not start a server.
+
 Start the app with the loopback MCP server on an ephemeral port:
 
 ```sh
 vaultcrt --mock --mcp-listen 127.0.0.1:0 --config-dir /tmp/vaultcrt-test
 ```
 
-Once the server is listening, VaultCRT prints `VAULTCRT_MCP_READY=127.0.0.1:<port>` to stdout and stderr. Test harnesses connect to that address and speak newline-delimited JSON-RPC 2.0. They can use `term_list_tabs`, `term_get_grid`, `term_get_scrollback`, `term_inject_bytes` and `term_send_input`, plus the `ui_*` inspection tools (`ui_widget_tree`, `ui_click`, `ui_type_text`, `ui_screenshot`, ...). On headless Linux, run under `xvfb-run -a` with `LIBGL_ALWAYS_SOFTWARE=1`. `crates/app/tests/mcp_e2e.rs` does exactly this.
+Once the server is listening, VaultCRT prints `VAULTCRT_MCP_READY=127.0.0.1:<port>` and `VAULTCRT_MCP_TOKEN=<64 hex chars>` to stdout and stderr. The token is 32 random bytes generated on every launch. Test harnesses connect to that address and speak newline-delimited JSON-RPC 2.0, and every request must carry the token as a top-level `"auth"` field (or `"authorization": "Bearer <token>"`, or the same keys inside `params`). A request without a valid token gets a `-32001` error and the connection is closed. Request lines longer than 1 MiB are rejected with a `-32600` error and the connection is closed. They can use `term_list_tabs`, `term_get_grid`, `term_get_scrollback`, `term_inject_bytes` and `term_send_input`, plus the `ui_*` inspection tools (`ui_widget_tree`, `ui_click`, `ui_type_text`, `ui_screenshot`, ...). On headless Linux, run under `xvfb-run -a` with `LIBGL_ALWAYS_SOFTWARE=1`. `crates/app/tests/mcp_e2e.rs` does exactly this.
 
 ## License
 

@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::SystemTime;
 
-use chrono::{DateTime, Local};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
@@ -166,8 +166,12 @@ pub fn parse_mode(text: &str) -> Option<u32> {
 }
 
 pub fn format_time(secs: i64) -> String {
-    DateTime::from_timestamp(secs, 0)
-        .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+    Timestamp::from_second(secs)
+        .map(|t| {
+            ZonedDateTime::new(t, TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 

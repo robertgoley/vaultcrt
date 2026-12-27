@@ -4,7 +4,7 @@
 //! Source files are only read. Proprietary encrypted password blobs (`Password`, `Password V2`)
 //! are never decrypted; their presence is reported as a warning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::config::{ForwardKind, PortForward, SessionLogConfig, SessionOverride};
@@ -38,19 +38,51 @@ impl ProfileImporter for SecureCrtImporter {
             ..Default::default()
         };
         if path.is_dir() {
-            let defaults = read_ini(&path.join("Default.ini")).ok();
+            let defaults = match read_ini(&path.join("Default.ini")) {
+                Ok(d) => Some(d),
+                Err(e) if path.join("Default.ini").exists() => {
+                    bundle.warnings.push(format!("Default.ini skipped: {e}"));
+                    None
+                }
+                Err(_) => None,
+            };
             let mut count = 0usize;
-            bundle.roots = read_dir_nodes(path, "", defaults.as_ref(), &mut bundle, &mut count, 0)?;
+            let mut visited = HashSet::new();
+            if let Ok(c) = std::fs::canonicalize(path) {
+                visited.insert(c);
+            }
+            bundle.roots = read_dir_nodes(
+                path,
+                "",
+                defaults.as_ref(),
+                &mut bundle,
+                &mut count,
+                0,
+                &mut visited,
+            )?;
             if count == 0 {
                 bundle
                     .warnings
                     .push("No SecureCRT session .ini files found in this folder".into());
             }
         } else if path.is_file() {
-            let text = read_text(path)?;
-            let is_xml = path
+            let ext_xml = path
                 .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+                .is_some_and(|e| e.eq_ignore_ascii_case("xml"));
+            let ext_ini = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ini"));
+            // .ini files are capped at 1 MiB; .xml (or extensionless) files at 10 MiB, with
+            // extensionless non-XML content re-checked against the .ini cap below.
+            let text = read_text_limited(
+                path,
+                if ext_ini {
+                    MAX_INI_BYTES
+                } else {
+                    MAX_XML_BYTES
+                },
+            )?;
+            let is_xml = ext_xml
                 || text
                     .trim_start_matches('\u{feff}')
                     .trim_start()
@@ -58,6 +90,13 @@ impl ProfileImporter for SecureCrtImporter {
             if is_xml {
                 bundle.roots = parse_xml_export(&text, &mut bundle)?;
             } else {
+                if !ext_ini && text.len() as u64 > MAX_INI_BYTES {
+                    return Err(format!(
+                        "{} is larger than the {} MiB SecureCRT .ini import limit",
+                        path.display(),
+                        MAX_INI_BYTES / (1024 * 1024)
+                    ));
+                }
                 let parent = path.parent().unwrap_or(Path::new("."));
                 let defaults = read_ini(&parent.join("Default.ini")).ok();
                 let name = path
@@ -82,8 +121,44 @@ impl ProfileImporter for SecureCrtImporter {
     }
 }
 
+/// Maximum SecureCRT session .ini file size accepted by the importer.
+pub const MAX_INI_BYTES: u64 = 1024 * 1024;
+/// Maximum SecureCRT .xml export size accepted by the importer.
+pub const MAX_XML_BYTES: u64 = 10 * 1024 * 1024;
+
 fn read_text(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let limit = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+    {
+        MAX_XML_BYTES
+    } else {
+        MAX_INI_BYTES
+    };
+    read_text_limited(path, limit)
+}
+
+fn read_text_limited(path: &Path, limit: u64) -> Result<String, String> {
+    use std::io::Read as _;
+    let too_large = || {
+        format!(
+            "{} is larger than the {} MiB import limit",
+            path.display(),
+            limit / (1024 * 1024)
+        )
+    };
+    let meta = std::fs::metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if meta.len() > limit {
+        return Err(too_large());
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
     if bytes.starts_with(&[0xff, 0xfe]) {
         let units: Vec<u16> = bytes[2..]
             .as_chunks::<2>()
@@ -182,6 +257,7 @@ fn read_dir_nodes(
     bundle: &mut ImportBundle,
     count: &mut usize,
     depth: usize,
+    visited: &mut HashSet<PathBuf>,
 ) -> Result<Vec<ImportedNode>, String> {
     if depth > 32 {
         return Ok(Vec::new());
@@ -200,12 +276,38 @@ fn read_dir_nodes(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         if p.is_dir() {
+            // Follow symlinked folders only once per canonical directory so symlink
+            // loops (or repeated links to the same folder) cannot recurse forever.
+            match std::fs::canonicalize(&p) {
+                Ok(c) => {
+                    if !visited.insert(c) {
+                        bundle.warnings.push(format!(
+                            "Skipped {fname}: folder already visited (symlink loop or duplicate link)"
+                        ));
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    bundle
+                        .skipped
+                        .push(format!("{fname}: cannot resolve folder: {e}"));
+                    continue;
+                }
+            }
             let child_prefix = if prefix.is_empty() {
                 fname.clone()
             } else {
                 format!("{prefix}/{fname}")
             };
-            let children = read_dir_nodes(&p, &child_prefix, defaults, bundle, count, depth + 1)?;
+            let children = read_dir_nodes(
+                &p,
+                &child_prefix,
+                defaults,
+                bundle,
+                count,
+                depth + 1,
+                visited,
+            )?;
             folders.push(ImportedNode::Folder {
                 name: fname,
                 children,
@@ -453,6 +555,7 @@ pub fn session_from_ini(
                 auto_start: get_dword("Start Log Upon Connect").is_some_and(|v| v != 0),
                 append: !get_dword("Log Mode").is_some_and(|v| v == 0),
                 timestamp_lines: false,
+                ..Default::default()
             }
             .into_override(),
         );
@@ -487,6 +590,8 @@ impl IntoOverride for SessionLogConfig {
             auto_start: Some(self.auto_start),
             append: Some(self.append),
             timestamp_lines: Some(self.timestamp_lines),
+            // Imported sessions inherit the strip-ANSI default.
+            strip_ansi_from_logs: None,
         }
     }
 }
@@ -832,5 +937,83 @@ mod tests {
         assert_eq!(report.imported, 2);
         assert_eq!(report.resolved_jumps, 1);
         assert!(matches!(&tree.roots[0], SessionNode::Folder { name, .. } if name == "Prod"));
+    }
+
+    fn count_sessions(nodes: &[ImportedNode]) -> usize {
+        nodes
+            .iter()
+            .map(|n| match n {
+                ImportedNode::Session(_) => 1,
+                ImportedNode::Folder { children, .. } => count_sessions(children),
+            })
+            .sum()
+    }
+
+    #[test]
+    fn oversized_ini_and_xml_files_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("big.ini");
+        let f = std::fs::File::create(&ini).unwrap();
+        f.set_len(MAX_INI_BYTES + 1).unwrap();
+        let err = SecureCrtImporter.import(&ini).unwrap_err();
+        assert!(err.contains("larger than the 1 MiB import limit"), "{err}");
+
+        let xml = dir.path().join("big.xml");
+        let f = std::fs::File::create(&xml).unwrap();
+        f.set_len(MAX_XML_BYTES + 1).unwrap();
+        let err = SecureCrtImporter.import(&xml).unwrap_err();
+        assert!(err.contains("larger than the 10 MiB import limit"), "{err}");
+
+        // An XML export between 1 MiB and 10 MiB is still accepted.
+        let xml_ok = dir.path().join("ok.xml");
+        let mut body =
+            String::from("<?xml version=\"1.0\"?><VanDyke version=\"3.0\"><key name=\"Sessions\">");
+        body.push_str("<key name=\"web\"><dword name=\"[SSH2] Port\">00000016</dword></key>");
+        body.push_str("<!--");
+        body.push_str(&"x".repeat(2 * 1024 * 1024));
+        body.push_str("--></key></VanDyke>");
+        std::fs::write(&xml_ok, body).unwrap();
+        assert!(SecureCrtImporter.import(&xml_ok).is_ok());
+
+        // Oversized session files inside a folder are skipped with a reason.
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("ok.ini"), BASTION).unwrap();
+        let f = std::fs::File::create(tree.join("huge.ini")).unwrap();
+        f.set_len(MAX_INI_BYTES + 1).unwrap();
+        let bundle = SecureCrtImporter.import(&tree).unwrap();
+        assert_eq!(count_sessions(&bundle.roots), 1);
+        assert!(
+            bundle
+                .skipped
+                .iter()
+                .any(|s| s.contains("huge.ini") && s.contains("larger")),
+            "{:?}",
+            bundle.skipped
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loops_in_folder_import_terminate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Sessions");
+        let sub = root.join("Prod");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("web.ini"), BASTION).unwrap();
+        // Loop back to the root and to the folder itself.
+        std::os::unix::fs::symlink(&root, sub.join("loop_root")).unwrap();
+        std::os::unix::fs::symlink(&sub, sub.join("loop_self")).unwrap();
+
+        let bundle = SecureCrtImporter.import(&root).unwrap();
+        assert_eq!(count_sessions(&bundle.roots), 1, "{:?}", bundle.roots);
+        assert!(
+            bundle
+                .warnings
+                .iter()
+                .any(|w| w.contains("already visited")),
+            "{:?}",
+            bundle.warnings
+        );
     }
 }

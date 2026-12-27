@@ -63,7 +63,7 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 
 ## In Progress
 
-- **Bucket 1 security hardening (target `v0.1.0-alpha.10`)**: Wave 1 done — `F-08` in-memory secret zeroization (`SshAuth` passwords/passphrases in `Zeroizing`, `crypto::decrypt()` returns `Zeroizing<Vec<u8>>`, redacted `SshAuth`/`JumpHop` Debug), `F-05` modern SSH algorithms by default with inheritable per-session `allow_legacy_ssh_algorithms`, and `F-06` per-hop ProxyJump auth with hop-order interactive prompts and opt-in `reuse_auth_on_jump_hosts`. Remaining: `F-07`, `F-09`, `F-11`–`F-15`, and replacing `chrono`.
+- **Bucket 1 security hardening (target `v0.1.0-alpha.10`)**: complete. Wave 1: `F-08` in-memory secret zeroization, `F-05` modern SSH algorithms by default, `F-06` per-hop ProxyJump auth. Wave 2: `F-07` `mcp-test` removed from default features (release builds exclude the MCP server; `--mcp-listen` is ignored without the feature), MCP request lines capped at 1 MiB, and a per-launch random bearer token (`VAULTCRT_MCP_TOKEN`) required on every JSON-RPC request; `F-09` global `osc52_clipboard_policy` (`disabled` default / `prompt` / `allow`) with a confirmation modal; `F-11` log token guard for `.` / `..` / all-dots names; `F-12` `0600` session logs and inheritable `strip_ansi_from_logs` (default true); `F-13` SecureCRT importer caps (1 MiB .ini, 10 MiB .xml) and canonical visited-directory tracking against symlink loops; `F-14` Telnet RFC 1143 Q-method negotiation and 15 s connect timeout for Telnet and Raw TCP; `F-15` README documents raw-key-only host verification; unmaintained `chrono` replaced by `jiff`.
 
 ---
 
@@ -112,3 +112,6 @@ Every contributor and coding agent must adhere to these locked-in constraints:
   - Clean error reporting when OpenBao is unreachable or token is expired.
 - **How to Verify:** Unit & wiremock/local-HTTP integration tests for KV v2 parsing and auth; `cargo check`/`clippy`/`test --workspace`.
 
+### SSH host certificate verification (`F-15` follow-up)
+- **Goal:** Verify SSH host certificates signed by `@cert-authority` entries in `known_hosts` / `~/.ssh/known_hosts`. Today VaultCRT verifies raw host keys only (see README, SSH host key verification).
+- **Crates/Files to Touch:** `crates/net/src/ssh/known_hosts.rs`, `crates/net/src/ssh/session.rs`.

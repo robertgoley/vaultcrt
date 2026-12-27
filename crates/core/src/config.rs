@@ -325,6 +325,11 @@ pub struct SessionLogConfig {
     pub append: bool,
     /// Prefix each logged line with a local timestamp.
     pub timestamp_lines: bool,
+    /// Strip ANSI / CSI / OSC / ESC escape sequences from plain-text session logs.
+    /// Default true. Turn off to record raw escape sequences. (Future .cast
+    /// recordings always stay raw.)
+    #[serde(default = "default_true")]
+    pub strip_ansi_from_logs: bool,
 }
 
 impl Default for SessionLogConfig {
@@ -334,6 +339,7 @@ impl Default for SessionLogConfig {
             auto_start: false,
             append: true,
             timestamp_lines: false,
+            strip_ansi_from_logs: true,
         }
     }
 }
@@ -346,6 +352,7 @@ pub struct SessionLogOverride {
     pub auto_start: Option<bool>,
     pub append: Option<bool>,
     pub timestamp_lines: Option<bool>,
+    pub strip_ansi_from_logs: Option<bool>,
 }
 
 impl SessionLogOverride {
@@ -354,6 +361,7 @@ impl SessionLogOverride {
             && self.auto_start.is_none()
             && self.append.is_none()
             && self.timestamp_lines.is_none()
+            && self.strip_ansi_from_logs.is_none()
     }
 
     pub fn apply_onto(&self, mut base: SessionLogConfig) -> SessionLogConfig {
@@ -369,6 +377,9 @@ impl SessionLogOverride {
         if let Some(v) = self.timestamp_lines {
             base.timestamp_lines = v;
         }
+        if let Some(v) = self.strip_ansi_from_logs {
+            base.strip_ansi_from_logs = v;
+        }
         base
     }
 }
@@ -383,7 +394,9 @@ fn sanitize_path_token(raw: &str) -> String {
             c => c,
         })
         .collect();
-    if cleaned.is_empty() {
+    // Reject ".", ".." and any all-dots / empty result so a hostile host or session name
+    // can never turn a log path component into a directory traversal.
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
         "session".to_string()
     } else {
         cleaned
@@ -394,22 +407,16 @@ fn sanitize_path_token(raw: &str) -> String {
 /// Supported tokens: %Y (year), %M (month), %D (day), %h (hour), %m (minute),
 /// %s (second), %H (host), %S (session name), %% (literal %).
 pub fn expand_log_template(template: &str, host: &str, session_name: &str) -> std::path::PathBuf {
-    expand_log_template_at(template, host, session_name, chrono::Local::now())
+    expand_log_template_at(template, host, session_name, &jiff::ZonedDateTime::now())
 }
 
 /// Deterministic version of expand_log_template for unit tests.
-pub fn expand_log_template_at<Tz: chrono::TimeZone>(
+pub fn expand_log_template_at(
     template: &str,
     host: &str,
     session_name: &str,
-    now: chrono::DateTime<Tz>,
-) -> std::path::PathBuf
-where
-    Tz::Offset: std::fmt::Display,
-{
-    use chrono::Datelike as _;
-    use chrono::Timelike as _;
-
+    now: &jiff::ZonedDateTime,
+) -> std::path::PathBuf {
     let host_clean = sanitize_path_token(host);
     let sess_clean = sanitize_path_token(session_name);
     let mut out = String::with_capacity(template.len() + 32);
@@ -980,6 +987,53 @@ impl CredentialBackend {
     }
 }
 
+/// How remote OSC 52 clipboard-store requests (a program in the session asking to set the
+/// system clipboard) are handled. Persisted as `preferences.osc52_clipboard_policy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Osc52ClipboardPolicy {
+    /// Ignore remote OSC 52 clipboard writes (default).
+    #[default]
+    Disabled,
+    /// Ask the user with a confirmation prompt before writing to the clipboard.
+    Prompt,
+    /// Write remote OSC 52 requests to the system clipboard without asking.
+    Allow,
+}
+
+impl Osc52ClipboardPolicy {
+    pub const ALL: [Osc52ClipboardPolicy; 3] = [
+        Osc52ClipboardPolicy::Disabled,
+        Osc52ClipboardPolicy::Prompt,
+        Osc52ClipboardPolicy::Allow,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Osc52ClipboardPolicy::Disabled => "Disabled (ignore remote clipboard writes)",
+            Osc52ClipboardPolicy::Prompt => "Prompt before writing to the clipboard",
+            Osc52ClipboardPolicy::Allow => "Allow remote clipboard writes",
+        }
+    }
+}
+
+/// Decision for one remote OSC 52 clipboard-store request under a policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Osc52Decision {
+    Ignore,
+    Ask,
+    Write,
+}
+
+/// Pure gating rule for remote OSC 52 clipboard writes.
+pub fn osc52_decision(policy: Osc52ClipboardPolicy) -> Osc52Decision {
+    match policy {
+        Osc52ClipboardPolicy::Disabled => Osc52Decision::Ignore,
+        Osc52ClipboardPolicy::Prompt => Osc52Decision::Ask,
+        Osc52ClipboardPolicy::Allow => Osc52Decision::Write,
+    }
+}
+
 /// Application-wide UI preferences persisted in `sessions.toml` under `[preferences]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -997,6 +1051,9 @@ pub struct AppPreferences {
     /// Credential storage backend preference (`auto`, `local-vault`, or `os-keyring`).
     #[serde(default)]
     pub credential_backend: CredentialBackend,
+    /// How remote OSC 52 clipboard writes are handled (disabled, prompt, or allow).
+    #[serde(default)]
+    pub osc52_clipboard_policy: Osc52ClipboardPolicy,
 }
 
 impl Default for AppPreferences {
@@ -1005,6 +1062,7 @@ impl Default for AppPreferences {
             middle_click_close_tab: false,
             confirm_app_close: true,
             credential_backend: CredentialBackend::Auto,
+            osc52_clipboard_policy: Osc52ClipboardPolicy::Disabled,
         }
     }
 }
@@ -1822,13 +1880,15 @@ mod tests {
 
     #[test]
     fn log_template_expansion_and_inheritance() {
-        use chrono::TimeZone as _;
-        let dt = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 9, 5, 7).unwrap();
+        let dt = jiff::civil::date(2026, 12, 20)
+            .at(9, 5, 7, 0)
+            .in_tz("UTC")
+            .unwrap();
         let path = expand_log_template_at(
             "/tmp/logs/%Y-%M-%D/%h%m%s-%H-%S-%%.log",
             "db:01.prod",
             "Prod/Core",
-            dt,
+            &dt,
         );
         assert_eq!(
             path,
@@ -1843,6 +1903,7 @@ mod tests {
                     auto_start: true,
                     append: true,
                     timestamp_lines: false,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -2911,5 +2972,106 @@ mod ssh_security_option_tests {
         assert_eq!(loaded, tree);
         let (_, a) = loaded.resolve_session(inherited_id).unwrap();
         assert!(a.allow_legacy_ssh_algorithms && a.reuse_auth_on_jump_hosts);
+    }
+
+    #[test]
+    fn log_token_rejects_dot_components() {
+        assert_eq!(sanitize_path_token("."), "session");
+        assert_eq!(sanitize_path_token(".."), "session");
+        assert_eq!(sanitize_path_token("..."), "session");
+        assert_eq!(sanitize_path_token("  ..  "), "session");
+        assert_eq!(sanitize_path_token(""), "session");
+        // "../foo": the separator is neutralized, so it stays a single literal component.
+        let t = sanitize_path_token("../foo");
+        assert_eq!(t, ".._foo");
+        assert!(!t.contains('/') && !t.contains('\\'));
+        assert_eq!(sanitize_path_token("..\\foo"), ".._foo");
+        assert_eq!(sanitize_path_token("Prod/Core"), "Prod_Core");
+        assert_eq!(sanitize_path_token(".hidden"), ".hidden");
+        assert_eq!(sanitize_path_token("web..01"), "web..01");
+
+        let now = jiff::ZonedDateTime::now();
+        let p = expand_log_template_at("/logs/%S.log", "h", "..", &now);
+        assert_eq!(p, std::path::PathBuf::from("/logs/session.log"));
+        let p = expand_log_template_at("/logs/%H-%S.log", ".", "../x", &now);
+        assert_eq!(p, std::path::PathBuf::from("/logs/session-.._x.log"));
+    }
+
+    #[test]
+    fn osc52_policy_defaults_round_trip_and_gating() {
+        assert_eq!(
+            AppPreferences::default().osc52_clipboard_policy,
+            Osc52ClipboardPolicy::Disabled
+        );
+        assert_eq!(
+            osc52_decision(Osc52ClipboardPolicy::Disabled),
+            Osc52Decision::Ignore
+        );
+        assert_eq!(
+            osc52_decision(Osc52ClipboardPolicy::Prompt),
+            Osc52Decision::Ask
+        );
+        assert_eq!(
+            osc52_decision(Osc52ClipboardPolicy::Allow),
+            Osc52Decision::Write
+        );
+        // Legacy preferences without the field load as Disabled.
+        let legacy: SessionTree =
+            toml::from_str("[preferences]\nconfirm_app_close = true\n").unwrap();
+        assert_eq!(
+            legacy.preferences.osc52_clipboard_policy,
+            Osc52ClipboardPolicy::Disabled
+        );
+        for (policy, name) in [
+            (Osc52ClipboardPolicy::Disabled, "disabled"),
+            (Osc52ClipboardPolicy::Prompt, "prompt"),
+            (Osc52ClipboardPolicy::Allow, "allow"),
+        ] {
+            let mut tree = SessionTree::default();
+            tree.preferences.osc52_clipboard_policy = policy;
+            let text = toml::to_string(&tree).unwrap();
+            assert!(
+                text.contains(&format!("osc52_clipboard_policy = \"{name}\"")),
+                "{text}"
+            );
+            let back: SessionTree = toml::from_str(&text).unwrap();
+            assert_eq!(back.preferences.osc52_clipboard_policy, policy);
+        }
+    }
+
+    #[test]
+    fn strip_ansi_from_logs_defaults_inherits_and_round_trips() {
+        assert!(SessionLogConfig::default().strip_ansi_from_logs);
+        // Legacy logging tables without the field default to stripping.
+        let legacy: SessionTree =
+            toml::from_str("[default_session.logging]\ntimestamp_lines = true\n").unwrap();
+        assert!(legacy.default_session.logging.strip_ansi_from_logs);
+
+        let base = SessionLogConfig::default();
+        let off = SessionLogOverride {
+            strip_ansi_from_logs: Some(false),
+            ..Default::default()
+        };
+        assert!(!off.is_empty());
+        let merged = off.apply_onto(base.clone());
+        assert!(!merged.strip_ansi_from_logs);
+        // A later layer can re-enable it; None inherits.
+        let on = SessionLogOverride {
+            strip_ansi_from_logs: Some(true),
+            ..Default::default()
+        };
+        assert!(on.apply_onto(merged.clone()).strip_ansi_from_logs);
+        assert!(
+            !SessionLogOverride::default()
+                .apply_onto(merged)
+                .strip_ansi_from_logs
+        );
+
+        let mut tree = SessionTree::default();
+        tree.default_session.logging.strip_ansi_from_logs = false;
+        let text = toml::to_string(&tree).unwrap();
+        assert!(text.contains("strip_ansi_from_logs = false"), "{text}");
+        let back: SessionTree = toml::from_str(&text).unwrap();
+        assert!(!back.default_session.logging.strip_ansi_from_logs);
     }
 }

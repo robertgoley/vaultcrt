@@ -1,4 +1,5 @@
 //! Custom VaultCRT MCP tools and JSON-RPC 2.0 dispatcher.
+#[cfg(feature = "mcp-test")]
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
@@ -44,6 +45,7 @@ impl McpHandler {
 
     /// Lists all custom VaultCRT tools (plus `egui_inspection_tools` when `mcp-test` is enabled).
     pub fn list_tools(&self) -> Vec<ToolDescriptor> {
+        #[cfg_attr(not(feature = "mcp-test"), allow(unused_mut))]
         let mut list = vec![
             ToolDescriptor {
                 name: "term_list_tabs".into(),
@@ -186,7 +188,9 @@ impl McpHandler {
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
         if method == "tools/call" {
+            #[cfg_attr(not(feature = "mcp-test"), allow(unused_variables))]
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            #[cfg_attr(not(feature = "mcp-test"), allow(unused_variables))]
             let args = params
                 .get("arguments")
                 .cloned()

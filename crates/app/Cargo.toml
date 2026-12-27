@@ -14,7 +14,7 @@ name = "vaultcrt"
 path = "src/main.rs"
 
 [features]
-default = ["mcp-test"]
+default = []
 mcp-test = ["vaultcrt-mcp/mcp-test", "dep:egui_inspection"]
 
 [dependencies]

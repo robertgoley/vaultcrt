@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -42,7 +42,7 @@ impl CastRecorder {
             version: 2,
             width,
             height,
-            timestamp: Utc::now().timestamp(),
+            timestamp: Timestamp::now().as_second(),
             title,
         };
         serde_json::to_writer(&mut writer, &header)?;
@@ -77,7 +77,7 @@ use std::fs::OpenOptions;
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 
-use chrono::Local;
+use jiff::ZonedDateTime;
 use parking_lot::Mutex;
 
 enum LogCmd {
@@ -94,7 +94,12 @@ pub struct SessionLogWriter {
 }
 
 impl SessionLogWriter {
-    pub fn start(path: impl AsRef<Path>, append: bool, timestamp_lines: bool) -> Result<Self> {
+    pub fn start(
+        path: impl AsRef<Path>,
+        append: bool,
+        timestamp_lines: bool,
+        strip_ansi: bool,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -109,22 +114,46 @@ impl SessionLogWriter {
         } else {
             opts.truncate(true);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Session logs can contain sensitive terminal output: owner-only (0600).
+            opts.mode(0o600);
+        }
         let file = opts
             .open(&path)
             .with_context(|| format!("open session log {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Tighten pre-existing log files that were created with a wider mode.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("set 0600 permissions on {}", path.display()))?;
+        }
         let mut writer = BufWriter::new(file);
         let (tx, rx) = mpsc::channel::<LogCmd>();
         let thread = std::thread::Builder::new()
             .name("vaultcrt-session-log".into())
             .spawn(move || {
                 let mut at_line_start = true;
+                let mut stripper = AnsiStripper::default();
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         LogCmd::Data(bytes) => {
-                            if timestamp_lines {
-                                write_timestamped(&mut writer, &bytes, &mut at_line_start);
+                            let stripped;
+                            let bytes: &[u8] = if strip_ansi {
+                                stripped = stripper.strip(&bytes);
+                                &stripped
                             } else {
-                                let _ = writer.write_all(&bytes);
+                                &bytes
+                            };
+                            if bytes.is_empty() {
+                                continue;
+                            }
+                            if timestamp_lines {
+                                write_timestamped(&mut writer, bytes, &mut at_line_start);
+                            } else {
+                                let _ = writer.write_all(bytes);
                             }
                             let _ = writer.flush();
                         }
@@ -179,7 +208,9 @@ impl Drop for SessionLogWriter {
 }
 
 fn write_timestamped(writer: &mut BufWriter<File>, bytes: &[u8], at_line_start: &mut bool) {
-    let stamp = Local::now().format("[%Y-%m-%d %H:%M:%S] ").to_string();
+    let stamp = ZonedDateTime::now()
+        .strftime("[%Y-%m-%d %H:%M:%S] ")
+        .to_string();
     for &b in bytes {
         if *at_line_start {
             let _ = writer.write_all(stamp.as_bytes());
@@ -209,8 +240,9 @@ impl SessionLogSlot {
         path: impl AsRef<Path>,
         append: bool,
         timestamp_lines: bool,
+        strip_ansi: bool,
     ) -> Result<PathBuf> {
-        let writer = SessionLogWriter::start(path, append, timestamp_lines)?;
+        let writer = SessionLogWriter::start(path, append, timestamp_lines, strip_ansi)?;
         let out = writer.path().to_path_buf();
         let prev = self.inner.lock().replace(writer);
         drop(prev);
@@ -243,6 +275,102 @@ impl SessionLogSlot {
     }
 }
 
+/// Streaming ANSI / VT escape-sequence stripper for plain-text session logs.
+///
+/// Removes CSI sequences (ESC [ ... final, or 8-bit CSI 0x9B), OSC / DCS / SOS / PM / APC
+/// strings (terminated by BEL or ST), charset designations (ESC ( B etc.), and other ESC
+/// sequences, including sequences split across writes. Keeps printable text, UTF-8 bytes,
+/// newlines, carriage returns, tabs, backspaces, and bells.
+#[derive(Debug, Default)]
+pub struct AnsiStripper {
+    state: StripState,
+    /// For string sequences: saw ESC, waiting for the backslash of ST.
+    string_esc: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StripState {
+    #[default]
+    Ground,
+    Esc,
+    EscIntermediate,
+    Csi,
+    String,
+}
+
+impl AnsiStripper {
+    pub fn strip(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            self.step(b, &mut out);
+        }
+        out
+    }
+
+    fn step(&mut self, b: u8, out: &mut Vec<u8>) {
+        use StripState::*;
+        self.state = match self.state {
+            Ground => match b {
+                0x1b => Esc,
+                0x9b => Csi,
+                0x9d | 0x90 | 0x98 | 0x9e | 0x9f => {
+                    self.string_esc = false;
+                    String
+                }
+                _ => {
+                    out.push(b);
+                    Ground
+                }
+            },
+            Esc => match b {
+                b'[' => Csi,
+                b']' | b'P' | b'X' | b'^' | b'_' => {
+                    self.string_esc = false;
+                    String
+                }
+                0x20..=0x2f => EscIntermediate,
+                0x1b => Esc,
+                _ => Ground,
+            },
+            EscIntermediate => match b {
+                0x20..=0x2f => EscIntermediate,
+                0x1b => Esc,
+                _ => Ground,
+            },
+            Csi => match b {
+                0x40..=0x7e => Ground,
+                0x1b => Esc,
+                _ => Csi,
+            },
+            String => {
+                if self.string_esc {
+                    self.string_esc = false;
+                    if b == b'\\' {
+                        Ground
+                    } else if b == 0x1b {
+                        self.string_esc = true;
+                        String
+                    } else {
+                        String
+                    }
+                } else if b == 0x07 || b == 0x9c {
+                    Ground
+                } else if b == 0x1b {
+                    self.string_esc = true;
+                    String
+                } else {
+                    String
+                }
+            }
+        };
+    }
+}
+
+/// Strips escape sequences from a complete byte slice (stateless convenience).
+pub fn strip_ansi(bytes: &[u8]) -> Vec<u8> {
+    AnsiStripper::default().strip(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,7 +382,7 @@ mod tests {
 
         let slot = SessionLogSlot::new();
         assert!(!slot.is_active());
-        slot.start(&path, false, false).unwrap();
+        slot.start(&path, false, false, false).unwrap();
         assert!(slot.is_active());
         slot.write(b"first line\n");
         slot.stop();
@@ -262,7 +390,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first line\n");
 
         // Append mode keeps previous contents and adds timestamps per line across chunks.
-        slot.start(&path, true, true).unwrap();
+        slot.start(&path, true, true, false).unwrap();
         slot.write(b"hello ");
         slot.write(b"world\nsecond\n");
         slot.stop();
@@ -283,9 +411,100 @@ mod tests {
         );
 
         // Overwrite mode truncates existing file.
-        slot.start(&path, false, false).unwrap();
+        slot.start(&path, false, false, false).unwrap();
         slot.write(b"fresh\n");
         slot.stop();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
+    }
+
+    #[test]
+    fn ansi_stripper_removes_csi_osc_and_esc_sequences() {
+        let s = |b: &[u8]| String::from_utf8(strip_ansi(b)).unwrap();
+        assert_eq!(s(b"\x1b[31mred\x1b[0m plain\n"), "red plain\n");
+        assert_eq!(s(b"\x1b[1;32;40mgreen\x1b[m\r\n"), "green\r\n");
+        assert_eq!(s(b"\x1b]0;window title\x07prompt$ "), "prompt$ ");
+        assert_eq!(s(b"\x1b]2;title\x1b\\after"), "after");
+        assert_eq!(s(b"\x1b(Bascii\x1b)0"), "ascii");
+        assert_eq!(s(b"\x1b7saved\x1b8\x1b=\x1bM"), "saved");
+        assert_eq!(s(b"\x9b31mred\x9b0m"), "red");
+        assert_eq!(s(b"\x1b[?25lhidden cursor\x1b[?25h"), "hidden cursor");
+        assert_eq!(s(b"\x1b[2J\x1b[Hclear"), "clear");
+        assert_eq!(
+            s("\x1b[33mutf8 \u{e9}\u{4e2d}\x1b[0m\n".as_bytes()),
+            "utf8 \u{e9}\u{4e2d}\n"
+        );
+        assert_eq!(
+            s(b"tabs\tand\x08back\x07bell\n"),
+            "tabs\tand\x08back\x07bell\n"
+        );
+        assert_eq!(s(b"no escapes at all\n"), "no escapes at all\n");
+        // DCS string terminated by ST.
+        assert_eq!(s(b"\x1bP1$r0m\x1b\\ok"), "ok");
+    }
+
+    #[test]
+    fn ansi_stripper_handles_sequences_split_across_chunks() {
+        let mut st = AnsiStripper::default();
+        let mut out = Vec::new();
+        for chunk in [
+            &b"a\x1b"[..],
+            &b"[3"[..],
+            &b"1mred\x1b]0;ti"[..],
+            &b"tle\x1b"[..],
+            &b"\\b\x1b"[..],
+            &b"(B\n"[..],
+        ] {
+            out.extend(st.strip(chunk));
+        }
+        assert_eq!(String::from_utf8(out).unwrap(), "aredb\n");
+    }
+
+    #[test]
+    fn session_log_strips_ansi_when_enabled_and_keeps_raw_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let stripped = dir.path().join("stripped.log");
+        let raw = dir.path().join("raw.log");
+        let data = b"\x1b[31mred\x1b[0m\n\x1b]0;title\x07line2\n";
+
+        let slot = SessionLogSlot::new();
+        slot.start(&stripped, false, true, true).unwrap();
+        slot.write(&data[..5]);
+        slot.write(&data[5..]);
+        slot.stop();
+        let text = std::fs::read_to_string(&stripped).unwrap();
+        assert!(!text.contains('\x1b'), "{text:?}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text:?}");
+        assert!(lines[0].ends_with("] red"), "{text:?}");
+        assert!(lines[1].ends_with("] line2"), "{text:?}");
+
+        slot.start(&raw, false, false, false).unwrap();
+        slot.write(data);
+        slot.stop();
+        assert_eq!(std::fs::read(&raw).unwrap(), data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_log_files_are_created_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("perm.log");
+        let slot = SessionLogSlot::new();
+        slot.start(&path, false, false, true).unwrap();
+        slot.write(b"secret output\n");
+        slot.stop();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "new session log should be 0600");
+
+        // A pre-existing world-readable log is tightened on open.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        slot.start(&path, true, false, true).unwrap();
+        slot.stop();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "existing session log should be tightened to 0600"
+        );
     }
 }

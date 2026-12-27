@@ -249,6 +249,23 @@ fn general_ui(ui: &mut egui::Ui, tree: &mut SessionTree) {
             .weak(),
     );
     ui.separator();
+    ui.heading("Remote clipboard (OSC 52)");
+    ui.label("Programs running in a session can ask to write the system clipboard with OSC 52.");
+    for policy in vaultcrt_core::config::Osc52ClipboardPolicy::ALL {
+        ui.radio_value(
+            &mut tree.preferences.osc52_clipboard_policy,
+            policy,
+            policy.label(),
+        );
+    }
+    ui.label(
+        RichText::new(
+            "Disabled by default: remote OSC 52 clipboard writes are ignored. Prompt asks              before each write and shows the session, size, and a short preview.",
+        )
+        .small()
+        .weak(),
+    );
+    ui.separator();
     ui.heading("Credential Storage");
     for backend in vaultcrt_core::config::CredentialBackend::ALL {
         ui.radio_value(

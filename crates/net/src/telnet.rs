@@ -47,6 +47,8 @@ enum Pending {
 pub struct TelnetCodec {
     pending: Pending,
     ttype_negotiating: bool,
+    /// RFC 1143 Q-method state per option byte.
+    q: std::collections::HashMap<u8, QOption>,
 }
 
 impl TelnetCodec {
@@ -84,7 +86,7 @@ impl TelnetCodec {
                 _ => Pending::Data,
             },
             Pending::Option(cmd) => {
-                negotiate(cmd, byte, size, &mut self.ttype_negotiating, reply);
+                self.negotiate_q(cmd, byte, size, reply);
                 Pending::Data
             }
             Pending::SubOption => {
@@ -135,28 +137,216 @@ impl TelnetCodec {
     }
 }
 
-fn negotiate(
-    command: u8,
-    option: u8,
-    (cols, rows): (u16, u16),
-    ttype_negotiating: &mut bool,
-    reply: &mut Vec<u8>,
-) {
-    match (command, option) {
-        (DO, OPT_SGA) | (DO, OPT_TTYPE) => reply.extend_from_slice(&[IAC, WILL, option]),
-        (WILL, OPT_SGA) => reply.extend_from_slice(&[IAC, DO, OPT_SGA]),
-        (DO, OPT_NAWS) => {
-            reply.extend_from_slice(&[IAC, WILL, OPT_NAWS]);
-            reply.extend_from_slice(&TelnetCodec::encode_naws(cols, rows));
+/// RFC 1143 negotiation state for one option on one side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QState {
+    #[default]
+    No,
+    Yes,
+    WantNo,
+    WantYes,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QQueue {
+    #[default]
+    Empty,
+    #[allow(dead_code)] // Only set when we initiate negotiation ourselves (not done today).
+    Opposite,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QSide {
+    state: QState,
+    queue: QQueue,
+}
+
+/// Per-option RFC 1143 Q-method state: HIM tracks the remote side's option (peer sends
+/// WILL/WONT, we answer DO/DONT); US tracks our side's option (peer sends DO/DONT, we
+/// answer WILL/WONT).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QOption {
+    him: QSide,
+    us: QSide,
+}
+
+/// What we want for a given option on a given side.
+fn supported(command: u8, option: u8) -> bool {
+    match command {
+        // Peer's option (WILL/WONT from peer).
+        WILL | WONT => matches!(option, OPT_ECHO | OPT_SGA),
+        // Our option (DO/DONT from peer).
+        _ => matches!(option, OPT_SGA | OPT_TTYPE | OPT_NAWS),
+    }
+}
+
+impl TelnetCodec {
+    fn qopt(&mut self, option: u8) -> &mut QOption {
+        self.q.entry(option).or_default()
+    }
+
+    /// Handles WILL / WONT / DO / DONT with RFC 1143 Q-method loop prevention: a reply is
+    /// only sent when the negotiated state actually changes, so repeated identical requests
+    /// never produce repeated replies.
+    fn negotiate_q(&mut self, command: u8, option: u8, size: (u16, u16), reply: &mut Vec<u8>) {
+        use QQueue::*;
+        use QState::*;
+        let want = supported(command, option);
+        match command {
+            WILL => {
+                let side = &mut self.qopt(option).him;
+                match side.state {
+                    No => {
+                        if want {
+                            reply.extend_from_slice(&[IAC, DO, option]);
+                            side.state = Yes;
+                        } else {
+                            reply.extend_from_slice(&[IAC, DONT, option]);
+                        }
+                    }
+                    Yes => {}
+                    WantNo => {
+                        if side.queue == Empty {
+                            side.state = No;
+                        } else {
+                            side.state = Yes;
+                        }
+                        side.queue = Empty;
+                    }
+                    WantYes => {
+                        if side.queue == Empty {
+                            side.state = Yes;
+                        } else {
+                            side.state = WantNo;
+                            side.queue = Empty;
+                            reply.extend_from_slice(&[IAC, DONT, option]);
+                        }
+                    }
+                }
+            }
+            WONT => {
+                let side = &mut self.qopt(option).him;
+                match side.state {
+                    No => {}
+                    Yes => {
+                        side.state = No;
+                        reply.extend_from_slice(&[IAC, DONT, option]);
+                    }
+                    WantNo => {
+                        if side.queue == Empty {
+                            side.state = No;
+                        } else {
+                            side.state = WantYes;
+                            side.queue = Empty;
+                            reply.extend_from_slice(&[IAC, DO, option]);
+                        }
+                    }
+                    WantYes => {
+                        side.state = No;
+                        side.queue = Empty;
+                    }
+                }
+            }
+            DO => {
+                let mut enabled_now = false;
+                {
+                    let side = &mut self.qopt(option).us;
+                    match side.state {
+                        No => {
+                            if want {
+                                reply.extend_from_slice(&[IAC, WILL, option]);
+                                side.state = Yes;
+                                enabled_now = true;
+                            } else {
+                                reply.extend_from_slice(&[IAC, WONT, option]);
+                            }
+                        }
+                        Yes => {}
+                        WantNo => {
+                            if side.queue == Empty {
+                                side.state = No;
+                            } else {
+                                side.state = Yes;
+                                enabled_now = true;
+                            }
+                            side.queue = Empty;
+                        }
+                        WantYes => {
+                            if side.queue == Empty {
+                                side.state = Yes;
+                                enabled_now = true;
+                            } else {
+                                side.state = WantNo;
+                                side.queue = Empty;
+                                reply.extend_from_slice(&[IAC, WONT, option]);
+                            }
+                        }
+                    }
+                }
+                if enabled_now && option == OPT_TTYPE {
+                    self.ttype_negotiating = true;
+                }
+                if enabled_now && option == OPT_NAWS {
+                    let (cols, rows) = size;
+                    reply.extend_from_slice(&TelnetCodec::encode_naws(cols, rows));
+                }
+            }
+            DONT => {
+                let side = &mut self.qopt(option).us;
+                match side.state {
+                    No => {}
+                    Yes => {
+                        side.state = No;
+                        reply.extend_from_slice(&[IAC, WONT, option]);
+                        if option == OPT_TTYPE {
+                            self.ttype_negotiating = false;
+                        }
+                    }
+                    WantNo => {
+                        if side.queue == Empty {
+                            side.state = No;
+                        } else {
+                            side.state = WantYes;
+                            side.queue = Empty;
+                            reply.extend_from_slice(&[IAC, WILL, option]);
+                        }
+                    }
+                    WantYes => {
+                        side.state = No;
+                        side.queue = Empty;
+                    }
+                }
+            }
+            _ => {}
         }
-        (DO, _) => reply.extend_from_slice(&[IAC, WONT, option]),
-        (WILL, OPT_ECHO) => reply.extend_from_slice(&[IAC, DO, OPT_ECHO]),
-        (WILL, _) => reply.extend_from_slice(&[IAC, DONT, option]),
-        _ => {}
     }
-    if command == DO && option == OPT_TTYPE {
-        *ttype_negotiating = true;
+}
+
+/// Connect timeout for Telnet and Raw TCP sessions.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Resolves host:port and tries each address with TcpStream::connect_timeout, so an
+/// unreachable host fails within the timeout instead of blocking on the OS default.
+fn connect_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> std::io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let mut last_err = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
     }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("could not resolve {host}:{port} to any address"),
+        )
+    }))
 }
 
 /// Live Telnet transport implementing `vaultcrt_core::traits::Transport`.
@@ -175,7 +365,7 @@ impl TelnetTransport {
         term_env: impl Into<String>,
         sink: OutputSink,
     ) -> Result<Self> {
-        let stream = TcpStream::connect((host, port))
+        let stream = connect_with_timeout(host, port, CONNECT_TIMEOUT)
             .with_context(|| format!("Telnet connect to {host}:{port}"))?;
         let mut reader_stream = stream.try_clone()?;
         let writer = Arc::new(Mutex::new(stream));
@@ -257,7 +447,7 @@ pub struct RawTcpTransport {
 
 impl RawTcpTransport {
     pub fn connect(host: &str, port: u16, sink: OutputSink) -> Result<Self> {
-        let stream = TcpStream::connect((host, port))
+        let stream = connect_with_timeout(host, port, CONNECT_TIMEOUT)
             .with_context(|| format!("Raw TCP connect to {host}:{port}"))?;
         let mut reader_stream = stream.try_clone()?;
         let writer = Arc::new(Mutex::new(stream));
@@ -374,5 +564,69 @@ mod tests {
         }
         assert_eq!(received.lock().as_slice(), b"ping-raw");
         transport.close().unwrap();
+    }
+
+    fn count_cmds(reply: &[u8]) -> usize {
+        reply
+            .windows(2)
+            .filter(|w| w[0] == IAC && matches!(w[1], WILL | WONT | DO | DONT))
+            .count()
+    }
+
+    #[test]
+    fn q_method_repeated_will_do_does_not_repeat_replies() {
+        let mut codec = TelnetCodec::default();
+        let (_, first) = codec.feed(&[IAC, WILL, OPT_ECHO, IAC, DO, OPT_NAWS], "vt100", (80, 24));
+        assert!(first.windows(3).any(|w| w == [IAC, DO, OPT_ECHO]));
+        assert!(first.windows(3).any(|w| w == [IAC, WILL, OPT_NAWS]));
+
+        // A misbehaving peer repeats the same requests: no further replies.
+        for _ in 0..100 {
+            let (_, again) =
+                codec.feed(&[IAC, WILL, OPT_ECHO, IAC, DO, OPT_NAWS], "vt100", (80, 24));
+            assert!(again.is_empty(), "repeated negotiation replied: {again:?}");
+        }
+
+        // Unsupported options are refused once, then ignored when repeated.
+        let (_, r1) = codec.feed(&[IAC, DO, 99, IAC, WILL, 98], "vt100", (80, 24));
+        assert_eq!(r1, vec![IAC, WONT, 99, IAC, DONT, 98]);
+        let (_, r2) = codec.feed(&[IAC, DO, 99, IAC, WILL, 98], "vt100", (80, 24));
+        assert_eq!(r2, vec![IAC, WONT, 99, IAC, DONT, 98]);
+        // Refused options stay NO, so a refusal is re-sent; but it never escalates into a
+        // loop because the peer only gets one reply per request and we never initiate.
+        assert_eq!(count_cmds(&r2), 2);
+    }
+
+    #[test]
+    fn q_method_disable_then_reenable_answers_once() {
+        let mut codec = TelnetCodec::default();
+        let (_, r) = codec.feed(&[IAC, DO, OPT_TTYPE], "xterm", (80, 24));
+        assert_eq!(r, vec![IAC, WILL, OPT_TTYPE]);
+        let (_, r) = codec.feed(&[IAC, DONT, OPT_TTYPE], "xterm", (80, 24));
+        assert_eq!(r, vec![IAC, WONT, OPT_TTYPE]);
+        let (_, r) = codec.feed(&[IAC, DONT, OPT_TTYPE], "xterm", (80, 24));
+        assert!(r.is_empty());
+        let (_, r) = codec.feed(&[IAC, DO, OPT_TTYPE], "xterm", (80, 24));
+        assert_eq!(r, vec![IAC, WILL, OPT_TTYPE]);
+        // After DONT, TTYPE SEND subnegotiation is no longer answered until re-enabled.
+        let (_, r) = codec.feed(&[IAC, DONT, OPT_TTYPE], "xterm", (80, 24));
+        assert_eq!(r, vec![IAC, WONT, OPT_TTYPE]);
+        let (_, r) = codec.feed(
+            &[IAC, SB, OPT_TTYPE, TTYPE_SEND, IAC, SE],
+            "xterm",
+            (80, 24),
+        );
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn connect_timeout_is_15_seconds_and_resolves_hosts() {
+        assert_eq!(CONNECT_TIMEOUT, std::time::Duration::from_secs(15));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let s = connect_with_timeout("localhost", port, CONNECT_TIMEOUT).unwrap();
+        assert!(s.peer_addr().unwrap().ip().is_loopback());
+        // Unresolvable host fails promptly with an error.
+        assert!(connect_with_timeout("invalid host name!", 23, CONNECT_TIMEOUT).is_err());
     }
 }

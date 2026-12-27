@@ -52,6 +52,7 @@ pub struct SessionForm {
     pub log_auto_start: Option<bool>,
     pub log_append: Option<bool>,
     pub log_timestamp_lines: Option<bool>,
+    pub log_strip_ansi: Option<bool>,
     /// Keyword highlight set assignment: `None` = inherit, `Some("")` = explicitly none,
     /// `Some(name)` = that set.
     pub highlight_set: Option<String>,
@@ -329,6 +330,7 @@ impl Default for SessionForm {
             log_auto_start: None,
             log_append: None,
             log_timestamp_lines: None,
+            log_strip_ansi: None,
             highlight_set: None,
             color_scheme: None,
             logon_inherit: true,
@@ -389,6 +391,7 @@ impl SessionForm {
             log_auto_start: o.logging.as_ref().and_then(|l| l.auto_start),
             log_append: o.logging.as_ref().and_then(|l| l.append),
             log_timestamp_lines: o.logging.as_ref().and_then(|l| l.timestamp_lines),
+            log_strip_ansi: o.logging.as_ref().and_then(|l| l.strip_ansi_from_logs),
             highlight_set: o.highlight_set.clone(),
             color_scheme: o.color_scheme.clone(),
             logon_inherit: o.logon_actions.is_none(),
@@ -475,6 +478,7 @@ impl SessionForm {
             auto_start: self.log_auto_start,
             append: self.log_append,
             timestamp_lines: self.log_timestamp_lines,
+            strip_ansi_from_logs: self.log_strip_ansi,
         };
         o.logging = (!log_override.is_empty()).then_some(log_override);
         o.log_file = opt(&self.log_file_template);
@@ -852,6 +856,12 @@ fn session_form_ui(
                 tristate_bool(ui, "sf_log_auto", "Auto-start", &mut form.log_auto_start);
                 tristate_bool(ui, "sf_log_append", "Append", &mut form.log_append);
                 tristate_bool(ui, "sf_log_ts", "Timestamps", &mut form.log_timestamp_lines);
+                tristate_bool(
+                    ui,
+                    "sf_log_strip_ansi",
+                    "Strip ANSI",
+                    &mut form.log_strip_ansi,
+                );
             });
             ui.end_row();
             ui.label("SSH security:");

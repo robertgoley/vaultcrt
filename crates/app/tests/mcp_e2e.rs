@@ -1,3 +1,4 @@
+#![cfg(feature = "mcp-test")]
 //! Live end-to-end MCP test: launches the real vaultcrt GUI binary (under Xvfb when
 //! no display is usable), drives it over the loopback MCP JSON-RPC server.
 
@@ -52,10 +53,11 @@ struct Mcp {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     next_id: u64,
+    token: String,
 }
 
 impl Mcp {
-    fn connect(addr: SocketAddr) -> Self {
+    fn connect(addr: SocketAddr, token: String) -> Self {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match TcpStream::connect(addr) {
@@ -65,6 +67,7 @@ impl Mcp {
                         reader: BufReader::new(s.try_clone().unwrap()),
                         writer: s,
                         next_id: 1,
+                        token,
                     };
                 }
                 Err(e) if Instant::now() < deadline => {
@@ -79,7 +82,7 @@ impl Mcp {
     fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
-        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params, "auth": self.token });
         writeln!(self.writer, "{req}").unwrap();
         loop {
             let mut line = String::new();
@@ -173,6 +176,9 @@ fn live_gui_mcp_end_to_end() {
                 if let Some(rest) = line.trim().strip_prefix("VAULTCRT_MCP_READY=") {
                     let _ = tx.send(rest.to_string());
                 }
+                if let Some(rest) = line.trim().strip_prefix("VAULTCRT_MCP_TOKEN=") {
+                    let _ = tx.send(format!("token:{rest}"));
+                }
                 logs.lock().unwrap().push_str(&line);
                 logs.lock().unwrap().push('\n');
             }
@@ -194,12 +200,30 @@ fn live_gui_mcp_end_to_end() {
             )
         }
     };
+    // READY and TOKEN are printed to both stdout and stderr, so skip duplicate READY lines.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut token = None;
+    while Instant::now() < deadline {
+        match ready_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(t) => {
+                if let Some(rest) = t.strip_prefix("token:") {
+                    token = Some(rest.to_string());
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let Some(token) = token else {
+        panic!("no VAULTCRT_MCP_TOKEN line\n{}", logs.lock().unwrap())
+    };
+    assert_eq!(token.len(), 64, "token is 32 random bytes hex-encoded");
     let addr: SocketAddr = addr.parse().expect("ready address");
     assert!(addr.ip().is_loopback());
     assert_ne!(addr.port(), 0, "ephemeral port must be resolved");
     eprintln!("vaultcrt MCP ready on {addr} via {}", app.mode);
 
-    let mut mcp = Mcp::connect(addr);
+    let mut mcp = Mcp::connect(addr, token);
     let init = mcp.request("initialize", json!({}));
     assert_eq!(init["serverInfo"]["name"], "vaultcrt-mcp");
 

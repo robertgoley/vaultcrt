@@ -1,6 +1,7 @@
 //! Main SecureCRT-style application shell built on eframe / egui 0.38 and egui_dock 0.23.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+#[cfg(feature = "mcp-test")]
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,10 +15,37 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 use vaultcrt_core::color::format_html_color;
 use vaultcrt_core::config::{
-    CredentialBackend, LogonAction, MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward, ResolvedJumpStep,
-    SessionConfig, SessionLogConfig, SessionNode, SessionOverride, SessionTree, clamp_font_size,
-    color_setting_rgb, expand_log_template,
+    CredentialBackend, LogonAction, MAX_FONT_SIZE, MIN_FONT_SIZE, Osc52ClipboardPolicy,
+    Osc52Decision, PortForward, ResolvedJumpStep, SessionConfig, SessionLogConfig, SessionNode,
+    SessionOverride, SessionTree, clamp_font_size, color_setting_rgb, expand_log_template,
+    osc52_decision,
 };
+
+/// A remote OSC 52 clipboard write waiting for the user's Allow / Deny decision.
+struct PendingOsc52 {
+    session: String,
+    text: String,
+}
+
+/// Maximum characters of an OSC 52 payload shown in the confirmation prompt.
+const OSC52_PREVIEW_CHARS: usize = 120;
+
+/// Short, single-line, control-character-free preview of a remote clipboard payload.
+pub fn osc52_preview(text: &str) -> String {
+    let mut out = String::new();
+    for (count, c) in text.chars().enumerate() {
+        if count == OSC52_PREVIEW_CHARS {
+            out.push('…');
+            break;
+        }
+        if c.is_control() {
+            out.push_str(&c.escape_default().to_string());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
 
 /// Decides whether an `egui_dock` tab close request should actually close the tab.
 ///
@@ -270,6 +298,8 @@ pub struct VaultCRTApp {
     events_tx: Sender<ConnEvent>,
     events_rx: Receiver<ConnEvent>,
     host_key_queue: VecDeque<PendingHostKey>,
+    /// Remote OSC 52 clipboard writes awaiting user confirmation (Prompt policy).
+    osc52_queue: VecDeque<PendingOsc52>,
     hop_auth_queue: VecDeque<PendingHopAuth>,
     close_confirm: crate::close_confirm::CloseConfirmState,
 }
@@ -300,7 +330,19 @@ impl VaultCRTApp {
             ),
         };
 
-        // Start loopback-only MCP server if explicitly opted in at runtime.
+        // Start loopback-only MCP server if explicitly opted in at runtime. Only builds
+        // compiled with the mcp-test feature include the MCP automation server.
+        #[cfg(not(feature = "mcp-test"))]
+        let (mcp_server, mcp_bound_addr, mcp_notice) = if opts.mcp_addr.is_some() {
+            (
+                None,
+                None,
+                Some("MCP test server is not included in this build (compile with --features mcp-test)".to_string()),
+            )
+        } else {
+            (None, None, None)
+        };
+        #[cfg(feature = "mcp-test")]
         let (mcp_server, mcp_bound_addr, mcp_notice) = if let Some(addr) = opts.mcp_addr {
             #[allow(unused_mut)]
             let mut handler = vaultcrt_mcp::McpHandler::new(registry.clone());
@@ -319,9 +361,10 @@ impl VaultCRTApp {
                 Ok(handle) => {
                     let bound = handle.local_addr;
                     let line = format!("VAULTCRT_MCP_READY={bound}");
-                    println!("{line}");
+                    let token_line = format!("VAULTCRT_MCP_TOKEN={}", handle.token);
+                    println!("{line}\n{token_line}");
                     std::io::stdout().flush().ok();
-                    eprintln!("{line}");
+                    eprintln!("{line}\n{token_line}");
                     (
                         Some(handle),
                         Some(bound),
@@ -424,6 +467,7 @@ impl VaultCRTApp {
             events_tx,
             events_rx,
             host_key_queue: VecDeque::new(),
+            osc52_queue: VecDeque::new(),
             hop_auth_queue: VecDeque::new(),
             close_confirm: crate::close_confirm::CloseConfirmState::default(),
         };
@@ -1430,7 +1474,74 @@ impl VaultCRTApp {
         }
     }
 
+    /// Collects remote OSC 52 clipboard-store requests from every tab and applies the
+    /// global osc52_clipboard_policy: Disabled ignores them, Allow writes them to the
+    /// system clipboard, Prompt queues a confirmation modal.
+    fn poll_osc52_clipboard(&mut self, ctx: &egui::Context) {
+        let policy = self.tree.preferences.osc52_clipboard_policy;
+        for tab in self.tabs.values() {
+            let pending = tab.shared.notes.lock().clipboard.take();
+            let Some(text) = pending else {
+                continue;
+            };
+            match osc52_decision(policy) {
+                Osc52Decision::Ignore => {}
+                Osc52Decision::Write => ctx.copy_text(text),
+                Osc52Decision::Ask => {
+                    // Bound the queue so a flood of requests cannot grow without limit.
+                    if self.osc52_queue.len() < 16 {
+                        self.osc52_queue.push_back(PendingOsc52 {
+                            session: tab.title.clone(),
+                            text,
+                        });
+                    }
+                }
+            }
+        }
+        if policy != Osc52ClipboardPolicy::Prompt {
+            self.osc52_queue.clear();
+        }
+    }
+
+    fn show_osc52_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.osc52_queue.front() else {
+            return;
+        };
+        let mut allow = false;
+        let mut deny = false;
+        egui::Modal::new(egui::Id::NULL.with("osc52_clipboard_modal")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading("Remote clipboard write request");
+            ui.label(format!(
+                "Session \"{}\" wants to copy {} bytes to the system clipboard.",
+                pending.session,
+                pending.text.len()
+            ));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(osc52_preview(&pending.text)).monospace());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Allow").clicked() {
+                    allow = true;
+                }
+                if ui.button("Deny").clicked() {
+                    deny = true;
+                }
+            });
+        });
+        if allow {
+            if let Some(p) = self.osc52_queue.pop_front() {
+                ctx.copy_text(p.text);
+                self.status_notice = Some("Remote clipboard write allowed".into());
+            }
+        } else if deny {
+            self.osc52_queue.pop_front();
+            self.status_notice = Some("Remote clipboard write denied".into());
+        }
+    }
+
     fn show_modals(&mut self, ctx: &egui::Context) {
+        self.show_osc52_modal(ctx);
         if let Some(pending) = self.host_key_queue.front()
             && let Some(decision) = show_host_key_modal(ctx, pending)
         {
@@ -2518,10 +2629,12 @@ impl VaultCRTApp {
             return;
         };
         let path = self.resolve_log_path(tab);
-        match tab
-            .log
-            .start(&path, tab.log_config.append, tab.log_config.timestamp_lines)
-        {
+        match tab.log.start(
+            &path,
+            tab.log_config.append,
+            tab.log_config.timestamp_lines,
+            tab.log_config.strip_ansi_from_logs,
+        ) {
             Ok(p) => self.status_notice = Some(format!("Logging to {}", p.display())),
             Err(e) => self.status_notice = Some(format!("Could not start log: {e:#}")),
         }
@@ -3329,6 +3442,7 @@ impl eframe::App for VaultCRTApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events();
+        self.poll_osc52_clipboard(ui.ctx());
         let mut button_event: Option<ButtonBarEvent> = None;
 
         self.dispatch_keymap_shortcuts(ui);
@@ -3772,5 +3886,28 @@ mod middle_click_close_tests {
             closed,
             "primary click on the tab x button must still close the tab"
         );
+    }
+}
+
+#[cfg(test)]
+mod osc52_preview_tests {
+    use super::*;
+
+    #[test]
+    fn preview_truncates_and_escapes_controls() {
+        assert_eq!(osc52_preview("hello"), "hello");
+        assert_eq!(osc52_preview("a\nb\tc"), "a\\nb\\tc");
+        let long = "x".repeat(500);
+        let p = osc52_preview(&long);
+        assert_eq!(p.chars().count(), OSC52_PREVIEW_CHARS + 1);
+        assert!(p.ends_with('…'));
+    }
+
+    #[test]
+    fn osc52_policy_gates_remote_clipboard_requests() {
+        use vaultcrt_core::config::{Osc52ClipboardPolicy as P, Osc52Decision as D};
+        assert_eq!(osc52_decision(P::default()), D::Ignore);
+        assert_eq!(osc52_decision(P::Prompt), D::Ask);
+        assert_eq!(osc52_decision(P::Allow), D::Write);
     }
 }

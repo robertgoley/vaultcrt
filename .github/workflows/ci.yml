@@ -55,6 +55,15 @@ jobs:
       - name: Test
         run: xvfb-run -a cargo test --workspace
 
+      - name: Check (mcp-test)
+        run: cargo check -p vaultcrt-app --features mcp-test --all-targets
+
+      - name: Clippy (mcp-test)
+        run: cargo clippy -p vaultcrt-app --features mcp-test --all-targets -- -D warnings
+
+      - name: Test (mcp-test, includes headless MCP e2e)
+        run: xvfb-run -a cargo test -p vaultcrt-app --features mcp-test
+
   windows:
     name: Windows (x86_64-pc-windows-msvc)
     runs-on: windows-latest
@@ -79,3 +88,12 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      - name: Check (mcp-test)
+        run: cargo check -p vaultcrt-app --features mcp-test --all-targets
+
+      - name: Clippy (mcp-test)
+        run: cargo clippy -p vaultcrt-app --features mcp-test --all-targets -- -D warnings
+
+      - name: Test (mcp-test, includes MCP e2e)
+        run: cargo test -p vaultcrt-app --features mcp-test
