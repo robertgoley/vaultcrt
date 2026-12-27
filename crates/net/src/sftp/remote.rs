@@ -88,7 +88,10 @@ pub async fn list(sftp: &Sftp, path: &str) -> Result<Vec<FileEntry>, String> {
     let limit = Arc::new(tokio::sync::Semaphore::new(16));
     for e in entries {
         let name = e.file_name();
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        // Drop names that could never be a single path component before resolving
+        // symlinks. Drive-prefix names (`C:`) are kept for now and filtered below,
+        // once it is known whether the entry is a directory.
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
             continue;
         }
         let attrs = e.metadata();
@@ -115,8 +118,42 @@ pub async fn list(sftp: &Sftp, path: &str) -> Result<Vec<FileEntry>, String> {
     }
     Ok(raw
         .into_iter()
-        .map(|(name, attrs, target, path)| entry_from(name, &attrs, target.as_ref(), path))
+        .map(|(name, attrs, target, link)| entry_from(name, &attrs, target.as_ref(), link))
+        .filter(|entry| is_allowed_list_entry(path, &entry.name, entry.is_dir))
         .collect())
+}
+
+/// Whether `path` is the server's virtual root (`/`, `//`, or empty).
+pub fn is_virtual_root(path: &str) -> bool {
+    let p = path.trim();
+    p.is_empty() || p.bytes().all(|b| b == b'/')
+}
+
+/// Whether `name` starts with a Windows drive prefix (`C:`, `C:foo`, ...).
+fn has_windows_drive_prefix(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Whether `name` is exactly a Windows drive root (`C:`).
+fn is_windows_drive_root(name: &str) -> bool {
+    name.len() == 2 && has_windows_drive_prefix(name)
+}
+
+/// Whether a directory entry named `name` inside `parent_path` may be shown in a listing.
+///
+/// Names must be a single component: not empty, `.`, or `..`, and without `/`, `\`, or NUL.
+/// Windows native OpenSSH lists the drive roots (`C:`, `D:`, ...) as directories in its
+/// virtual root `/`; those are allowed only there, and only when they are directories.
+/// Any other drive-prefix name (`C:` elsewhere, `C:foo`, a file named `C:`) is rejected.
+pub fn is_allowed_list_entry(parent_path: &str, name: &str, is_dir: bool) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    if has_windows_drive_prefix(name) {
+        return is_windows_drive_root(name) && is_dir && is_virtual_root(parent_path);
+    }
+    true
 }
 
 pub async fn home(sftp: &SftpSession) -> Result<String, String> {
@@ -319,11 +356,21 @@ pub async fn download_file(
 }
 #[cfg(test)]
 mod tests {
-    use super::is_safe_entry_name;
+    use super::{is_allowed_list_entry, is_safe_entry_name};
 
     #[test]
     fn rejects_path_traversal_and_unsafe_entry_names() {
-        for safe in ["hello.txt", ".env", "a b.tar.gz", "..hidden", "file-1_2"] {
+        for safe in [
+            "hello.txt",
+            ".env",
+            "a b.tar.gz",
+            "..hidden",
+            "file-1_2",
+            "notes.txt",
+            "my file (1).tar.gz",
+            // A colon that is not a drive prefix is a legal POSIX filename.
+            "foo:bar",
+        ] {
             assert!(is_safe_entry_name(safe), "expected safe: {safe:?}");
         }
         for bad in [
@@ -336,8 +383,44 @@ mod tests {
             "sub\\file",
             "bad\0name",
             "C:\\evil.cmd",
+            "C:",
+            "c:",
+            "C:evil.txt",
+            "\\Windows\\win.ini",
         ] {
             assert!(!is_safe_entry_name(bad), "expected unsafe: {bad:?}");
         }
+    }
+
+    #[test]
+    fn list_entries_allow_windows_drive_roots_only_at_virtual_root() {
+        // Windows native OpenSSH virtual root lists drive roots as directories.
+        assert!(is_allowed_list_entry("/", "C:", true));
+        assert!(is_allowed_list_entry("", "D:", true));
+        assert!(is_allowed_list_entry("//", "z:", true));
+        // A file named `C:` is not a drive root.
+        assert!(!is_allowed_list_entry("/", "C:", false));
+        // Drive roots are only meaningful directly under `/`.
+        assert!(!is_allowed_list_entry("/C:/Users", "C:", true));
+        assert!(!is_allowed_list_entry("/home/user", "C:", true));
+        // Drive-relative names are never a single safe component.
+        assert!(!is_allowed_list_entry("/", "C:evil.txt", true));
+        assert!(!is_allowed_list_entry("/home/user", "C:evil.txt", false));
+        assert!(!is_allowed_list_entry("/home/user", "..\\evil.txt", false));
+        assert!(!is_allowed_list_entry("/", "..", true));
+        assert!(!is_allowed_list_entry("/", ".", true));
+        assert!(!is_allowed_list_entry("/", "", true));
+        assert!(!is_allowed_list_entry("/", "a/b", false));
+        assert!(!is_allowed_list_entry("/", "a\\b", false));
+        assert!(!is_allowed_list_entry("/", "bad\0name", false));
+        // Ordinary POSIX and Cygwin listings are unaffected.
+        assert!(is_allowed_list_entry(
+            "/cygdrive/c/Users",
+            "notes.txt",
+            false
+        ));
+        assert!(is_allowed_list_entry("/C:/Users", "notes.txt", false));
+        assert!(is_allowed_list_entry("/", "home", true));
+        assert!(is_allowed_list_entry("/home/user", "foo:bar", false));
     }
 }

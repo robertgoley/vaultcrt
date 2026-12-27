@@ -1,6 +1,6 @@
 //! Dockable SFTP file-transfer panel backed by vaultcrt-net's russh-sftp 4.0 engine.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -51,6 +51,44 @@ pub fn expand_local_path(raw: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(trimmed)
+}
+
+/// Builds the local path for downloading the remote file `remote_name` into `base_dir`.
+///
+/// `remote_name` comes from the server, so it must be a single safe filename (see
+/// [`vaultcrt_net::sftp::remote::is_safe_entry_name`]): no `..`, path separators,
+/// NUL, or Windows drive prefix, any of which could make `Path::join` escape or
+/// replace `base_dir`. As defense in depth the joined path is also checked to be
+/// exactly `base_dir` plus one normal component.
+pub fn safe_local_download_path(base_dir: &Path, remote_name: &str) -> Result<PathBuf, String> {
+    if !vaultcrt_net::sftp::remote::is_safe_entry_name(remote_name) {
+        return Err(format!(
+            "Refusing to download {remote_name:?}: the remote filename is not a safe local file name"
+        ));
+    }
+    let joined = base_dir.join(remote_name);
+    let escapes = || {
+        format!(
+            "Refusing to download {remote_name:?}: the destination would leave {}",
+            base_dir.display()
+        )
+    };
+    if joined.parent() != Some(base_dir) {
+        return Err(escapes());
+    }
+    if joined.file_name() != Some(std::ffi::OsStr::new(remote_name)) {
+        return Err(escapes());
+    }
+    let mut rest = joined.components();
+    for base in base_dir.components() {
+        if rest.next() != Some(base) {
+            return Err(escapes());
+        }
+    }
+    match (rest.next(), rest.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(joined),
+        _ => Err(escapes()),
+    }
 }
 
 pub struct SftpPanelState {
@@ -404,11 +442,16 @@ impl SftpPanelState {
                 .inner;
             if download_clicked && let Some(fname) = selected_file {
                 let remote = remote_join(&self.current_path, &fname);
-                let local = expand_local_path(&self.download_local_input).join(&fname);
-                action = Some(SftpAction::Download {
-                    remote_path: remote,
-                    local_path: local,
-                });
+                let base = expand_local_path(&self.download_local_input);
+                match safe_local_download_path(&base, &fname) {
+                    Ok(local) => {
+                        action = Some(SftpAction::Download {
+                            remote_path: remote,
+                            local_path: local,
+                        });
+                    }
+                    Err(e) => self.error = Some(e),
+                }
             }
         });
 
@@ -496,6 +539,7 @@ impl SftpPanelState {
         let mut nav_dir = None;
         let mut select_name = None;
         let mut ctx_action: Option<SftpAction> = None;
+        let mut ctx_error: Option<String> = None;
         let mut ctx_delete: Option<String> = None;
         let can_go_up = connected && self.current_path != "/";
 
@@ -570,11 +614,16 @@ impl SftpPanelState {
                                     }
                                 } else if ui.button("Download").clicked() {
                                     let remote = remote_join(&current_path, &entry_name);
-                                    let local = expand_local_path(&download_dir).join(&entry_name);
-                                    ctx_action = Some(SftpAction::Download {
-                                        remote_path: remote,
-                                        local_path: local,
-                                    });
+                                    let base = expand_local_path(&download_dir);
+                                    match safe_local_download_path(&base, &entry_name) {
+                                        Ok(local) => {
+                                            ctx_action = Some(SftpAction::Download {
+                                                remote_path: remote,
+                                                local_path: local,
+                                            });
+                                        }
+                                        Err(e) => ctx_error = Some(e),
+                                    }
                                     ui.close();
                                 }
                                 if ui.button("Select for Rename").clicked() {
@@ -615,6 +664,9 @@ impl SftpPanelState {
         }
         if let Some(target) = ctx_delete {
             self.confirm_delete = Some(target);
+        }
+        if let Some(e) = ctx_error {
+            self.error = Some(e);
         }
         if let Some(dir) = nav_dir {
             action = Some(SftpAction::Navigate(dir));
@@ -900,6 +952,59 @@ mod tests {
             assert!(
                 (w - dragged).abs() < 0.5,
                 "panel drifted after drag: {dragged} -> {w}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_download_path_accepts_normal_names_inside_download_dir() {
+        let base = Path::new("/home/user/Downloads");
+        for name in [
+            "notes.txt",
+            "my file (1).tar.gz",
+            ".env",
+            "..hidden",
+            "foo:bar",
+        ] {
+            let got =
+                safe_local_download_path(base, name).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+            assert_eq!(got, base.join(name));
+            assert_eq!(got.parent(), Some(base));
+        }
+        // A trailing separator on the chosen directory still counts as the same directory.
+        let trailing = Path::new("/home/user/Downloads/");
+        let got = safe_local_download_path(trailing, "notes.txt").expect("trailing separator");
+        assert_eq!(got, trailing.join("notes.txt"));
+        // Relative download directories work too.
+        let rel = Path::new("downloads");
+        assert_eq!(
+            safe_local_download_path(rel, "notes.txt").unwrap(),
+            rel.join("notes.txt")
+        );
+    }
+
+    #[test]
+    fn safe_download_path_rejects_traversal_backslash_and_drive_prefixes() {
+        let base = Path::new("/home/user/Downloads");
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil.txt",
+            "a/b",
+            "/etc/passwd",
+            "..\\evil.txt",
+            "a\\b",
+            "\\Windows\\win.ini",
+            "C:",
+            "C:evil.txt",
+            "C:\\evil.txt",
+            "c:/Windows/win.ini",
+            "bad\0name",
+        ] {
+            assert!(
+                safe_local_download_path(base, bad).is_err(),
+                "expected rejection: {bad:?}"
             );
         }
     }

@@ -183,8 +183,16 @@ pub fn remote_join(dir: &str, name: &str) -> String {
 }
 
 /// Parent of a remote path ("/" stays "/").
+///
+/// A Windows drive root (`C:`, `C:/`, or `/C:`) sits directly under the virtual
+/// root, so its parent is `/` rather than `.`.
 pub fn remote_parent(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
+    let drive = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    if drive.len() == 2 && drive.as_bytes()[0].is_ascii_alphabetic() && drive.as_bytes()[1] == b':'
+    {
+        return "/".into();
+    }
     match trimmed.rfind('/') {
         Some(0) | None if path.starts_with('/') => "/".into(),
         Some(i) => trimmed[..i].to_string(),
@@ -227,6 +235,30 @@ mod tests {
         assert_eq!(remote_parent("/"), "/");
         assert_eq!(remote_name("/a/b/c.txt"), "c.txt");
         assert_eq!(remote_name("/a/b/"), "b");
+    }
+
+    #[test]
+    fn windows_drive_paths_browse_cleanly() {
+        // Entering a drive root from the Windows native OpenSSH virtual root.
+        assert_eq!(remote_join("/", "C:"), "/C:");
+        assert_eq!(remote_join("/C:", "Users"), "/C:/Users");
+        assert_eq!(remote_join("/C:/Users", "bob"), "/C:/Users/bob");
+        assert_eq!(remote_parent("/C:/Users/bob"), "/C:/Users");
+        assert_eq!(remote_parent("/C:/Users"), "/C:");
+        assert_eq!(remote_parent("/C:"), "/");
+        assert_eq!(remote_parent("/C:/"), "/");
+        // Drive paths reported without a leading slash.
+        assert_eq!(remote_join("C:", "Users"), "C:/Users");
+        assert_eq!(remote_parent("C:/Users/bob"), "C:/Users");
+        assert_eq!(remote_parent("C:/Users"), "C:");
+        assert_eq!(remote_parent("C:"), "/");
+        assert_eq!(remote_parent("C:/"), "/");
+        // A directory that merely ends in a drive-like name is not a drive root.
+        assert_eq!(remote_parent("/home/C:"), "/home");
+        // Cygwin POSIX paths are unchanged.
+        assert_eq!(remote_join("/cygdrive/c", "Users"), "/cygdrive/c/Users");
+        assert_eq!(remote_parent("/cygdrive/c/Users"), "/cygdrive/c");
+        assert_eq!(remote_parent("/cygdrive"), "/");
     }
 
     #[test]
