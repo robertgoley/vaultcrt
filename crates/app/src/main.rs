@@ -128,12 +128,25 @@ fn main() -> Result<()> {
             .context("start tokio runtime")?,
     );
 
+    // Restore window geometry and panel visibility from <config-dir>/ui_state.toml.
+    let ui_state = vaultcrt_core::ui_state::UiState::load(&config_dir);
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("VaultCRT")
+        .with_min_inner_size([640.0, 400.0]);
+    viewport = match (ui_state.window_width, ui_state.window_height) {
+        (Some(w), Some(h)) => viewport.with_inner_size([w, h]),
+        _ => viewport.with_inner_size([1280.0, 800.0]),
+    };
+    if let (Some(x), Some(y)) = (ui_state.window_pos_x, ui_state.window_pos_y) {
+        viewport = viewport.with_position([x, y]);
+    }
+    if ui_state.window_maximized {
+        viewport = viewport.with_maximized(true);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("VaultCRT")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([640.0, 400.0]),
-        // Never restore a previously saved window geometry (persistence is not enabled anyway).
+        viewport,
+        // Window geometry is restored from VaultCRT's own ui_state.toml (eframe persistence
+        // is not enabled).
         persist_window: false,
         ..Default::default()
     };
@@ -143,6 +156,7 @@ fn main() -> Result<()> {
         mcp_addr: args.mcp_addr,
         runtime,
         config_dir,
+        ui_state,
     };
 
     eframe::run_native(

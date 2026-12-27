@@ -53,6 +53,10 @@ pub struct SessionForm {
     pub log_append: Option<bool>,
     pub log_timestamp_lines: Option<bool>,
     pub log_strip_ansi: Option<bool>,
+    /// Start an asciinema `.cast` recording when the session opens (None = inherit).
+    pub log_record_cast: Option<bool>,
+    /// `.cast` recording path template (empty = inherit).
+    pub cast_file_template: String,
     /// Keyword highlight set assignment: `None` = inherit, `Some("")` = explicitly none,
     /// `Some(name)` = that set.
     pub highlight_set: Option<String>,
@@ -331,6 +335,8 @@ impl Default for SessionForm {
             log_append: None,
             log_timestamp_lines: None,
             log_strip_ansi: None,
+            log_record_cast: None,
+            cast_file_template: String::new(),
             highlight_set: None,
             color_scheme: None,
             logon_inherit: true,
@@ -392,6 +398,12 @@ impl SessionForm {
             log_append: o.logging.as_ref().and_then(|l| l.append),
             log_timestamp_lines: o.logging.as_ref().and_then(|l| l.timestamp_lines),
             log_strip_ansi: o.logging.as_ref().and_then(|l| l.strip_ansi_from_logs),
+            log_record_cast: o.logging.as_ref().and_then(|l| l.record_cast),
+            cast_file_template: o
+                .logging
+                .as_ref()
+                .and_then(|l| l.cast_file_template.clone())
+                .unwrap_or_default(),
             highlight_set: o.highlight_set.clone(),
             color_scheme: o.color_scheme.clone(),
             logon_inherit: o.logon_actions.is_none(),
@@ -479,6 +491,8 @@ impl SessionForm {
             append: self.log_append,
             timestamp_lines: self.log_timestamp_lines,
             strip_ansi_from_logs: self.log_strip_ansi,
+            record_cast: self.log_record_cast,
+            cast_file_template: opt(&self.cast_file_template),
         };
         o.logging = (!log_override.is_empty()).then_some(log_override);
         o.log_file = opt(&self.log_file_template);
@@ -861,6 +875,24 @@ fn session_form_ui(
                     "sf_log_strip_ansi",
                     "Strip ANSI",
                     &mut form.log_strip_ansi,
+                );
+            });
+            ui.end_row();
+            ui.label("Asciinema recording:");
+            ui.horizontal(|ui| {
+                tristate_bool(
+                    ui,
+                    "sf_log_record_cast",
+                    "Record .cast on connect",
+                    &mut form.log_record_cast,
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.cast_file_template)
+                        .hint_text(".cast template, e.g. ~/logs/%Y%M%D-%h%m%s-%S.cast")
+                        .desired_width(260.0),
+                )
+                .on_hover_text(
+                    "Asciinema v2 recording path template (same tokens as the log file). Empty inherits; the default is <config-dir>/logs/%Y%M%D-%h%m%s-%S.cast. Recordings always keep raw escape sequences.",
                 );
             });
             ui.end_row();

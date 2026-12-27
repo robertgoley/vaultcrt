@@ -196,6 +196,11 @@ pub fn preferred_algorithms(allow_legacy: bool) -> russh::Preferred {
 
     russh::Preferred {
         kex: Cow::Owned(kex),
+        // Advertise the OpenSSH host certificate variant of every offered host key
+        // algorithm (ahead of the plain keys), so servers configured with a host
+        // certificate present it. Certificates are verified against `@cert-authority`
+        // entries in `check_server_key`.
+        host_key_certificates: Cow::Owned(key.clone()),
         key: Cow::Owned(key),
         cipher: Cow::Owned(cipher),
         mac: Cow::Owned(mac),
@@ -392,12 +397,35 @@ impl Handler for ClientHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let pubkey = match server_public_key {
-            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
-            PublicKeyOrCertificate::Certificate(c) => {
-                russh::keys::PublicKey::from(c.public_key().clone())
-            }
+        if let PublicKeyOrCertificate::Certificate(cert) = server_public_key {
+            // A host certificate replaces the raw-key check: it is trusted only when a
+            // matching `@cert-authority` entry vouches for it. Never fall back to TOFU.
+            return match known_hosts::check_certificate(
+                &self.known_hosts_path,
+                self.user_known_hosts.as_deref(),
+                &self.host,
+                self.port,
+                cert,
+            )? {
+                known_hosts::CertCheck::Trusted { key_id } => {
+                    log::info!(
+                        "host certificate for {}:{} accepted via @cert-authority (key id {key_id:?})",
+                        self.host,
+                        self.port
+                    );
+                    Ok(true)
+                }
+                known_hosts::CertCheck::Rejected { reason } => bail!(
+                    "host certificate for {}:{} rejected: {reason} - connection refused",
+                    self.host,
+                    self.port
+                ),
+            };
+        }
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_public_key else {
+            return Ok(false);
         };
+        let pubkey = key.clone();
         let path = self.known_hosts_path.clone();
         let check = known_hosts::check(
             &path,

@@ -73,6 +73,9 @@ On Unix the config directory is created (or reset) with `0700` permissions whene
 | `known_hosts` | `~/.config/vaultcrt/known_hosts` | `%APPDATA%\VaultCRT\known_hosts` | `<config-dir>/known_hosts` | `0600` | VaultCRT's own OpenSSH-format host-key file. Read on every SSH2 connection; written when you choose **Accept & Save** for an unknown or changed host key (entries previously written by VaultCRT for the same host are replaced). |
 | `known_hosts.tmp` | same directory | same directory | same directory | `0600` | Temporary file used while rewriting `known_hosts`, then renamed into place. |
 | `logs/%S-%Y%M%D-%h%m%s.log` | `~/.config/vaultcrt/logs/` | `%APPDATA%\VaultCRT\logs\` | `<config-dir>/logs/` | `0600` | Default session log location and filename when no log path template is configured. Parent directories are created as needed. A configured template can place logs anywhere (see tokens below). |
+| `logs/%Y%M%D-%h%m%s-%S.cast` | `~/.config/vaultcrt/logs/` | `%APPDATA%\VaultCRT\logs\` | `<config-dir>/logs/` | `0600` | Default asciinema v2 (`.cast`) recording location and filename when no `logging.cast_file_template` is configured. Written when a session has **Record .cast on connect** enabled or when you choose **Start .cast Recording** (File or Session menu). Each start creates (or truncates) the file; parent directories are created as needed. A configured template uses the same tokens and sanitizing as session logs and can place recordings anywhere. Recordings always contain the raw terminal stream, including escape sequences. |
+| `ui_state.toml` | `~/.config/vaultcrt/ui_state.toml` | `%APPDATA%\VaultCRT\ui_state.toml` | `<config-dir>/ui_state.toml` | `0600`, atomic | Local window and layout state: `window_width`, `window_height`, `window_pos_x`, `window_pos_y`, `window_maximized`, `show_session_manager`, `show_button_bar`, `show_command_window`, and `session_manager_width`. Kept separate from `sessions.toml` so session configuration stays portable. Loaded at startup; saved (debounced by about 0.75 s) when it changes and on exit. A missing or corrupt file falls back to defaults; sizes below 400x300 are raised to 400x300, and invalid sizes or positions are ignored. While maximized, the last non-maximized size and position are kept. Safe to delete while VaultCRT is closed. |
+| `.ui_state.toml.<pid>.<seq>.tmp` | same directory | same directory | same directory | `0600` | Temporary sibling file used while saving `ui_state.toml`; fsynced and renamed over `ui_state.toml`. |
 | `~/.ssh/known_hosts` | `~/.ssh/known_hosts` | `%USERPROFILE%\.ssh\known_hosts` | not affected | read-only | Your OpenSSH known_hosts file, consulted read-only in addition to VaultCRT's own `known_hosts`. VaultCRT never writes to it. |
 | `~/.ssh/config` | `~/.ssh/config` | `%USERPROFILE%\.ssh\config` | not affected | read-only | Read at SSH2 connect time to resolve `ProxyJump` aliases; relative `Include` paths are resolved under `~/.ssh`. Also the default source suggested by **File → Import Profiles...** for the OpenSSH importer. |
 | SSH private keys | path set per session (`IdentityFile`) | same | same | read-only | Only the key file configured on the session (or on a jump hop / imported `IdentityFile`) is read, with a leading `~` expanded. VaultCRT does not scan for default keys such as `~/.ssh/id_ed25519`. |
@@ -82,7 +85,7 @@ On Unix the config directory is created (or reset) with `0700` permissions whene
 
 Import sources are only read, never written: the SecureCRT importer reads a `Config/Sessions` folder tree (session `.ini` files, `Default.ini`, `__FolderData__.ini`) or a SecureCRT `.xml` export, and has no default path. The OpenSSH importer defaults to `~/.ssh/config`.
 
-Not stored: VaultCRT does not save window size, position, or layout. `eframe` is built without its `persistence` feature and `persist_window` is `false`. Diagnostic logs go to stderr only. An asciinema v2 (`.cast`) recorder exists in `vaultcrt-net`, but the application does not currently start recordings, so no `.cast` files are written.
+Not stored: `eframe` is built without its `persistence` feature and `persist_window` is `false`; window geometry and panel visibility are instead saved by VaultCRT itself in `ui_state.toml` (see above). Diagnostic logs go to stderr only.
 
 ### What `sessions.toml` contains
 
@@ -109,9 +112,27 @@ Session log contents (Session Properties -> Logging options -> Strip ANSI; inher
 
 - `strip_ansi_from_logs` (default `true`): plain-text session logs have ANSI / CSI / OSC / other ESC escape sequences removed, including sequences split across reads. Set `false` to record the raw bytes, escape sequences included. Session log files are created with 0600 permissions on Unix, and an existing log opened for appending is tightened to 0600.
 
+Asciinema recording (Session Properties -> Logging options -> Asciinema recording; inheritable Default -> folder -> session, stored as `logging.record_cast` and `logging.cast_file_template`):
+
+- `record_cast` (default `false`): starts an asciinema v2 `.cast` recording automatically when the session opens.
+- `cast_file_template` (default unset, which uses `<config-dir>/logs/%Y%M%D-%h%m%s-%S.cast`): recording path template with the same tokens as the log file template.
+- **File -> Start .cast Recording** / **Stop .cast Recording** (also in the **Session** menu) toggles recording for the active tab at any time. While a tab is recording, the status bar shows a red **REC** indicator; hovering it shows the recording path.
+- A recording starts with the header line `{"version":2,"width":<cols>,"height":<rows>,"timestamp":<unix seconds>,"title":"<session name>"}`, followed by output events `[<elapsed seconds>,"o",<data>]` and a resize event `[<elapsed seconds>,"r","<cols>x<rows>"]` whenever the terminal size changes. Recordings always keep the raw stream, even when **Strip ANSI** is on for plain-text logs. Replay with `asciinema play <file>.cast`. Recording files are created with `0600` permissions on Unix.
+
 ### SSH host key verification
 
-VaultCRT verifies raw SSH host keys against its own `known_hosts` file in the config directory and against your `~/.ssh/known_hosts` (read-only). It does not yet verify SSH host certificates signed by a `@cert-authority` entry; certificate-based host verification is tracked as a future backlog item in `FEATURES_IN_PROGRESS.md`.
+VaultCRT verifies SSH host keys against its own `known_hosts` file in the config directory and against your `~/.ssh/known_hosts` (read-only). Both raw host keys and OpenSSH host certificates are supported.
+
+- **Raw host keys:** an exact match is accepted; an unknown host shows the trust-on-first-use prompt; a different recorded key shows the changed-key warning. `@revoked` keys are refused.
+- **Host certificates (`@cert-authority`):** VaultCRT advertises the `*-cert-v01@openssh.com` host key algorithms, so a server configured with a host certificate presents it. The certificate is accepted without a prompt only when all of the following hold:
+  - it is a host certificate;
+  - its signature verifies against the CA key embedded in it, and that CA key matches an `@cert-authority <patterns> <key-type> <base64-key>` line whose host patterns match the host (patterns support `*`, `?`, comma-separated lists, `!` negation, hashed `|1|` entries, and `[host]:port` for non-default ports);
+  - the current time is within the certificate's validity period (`valid_after <= now < valid_before`);
+  - the certificate's principal list is empty (valid for any host) or contains the host name (case-insensitive);
+  - it carries no critical options (none are defined for host certificates);
+  - neither the certified host key nor the signing CA is listed in an `@revoked` entry.
+
+  A certificate that fails any check is rejected and the connection is refused with the reason; VaultCRT does not fall back to a trust-on-first-use prompt or to the raw key inside the certificate, and never records certificates in `known_hosts`. `@cert-authority` and `@revoked` lines are read from both `known_hosts` files; VaultCRT itself only writes plain host-key entries (on **Accept & Save**).
 
 ### Session log template tokens
 

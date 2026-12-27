@@ -592,6 +592,9 @@ impl IntoOverride for SessionLogConfig {
             timestamp_lines: Some(self.timestamp_lines),
             // Imported sessions inherit the strip-ANSI default.
             strip_ansi_from_logs: None,
+            // Imported sessions inherit the .cast recording settings.
+            record_cast: None,
+            cast_file_template: None,
         }
     }
 }

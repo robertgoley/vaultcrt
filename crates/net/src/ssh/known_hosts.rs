@@ -405,3 +405,441 @@ mod tests {
         );
     }
 }
+
+/// Outcome of verifying a server host certificate against `@cert-authority` entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CertCheck {
+    /// The certificate is a valid host certificate signed by a trusted CA for this host.
+    Trusted {
+        /// Key ID of the certificate (informational).
+        key_id: String,
+    },
+    /// The certificate must not be trusted; `reason` explains why.
+    Rejected { reason: String },
+}
+
+fn read_known_hosts(
+    own: &Path,
+    user: Option<&Path>,
+) -> io::Result<(Option<String>, Option<String>)> {
+    let own_text = match std::fs::read_to_string(own) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let user_text = user.and_then(|u| std::fs::read_to_string(u).ok());
+    Ok((own_text, user_text))
+}
+
+fn blob_of(key: &PublicKey) -> String {
+    key_parts(key).1
+}
+
+/// Verifies an OpenSSH host certificate presented by `host:port`.
+///
+/// Accepts only when all of the following hold (mirroring OpenSSH client behavior):
+/// - the certificate is a host certificate,
+/// - its signature verifies against the CA key embedded in it,
+/// - that CA key matches an `@cert-authority` entry (in VaultCRT's `known_hosts` or the
+///   user's `~/.ssh/known_hosts`) whose host patterns match `host:port`,
+/// - the current time is within `valid_after <= now < valid_before`,
+/// - `valid_principals` is empty (any host) or contains the host name,
+/// - the certificate has no critical options (none are defined for host certificates),
+/// - neither the certified host key nor the CA key is listed in an `@revoked` entry.
+pub fn check_certificate(
+    own: &Path,
+    user: Option<&Path>,
+    host: &str,
+    port: u16,
+    cert: &russh::keys::Certificate,
+) -> io::Result<CertCheck> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    check_certificate_at(own, user, host, port, cert, now)
+}
+
+/// [`check_certificate`] with an explicit Unix timestamp (for tests).
+pub fn check_certificate_at(
+    own: &Path,
+    user: Option<&Path>,
+    host: &str,
+    port: u16,
+    cert: &russh::keys::Certificate,
+    now: u64,
+) -> io::Result<CertCheck> {
+    let reject = |reason: String| Ok(CertCheck::Rejected { reason });
+    if !cert.cert_type().is_host() {
+        return reject("certificate is not a host certificate".into());
+    }
+    let spec = host_spec(host, port);
+    let (own_text, user_text) = read_known_hosts(own, user)?;
+    let texts: Vec<&String> = own_text.iter().chain(user_text.iter()).collect();
+
+    let ca_key = PublicKey::new(cert.signature_key().clone(), "");
+    let inner_key = PublicKey::new(cert.public_key().clone(), "");
+    let ca_blob = blob_of(&ca_key);
+    let inner_blob = blob_of(&inner_key);
+    let cert_blob = cert.to_bytes().map(|b| B64.encode(b)).unwrap_or_default();
+
+    // Revocation applies to the certified host key, the signing CA, or the certificate itself.
+    for text in &texts {
+        for line in text.lines().filter_map(parse_line) {
+            if line.marker == Some("@revoked")
+                && hosts_match(line.hosts, &spec)
+                && (line.key == inner_blob || line.key == ca_blob || line.key == cert_blob)
+            {
+                let what = if line.key == ca_blob {
+                    "signing CA"
+                } else {
+                    "host key"
+                };
+                return reject(format!("the {what} is @revoked"));
+            }
+        }
+    }
+
+    // Find a trusted CA for this host.
+    let mut ca_trusted = false;
+    'outer: for text in &texts {
+        for line in text.lines().filter_map(parse_line) {
+            if line.marker == Some("@cert-authority")
+                && line.key == ca_blob
+                && hosts_match(line.hosts, &spec)
+            {
+                ca_trusted = true;
+                break 'outer;
+            }
+        }
+    }
+    if !ca_trusted {
+        return reject(format!(
+            "no matching @cert-authority entry for the signing CA {}",
+            ca_key.fingerprint(HashAlg::Sha256)
+        ));
+    }
+
+    // Signature by the embedded CA key, CA fingerprint match, and validity window.
+    let ca_fingerprint = ca_key.fingerprint(HashAlg::Sha256);
+    if cert.validate_at(now, [&ca_fingerprint]).is_err() {
+        if !(cert.valid_after() <= now && now < cert.valid_before()) {
+            return reject(format!(
+                "certificate is not valid at the current time (valid {}..{})",
+                cert.valid_after(),
+                cert.valid_before()
+            ));
+        }
+        return reject("certificate signature verification failed".into());
+    }
+
+    let principals = cert.valid_principals();
+    let host_name = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if !principals.is_empty()
+        && !principals
+            .iter()
+            .any(|p| p.to_ascii_lowercase() == host_name || p.to_ascii_lowercase() == spec)
+    {
+        return reject(format!(
+            "certificate is not valid for host {host_name} (principals: {})",
+            principals.join(", ")
+        ));
+    }
+
+    if !cert.critical_options().is_empty() {
+        let names: Vec<&str> = cert.critical_options().keys().map(String::as_str).collect();
+        return reject(format!(
+            "certificate has unsupported critical options: {}",
+            names.join(", ")
+        ));
+    }
+
+    Ok(CertCheck::Trusted {
+        key_id: cert.key_id().to_string(),
+    })
+}
+
+#[cfg(test)]
+mod cert_tests {
+    use super::*;
+    use russh::keys::Certificate;
+    use std::process::Command;
+
+    fn run_keygen(args: &[&str], path: &Path) {
+        let status = Command::new("ssh-keygen")
+            .args(args)
+            .arg(path)
+            .status()
+            .expect("run ssh-keygen");
+        assert!(status.success(), "ssh-keygen {args:?} failed");
+    }
+
+    fn gen_key(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        run_keygen(&["-q", "-t", "ed25519", "-N", "", "-f"], &path);
+        path
+    }
+
+    /// Signs `subject`.pub with the CA, producing `subject`-cert.pub.
+    fn sign_host_cert(ca: &Path, subject: &Path, principals: &str, validity: &str) -> Certificate {
+        let status = Command::new("ssh-keygen")
+            .args(["-q", "-s"])
+            .arg(ca)
+            .args(["-I", "test-cert", "-h", "-n", principals, "-V", validity])
+            .arg(subject.with_extension("pub"))
+            .status()
+            .expect("run ssh-keygen -s");
+        assert!(status.success());
+        russh::keys::load_openssh_certificate(subject.with_file_name(format!(
+            "{}-cert.pub",
+            subject.file_name().unwrap().to_string_lossy()
+        )))
+        .unwrap()
+    }
+
+    fn pub_line(key_path: &Path) -> String {
+        let text = std::fs::read_to_string(key_path.with_extension("pub")).unwrap();
+        let mut it = text.split_whitespace();
+        format!("{} {}", it.next().unwrap(), it.next().unwrap())
+    }
+
+    fn rejected_reason(c: CertCheck) -> String {
+        match c {
+            CertCheck::Rejected { reason } => reason,
+            other => panic!("expected rejection, got {other:?}"),
+        }
+    }
+
+    use std::path::PathBuf;
+
+    #[test]
+    fn valid_host_cert_from_trusted_ca_is_accepted_without_tofu() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = gen_key(dir.path(), "ca");
+        let host = gen_key(dir.path(), "host");
+        let cert = sign_host_cert(&ca, &host, "web.example,alias.example", "-1d:+1d");
+        let own = dir.path().join("known_hosts");
+        let user = dir.path().join("user_known_hosts");
+        std::fs::write(
+            &user,
+            format!("@cert-authority *.example {}\n", pub_line(&ca)),
+        )
+        .unwrap();
+
+        let ok = check_certificate(&own, Some(&user), "web.example", 22, &cert).unwrap();
+        assert!(matches!(ok, CertCheck::Trusted { .. }), "{ok:?}");
+        // Case-insensitive principal match, non-default port with [host]:port CA pattern.
+        std::fs::write(
+            &own,
+            format!("@cert-authority [WEB.example]:2222 {}\n", pub_line(&ca)),
+        )
+        .unwrap();
+        let ok = check_certificate(&own, None, "WEB.example", 2222, &cert).unwrap();
+        assert!(matches!(ok, CertCheck::Trusted { .. }), "{ok:?}");
+        // Nothing was learned into known_hosts by verification.
+        assert!(!std::fs::read_to_string(&own).unwrap().contains("\nweb"));
+    }
+
+    #[test]
+    fn cert_with_empty_principals_is_valid_for_any_host() {
+        use russh::keys::ssh_key::certificate;
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = gen_key(dir.path(), "ca");
+        let host_path = gen_key(dir.path(), "host");
+        let ca = russh::keys::load_secret_key(&ca_path, None).unwrap();
+        let host = russh::keys::load_secret_key(&host_path, None).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut builder = certificate::Builder::new(
+            vec![7u8; 32],
+            host.public_key().key_data().clone(),
+            now - 3600,
+            now + 3600,
+        )
+        .unwrap();
+        builder
+            .cert_type(certificate::CertType::Host)
+            .unwrap()
+            .key_id("wildcard")
+            .unwrap()
+            .all_principals_valid()
+            .unwrap();
+        let cert = builder.sign(&ca).unwrap();
+        assert!(cert.valid_principals().is_empty());
+
+        let own = dir.path().join("known_hosts");
+        std::fs::write(&own, format!("@cert-authority * {}\n", pub_line(&ca_path))).unwrap();
+        let ok = check_certificate(&own, None, "whatever.example", 22, &cert).unwrap();
+        assert!(matches!(ok, CertCheck::Trusted { .. }), "{ok:?}");
+
+        // Critical options on a host certificate are not understood and must be rejected.
+        let mut builder = certificate::Builder::new(
+            vec![9u8; 32],
+            host.public_key().key_data().clone(),
+            now - 3600,
+            now + 3600,
+        )
+        .unwrap();
+        builder
+            .cert_type(certificate::CertType::Host)
+            .unwrap()
+            .all_principals_valid()
+            .unwrap()
+            .critical_option("force-command", "/bin/true")
+            .unwrap();
+        let crit = builder.sign(&ca).unwrap();
+        let r = check_certificate(&own, None, "whatever.example", 22, &crit).unwrap();
+        assert!(rejected_reason(r).contains("critical options"));
+    }
+
+    #[test]
+    fn expired_or_not_yet_valid_cert_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = gen_key(dir.path(), "ca");
+        let host = gen_key(dir.path(), "host");
+        let own = dir.path().join("known_hosts");
+        std::fs::write(&own, format!("@cert-authority * {}\n", pub_line(&ca))).unwrap();
+
+        let expired = sign_host_cert(&ca, &host, "web.example", "20200101:20200102");
+        let r = check_certificate(&own, None, "web.example", 22, &expired).unwrap();
+        assert!(rejected_reason(r).contains("not valid at the current time"));
+
+        let host2 = gen_key(dir.path(), "host2");
+        let future = sign_host_cert(&ca, &host2, "web.example", "20990101:20990102");
+        let r = check_certificate(&own, None, "web.example", 22, &future).unwrap();
+        assert!(rejected_reason(r).contains("not valid at the current time"));
+
+        // Explicit timestamps: inside the window is fine.
+        let ok = check_certificate_at(
+            &own,
+            None,
+            "web.example",
+            22,
+            &expired,
+            1_577_854_800 + 3600,
+        )
+        .unwrap();
+        assert!(matches!(ok, CertCheck::Trusted { .. }), "{ok:?}");
+    }
+
+    #[test]
+    fn wrong_principal_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = gen_key(dir.path(), "ca");
+        let host = gen_key(dir.path(), "host");
+        let cert = sign_host_cert(&ca, &host, "other.example", "-1d:+1d");
+        let own = dir.path().join("known_hosts");
+        std::fs::write(&own, format!("@cert-authority * {}\n", pub_line(&ca))).unwrap();
+        let r = check_certificate(&own, None, "web.example", 22, &cert).unwrap();
+        assert!(rejected_reason(r).contains("not valid for host"));
+    }
+
+    #[test]
+    fn untrusted_ca_or_pattern_mismatch_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = gen_key(dir.path(), "ca");
+        let other_ca = gen_key(dir.path(), "other_ca");
+        let host = gen_key(dir.path(), "host");
+        let cert = sign_host_cert(&ca, &host, "web.example", "-1d:+1d");
+        let own = dir.path().join("known_hosts");
+
+        // No entries at all.
+        let r = check_certificate(&own, None, "web.example", 22, &cert).unwrap();
+        assert!(rejected_reason(r).contains("no matching @cert-authority"));
+
+        // A different CA is trusted.
+        std::fs::write(&own, format!("@cert-authority * {}\n", pub_line(&other_ca))).unwrap();
+        let r = check_certificate(&own, None, "web.example", 22, &cert).unwrap();
+        assert!(rejected_reason(r).contains("no matching @cert-authority"));
+
+        // The right CA, but its pattern does not cover this host, or is negated.
+        std::fs::write(
+            &own,
+            format!(
+                "@cert-authority *.internal {}\n@cert-authority *,!web.example {}\n",
+                pub_line(&ca),
+                pub_line(&ca)
+            ),
+        )
+        .unwrap();
+        let r = check_certificate(&own, None, "web.example", 22, &cert).unwrap();
+        assert!(rejected_reason(r).contains("no matching @cert-authority"));
+
+        // A plain (non-CA) known_hosts entry for the CA key does not make it a CA.
+        std::fs::write(&own, format!("* {}\n", pub_line(&ca))).unwrap();
+        let r = check_certificate(&own, None, "web.example", 22, &cert).unwrap();
+        assert!(rejected_reason(r).contains("no matching @cert-authority"));
+    }
+
+    #[test]
+    fn revoked_host_key_or_ca_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = gen_key(dir.path(), "ca");
+        let host = gen_key(dir.path(), "host");
+        let cert = sign_host_cert(&ca, &host, "web.example", "-1d:+1d");
+        let own = dir.path().join("known_hosts");
+        let user = dir.path().join("user_known_hosts");
+        let ca_line = format!("@cert-authority * {}\n", pub_line(&ca));
+
+        std::fs::write(&own, format!("{ca_line}@revoked * {}\n", pub_line(&host))).unwrap();
+        let r = check_certificate(&own, None, "web.example", 22, &cert).unwrap();
+        assert!(rejected_reason(r).contains("@revoked"));
+
+        // CA revoked in the user's file.
+        std::fs::write(&own, &ca_line).unwrap();
+        std::fs::write(&user, format!("@revoked * {}\n", pub_line(&ca))).unwrap();
+        let r = check_certificate(&own, Some(&user), "web.example", 22, &cert).unwrap();
+        assert!(rejected_reason(r).contains("signing CA is @revoked"));
+    }
+
+    #[test]
+    fn user_cert_presented_as_host_cert_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = gen_key(dir.path(), "ca");
+        let user_key = gen_key(dir.path(), "user");
+        let status = Command::new("ssh-keygen")
+            .args(["-q", "-s"])
+            .arg(&ca)
+            .args(["-I", "u", "-n", "web.example"])
+            .arg(user_key.with_extension("pub"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let cert = russh::keys::load_openssh_certificate(dir.path().join("user-cert.pub")).unwrap();
+        let own = dir.path().join("known_hosts");
+        std::fs::write(&own, format!("@cert-authority * {}\n", pub_line(&ca))).unwrap();
+        let r = check_certificate(&own, None, "web.example", 22, &cert).unwrap();
+        assert!(rejected_reason(r).contains("not a host certificate"));
+    }
+
+    #[test]
+    fn raw_key_verification_ignores_cert_authority_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = gen_key(dir.path(), "ca");
+        let host = gen_key(dir.path(), "host");
+        let host_pub = russh::keys::parse_public_key_base64(
+            pub_line(&host).split_whitespace().nth(1).unwrap(),
+        )
+        .unwrap();
+        let own = dir.path().join("known_hosts");
+        // Only a CA entry: the raw host key is still unknown (CA lines are not host keys).
+        std::fs::write(&own, format!("@cert-authority * {}\n", pub_line(&ca))).unwrap();
+        assert_eq!(
+            check(&own, None, "web.example", 22, &host_pub).unwrap(),
+            Check::Unknown
+        );
+        learn(&own, "web.example", 22, &host_pub).unwrap();
+        assert_eq!(
+            check(&own, None, "web.example", 22, &host_pub).unwrap(),
+            Check::Known
+        );
+        let text = std::fs::read_to_string(&own).unwrap();
+        assert!(text.contains("@cert-authority *"), "{text}");
+    }
+}

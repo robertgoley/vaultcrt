@@ -337,10 +337,16 @@ pub struct SessionLogConfig {
     /// Prefix each logged line with a local timestamp.
     pub timestamp_lines: bool,
     /// Strip ANSI / CSI / OSC / ESC escape sequences from plain-text session logs.
-    /// Default true. Turn off to record raw escape sequences. (Future .cast
+    /// Default true. Turn off to record raw escape sequences. (Asciinema .cast
     /// recordings always stay raw.)
     #[serde(default = "default_true")]
     pub strip_ansi_from_logs: bool,
+    /// Start an asciinema v2 `.cast` recording automatically when the session opens.
+    /// Default false. Recordings can also be started/stopped from the live session UI.
+    pub record_cast: bool,
+    /// Path template for `.cast` recordings, using the same tokens as `file_template`.
+    /// `None` uses `<config-dir>/logs/%Y%M%D-%h%m%s-%S.cast`.
+    pub cast_file_template: Option<String>,
 }
 
 impl Default for SessionLogConfig {
@@ -351,6 +357,8 @@ impl Default for SessionLogConfig {
             append: true,
             timestamp_lines: false,
             strip_ansi_from_logs: true,
+            record_cast: false,
+            cast_file_template: None,
         }
     }
 }
@@ -364,6 +372,8 @@ pub struct SessionLogOverride {
     pub append: Option<bool>,
     pub timestamp_lines: Option<bool>,
     pub strip_ansi_from_logs: Option<bool>,
+    pub record_cast: Option<bool>,
+    pub cast_file_template: Option<String>,
 }
 
 impl SessionLogOverride {
@@ -373,6 +383,8 @@ impl SessionLogOverride {
             && self.append.is_none()
             && self.timestamp_lines.is_none()
             && self.strip_ansi_from_logs.is_none()
+            && self.record_cast.is_none()
+            && self.cast_file_template.is_none()
     }
 
     pub fn apply_onto(&self, mut base: SessionLogConfig) -> SessionLogConfig {
@@ -390,6 +402,12 @@ impl SessionLogOverride {
         }
         if let Some(v) = self.strip_ansi_from_logs {
             base.strip_ansi_from_logs = v;
+        }
+        if let Some(v) = self.record_cast {
+            base.record_cast = v;
+        }
+        if let Some(ref v) = self.cast_file_template {
+            base.cast_file_template = Some(v.clone());
         }
         base
     }
@@ -3072,6 +3090,53 @@ mod ssh_security_option_tests {
             let back: SessionTree = toml::from_str(&text).unwrap();
             assert_eq!(back.preferences.osc52_clipboard_policy, policy);
         }
+    }
+
+    #[test]
+    fn cast_recording_settings_default_inherit_and_round_trip() {
+        let d = SessionLogConfig::default();
+        assert!(!d.record_cast);
+        assert!(d.cast_file_template.is_none());
+        // Legacy configs without the new keys keep recording off.
+        let legacy: SessionLogConfig = toml::from_str("auto_start = true\n").unwrap();
+        assert!(!legacy.record_cast);
+        assert!(legacy.cast_file_template.is_none());
+
+        let folder = SessionLogOverride {
+            record_cast: Some(true),
+            cast_file_template: Some("~/casts/%S-%h%m%s.cast".into()),
+            ..Default::default()
+        };
+        assert!(!folder.is_empty());
+        let merged = folder.apply_onto(d);
+        assert!(merged.record_cast);
+        assert_eq!(
+            merged.cast_file_template.as_deref(),
+            Some("~/casts/%S-%h%m%s.cast")
+        );
+        let session = SessionLogOverride {
+            record_cast: Some(false),
+            ..Default::default()
+        };
+        let merged = session.apply_onto(merged);
+        assert!(!merged.record_cast);
+        assert_eq!(
+            merged.cast_file_template.as_deref(),
+            Some("~/casts/%S-%h%m%s.cast"),
+            "None inherits the folder template"
+        );
+
+        let mut tree = SessionTree::sample();
+        tree.default_session.logging.record_cast = true;
+        tree.default_session.logging.cast_file_template = Some("%Y%M%D-%h%m%s-%S.cast".into());
+        let text = toml::to_string(&tree).unwrap();
+        assert!(text.contains("record_cast = true"), "{text}");
+        let back: SessionTree = toml::from_str(&text).unwrap();
+        assert!(back.default_session.logging.record_cast);
+        assert_eq!(
+            back.default_session.logging.cast_file_template.as_deref(),
+            Some("%Y%M%D-%h%m%s-%S.cast")
+        );
     }
 
     #[test]

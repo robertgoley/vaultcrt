@@ -12,3 +12,4 @@ pub mod keymap;
 pub mod schemes;
 pub mod secrets;
 pub mod traits;
+pub mod ui_state;

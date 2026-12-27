@@ -21,27 +21,49 @@ struct CastHeader<'a> {
 }
 
 /// Streams terminal output events to an asciinema v2 `.cast` file.
+///
+/// Recordings always contain the raw terminal stream (escape sequences included);
+/// the plain-text log "Strip ANSI" option never applies to `.cast` files.
 pub struct CastRecorder {
     path: PathBuf,
     writer: BufWriter<File>,
     started: Instant,
+    last_size: (u16, u16),
 }
 
 impl CastRecorder {
+    /// Creates (truncates) the recording with owner-only `0600` permissions on Unix and
+    /// writes the v2 header line.
     pub fn start(path: impl AsRef<Path>, title: &str, width: u16, height: u16) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create recording directory {}", parent.display()))?;
         }
-        let file =
-            File::create(&path).with_context(|| format!("create recording {}", path.display()))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Recordings contain raw terminal output: owner-only (0600).
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&path)
+            .with_context(|| format!("create recording {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("set 0600 permissions on {}", path.display()))?;
+        }
         let mut writer = BufWriter::new(file);
         let header = CastHeader {
             version: 2,
-            width,
-            height,
+            width: width.max(1),
+            height: height.max(1),
             timestamp: Timestamp::now().as_second(),
             title,
         };
@@ -52,15 +74,42 @@ impl CastRecorder {
             path,
             writer,
             started: Instant::now(),
+            last_size: (header.width, header.height),
         })
     }
 
+    fn elapsed(&self) -> f64 {
+        // Round to microseconds so event lines stay short and readable.
+        (self.started.elapsed().as_secs_f64() * 1_000_000.0).round() / 1_000_000.0
+    }
+
+    /// Appends an output event `[elapsed, "o", data]` with the raw bytes (lossy UTF-8).
     pub fn record_output(&mut self, bytes: &[u8]) -> Result<()> {
-        let elapsed = self.started.elapsed().as_secs_f64();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let elapsed = self.elapsed();
         let text = String::from_utf8_lossy(bytes);
         let event = (elapsed, "o", text.as_ref());
         serde_json::to_writer(&mut self.writer, &event)?;
         writeln!(self.writer)?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    /// Appends a resize event `[elapsed, "r", "COLSxROWS"]` when the size changed.
+    pub fn record_resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        let size = (cols.max(1), rows.max(1));
+        if size == self.last_size {
+            return Ok(());
+        }
+        self.last_size = size;
+        let elapsed = self.elapsed();
+        let dims = format!("{}x{}", size.0, size.1);
+        let event = (elapsed, "r", dims.as_str());
+        serde_json::to_writer(&mut self.writer, &event)?;
+        writeln!(self.writer)?;
+        self.writer.flush()?;
         Ok(())
     }
 
@@ -70,6 +119,63 @@ impl CastRecorder {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// Shared, dynamically toggleable `.cast` recorder slot attached to a terminal tab's
+/// output sink. Writes are serialized so output and resize events never interleave.
+#[derive(Default)]
+pub struct CastRecorderSlot {
+    inner: parking_lot::Mutex<Option<CastRecorder>>,
+}
+
+impl CastRecorderSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts recording to `path` (stopping any previous recording first).
+    pub fn start(
+        &self,
+        path: impl AsRef<Path>,
+        title: &str,
+        width: u16,
+        height: u16,
+    ) -> Result<PathBuf> {
+        let recorder = CastRecorder::start(path, title, width, height)?;
+        let out = recorder.path().to_path_buf();
+        let prev = self.inner.lock().replace(recorder);
+        drop(prev);
+        Ok(out)
+    }
+
+    /// Stops recording, flushing and closing the file. Returns the finished path.
+    pub fn stop(&self) -> Option<PathBuf> {
+        let mut prev = self.inner.lock().take()?;
+        let _ = prev.flush();
+        Some(prev.path.clone())
+    }
+
+    /// Records raw output bytes when a recording is active.
+    pub fn write(&self, bytes: &[u8]) {
+        if let Some(rec) = self.inner.lock().as_mut() {
+            let _ = rec.record_output(bytes);
+        }
+    }
+
+    /// Records a terminal resize when a recording is active.
+    pub fn resize(&self, cols: u16, rows: u16) {
+        if let Some(rec) = self.inner.lock().as_mut() {
+            let _ = rec.record_resize(cols, rows);
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().is_some()
+    }
+
+    pub fn active_path(&self) -> Option<PathBuf> {
+        self.inner.lock().as_ref().map(|r| r.path.clone())
     }
 }
 
@@ -506,5 +612,93 @@ mod tests {
             mode, 0o600,
             "existing session log should be tightened to 0600"
         );
+    }
+
+    #[test]
+    fn cast_recording_writes_valid_v2_header_output_and_resize_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("sess.cast");
+        let slot = CastRecorderSlot::new();
+        assert!(!slot.is_active());
+        slot.start(&path, "Prod \"web\" 01", 100, 30).unwrap();
+        assert!(slot.is_active());
+        assert_eq!(slot.active_path().as_deref(), Some(path.as_path()));
+        slot.write(b"hello\\r\\n");
+        slot.write(b"");
+        slot.resize(100, 30); // unchanged: no event
+        slot.resize(120, 40);
+        slot.write("caf\u{e9} \\u{4e2d}\\n".as_bytes());
+        assert_eq!(slot.stop().as_deref(), Some(path.as_path()));
+        assert!(!slot.is_active());
+        assert!(slot.stop().is_none());
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        let header: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(header["version"], 2);
+        assert_eq!(header["width"], 100);
+        assert_eq!(header["height"], 30);
+        assert_eq!(header["title"], "Prod \"web\" 01");
+        assert!(header["timestamp"].as_i64().unwrap() > 1_600_000_000);
+
+        let mut prev = -1.0;
+        let mut events = Vec::new();
+        for line in &lines[1..] {
+            let ev: serde_json::Value = serde_json::from_str(line).unwrap();
+            let arr = ev.as_array().unwrap();
+            assert_eq!(arr.len(), 3);
+            let t = arr[0].as_f64().unwrap();
+            assert!(t >= prev && t >= 0.0, "elapsed times must be monotonic");
+            prev = t;
+            events.push((
+                arr[1].as_str().unwrap().to_string(),
+                arr[2].as_str().unwrap().to_string(),
+            ));
+        }
+        assert_eq!(events[0], ("o".into(), "hello\\r\\n".into()));
+        assert_eq!(events[1], ("r".into(), "120x40".into()));
+        assert_eq!(events[2], ("o".into(), "caf\u{e9} \\u{4e2d}\\n".into()));
+    }
+
+    #[test]
+    fn cast_recording_keeps_raw_ansi_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw.cast");
+        let data = b"\x1b[31mred\x1b[0m\r\n\x1b]0;title\x07\x1b[2J";
+        let slot = CastRecorderSlot::new();
+        slot.start(&path, "raw", 80, 24).unwrap();
+        slot.write(&data[..4]);
+        slot.write(&data[4..]);
+        slot.stop();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut joined = String::new();
+        for line in text.lines().skip(1) {
+            let ev: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(ev[1], "o");
+            joined.push_str(ev[2].as_str().unwrap());
+        }
+        assert_eq!(joined.as_bytes(), data);
+        assert!(joined.contains('\x1b'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cast_recordings_are_created_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("perm.cast");
+        let slot = CastRecorderSlot::new();
+        slot.start(&path, "perm", 80, 24).unwrap();
+        slot.write(b"secret\n");
+        slot.stop();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "new .cast recording should be 0600");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        slot.start(&path, "perm", 80, 24).unwrap();
+        slot.stop();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing .cast should be tightened to 0600");
     }
 }

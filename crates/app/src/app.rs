@@ -74,7 +74,7 @@ use vaultcrt_core::traits::{
 use vaultcrt_mcp::{McpServerHandle, TabHandle, TerminalRegistry};
 use vaultcrt_net::local_pty::LocalPtyTransport;
 use vaultcrt_net::mock::MockTransport;
-use vaultcrt_net::recording::SessionLogSlot;
+use vaultcrt_net::recording::{CastRecorderSlot, SessionLogSlot};
 use vaultcrt_net::ssh::session::{
     HostKeyChallenge, HostKeyDecision, HostKeyPrompt, RunningForward, SshAuth, SshClient,
     SshConnectParams,
@@ -121,6 +121,8 @@ struct SessionTab {
     scheme_override: Option<String>,
     log_config: SessionLogConfig,
     log: Arc<SessionLogSlot>,
+    /// Active asciinema `.cast` recording for this tab, if any.
+    cast: Arc<CastRecorderSlot>,
     shared: SharedTerm,
     _feeder: Arc<Mutex<Feeder>>,
     transport: Arc<dyn Transport>,
@@ -211,6 +213,8 @@ pub struct AppOptions {
     pub mcp_addr: Option<SocketAddr>,
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub config_dir: PathBuf,
+    /// UI state loaded from `<config-dir>/ui_state.toml` before the window was created.
+    pub ui_state: vaultcrt_core::ui_state::UiState,
 }
 
 enum PendingVaultAction {
@@ -274,6 +278,17 @@ pub struct VaultCRTApp {
     button_editor: crate::button_editor::ButtonBarEditorState,
     command_manager: crate::command_manager::CommandManagerState,
     show_command_window: bool,
+    /// Last known Session Manager sidebar width (persisted in ui_state.toml).
+    session_manager_width: Option<f32>,
+    /// Apply the saved sidebar width on the first frame the panel is shown.
+    apply_saved_sidebar_width: bool,
+    /// Last saved UI state, to skip redundant writes.
+    ui_state_saved: vaultcrt_core::ui_state::UiState,
+    /// UI state observed last frame, for debouncing writes.
+    ui_state_pending: vaultcrt_core::ui_state::UiState,
+    ui_state_changed_at: Option<std::time::Instant>,
+    /// Last window geometry seen while not maximized (restored size/position).
+    ui_window_geometry: (Option<f32>, Option<f32>, Option<f32>, Option<f32>),
     show_forwarding_manager: bool,
     show_sftp_panel: bool,
     find_bar: FindBarState,
@@ -440,12 +455,23 @@ impl VaultCRTApp {
             registry,
             _mcp_server: mcp_server,
             mcp_bound_addr,
-            show_session_manager: true,
-            show_button_bar: true,
+            show_session_manager: opts.ui_state.show_session_manager,
+            show_button_bar: opts.ui_state.show_button_bar,
             show_command_manager: false,
             button_editor: crate::button_editor::ButtonBarEditorState::default(),
             command_manager: crate::command_manager::CommandManagerState::default(),
-            show_command_window: true,
+            show_command_window: opts.ui_state.show_command_window,
+            session_manager_width: opts.ui_state.session_manager_width,
+            apply_saved_sidebar_width: opts.ui_state.session_manager_width.is_some(),
+            ui_window_geometry: (
+                opts.ui_state.window_width,
+                opts.ui_state.window_height,
+                opts.ui_state.window_pos_x,
+                opts.ui_state.window_pos_y,
+            ),
+            ui_state_saved: opts.ui_state.clone(),
+            ui_state_pending: opts.ui_state.clone(),
+            ui_state_changed_at: None,
             show_forwarding_manager: false,
             show_sftp_panel: false,
             find_bar: FindBarState::default(),
@@ -1031,6 +1057,7 @@ impl VaultCRTApp {
         feeder: Arc<Mutex<Feeder>>,
         reply_to: Arc<SwitchableTransport>,
         log: Arc<SessionLogSlot>,
+        cast: Arc<CastRecorderSlot>,
         logon: Arc<vaultcrt_net::logon_actions::LogonSlot>,
     ) -> vaultcrt_net::OutputSink {
         let throttler = RepaintThrottler::new(self.ctx.clone(), 16);
@@ -1039,6 +1066,8 @@ impl VaultCRTApp {
             let bytes: &[u8] = &result.display;
             if !bytes.is_empty() {
                 log.write(bytes);
+                // .cast recordings always store the raw stream (never ANSI-stripped).
+                cast.write(bytes);
                 let (replies, _) = feeder.lock().feed(bytes);
                 if !replies.is_empty() {
                     let _ = reply_to.send_bytes(&replies);
@@ -1055,8 +1084,15 @@ impl VaultCRTApp {
         let (shared, feeder) = self.make_terminal();
         let sw = SwitchableTransport::new(ProtocolKind::LocalShell);
         let log = Arc::new(SessionLogSlot::new());
+        let cast = Arc::new(CastRecorderSlot::new());
         let logon = Arc::new(vaultcrt_net::logon_actions::LogonSlot::default());
-        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone(), logon.clone());
+        let sink = self.make_sink(
+            feeder.clone(),
+            sw.clone(),
+            log.clone(),
+            cast.clone(),
+            logon.clone(),
+        );
         let emulation = Emulation::Xterm256Color;
         let local = Arc::new(LocalPtyTransport::spawn(
             80,
@@ -1079,9 +1115,11 @@ impl VaultCRTApp {
             None,
             log_cfg,
             log,
+            cast,
             logon.clone(),
         );
         self.maybe_autostart_log(id);
+        self.maybe_autostart_cast(id);
         if let Some(tab) = self.tabs.get_mut(&id) {
             tab.switchable = Some(sw);
             tab.status = "Connected".into();
@@ -1095,8 +1133,15 @@ impl VaultCRTApp {
         let (shared, feeder) = self.make_terminal();
         let sw = SwitchableTransport::new(ProtocolKind::Mock);
         let log = Arc::new(SessionLogSlot::new());
+        let cast = Arc::new(CastRecorderSlot::new());
         let logon = Arc::new(vaultcrt_net::logon_actions::LogonSlot::default());
-        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone(), logon.clone());
+        let sink = self.make_sink(
+            feeder.clone(),
+            sw.clone(),
+            log.clone(),
+            cast.clone(),
+            logon.clone(),
+        );
         let mock = MockTransport::new(sink, true);
         sw.attach(mock.clone());
         mock.inject_output(
@@ -1114,6 +1159,7 @@ impl VaultCRTApp {
             Some(mock.clone()),
             log_cfg,
             log,
+            cast,
             logon.clone(),
         );
         if let Some(tab) = self.tabs.get_mut(&id) {
@@ -1121,6 +1167,7 @@ impl VaultCRTApp {
             tab.mock = Some(mock);
             tab.status = "Connected".into();
         }
+        self.maybe_autostart_cast(id);
         let actions = self.tree.default_session.logon_actions.clone();
         self.start_logon_actions(id, &actions);
         // Keep registry pointing at the mock so term_inject_bytes works.
@@ -1150,6 +1197,7 @@ impl VaultCRTApp {
         mock: Option<Arc<MockTransport>>,
         log_config: SessionLogConfig,
         log: Arc<SessionLogSlot>,
+        cast: Arc<CastRecorderSlot>,
         logon: Arc<vaultcrt_net::logon_actions::LogonSlot>,
     ) -> Uuid {
         let id = Uuid::new_v4();
@@ -1175,6 +1223,7 @@ impl VaultCRTApp {
                 background_color: self.tree.default_session.background_color.clone(),
                 log_config,
                 log,
+                cast,
                 shared,
                 _feeder: feeder,
                 transport,
@@ -1222,8 +1271,15 @@ impl VaultCRTApp {
         let (shared, feeder) = self.make_terminal();
         let sw = SwitchableTransport::new(protocol);
         let log = Arc::new(SessionLogSlot::new());
+        let cast = Arc::new(CastRecorderSlot::new());
         let logon = Arc::new(vaultcrt_net::logon_actions::LogonSlot::default());
-        let sink = self.make_sink(feeder.clone(), sw.clone(), log.clone(), logon.clone());
+        let sink = self.make_sink(
+            feeder.clone(),
+            sw.clone(),
+            log.clone(),
+            cast.clone(),
+            logon.clone(),
+        );
         let transport: Arc<dyn Transport> = sw.clone();
         let id = self.insert_tab(
             &spec.title,
@@ -1236,9 +1292,11 @@ impl VaultCRTApp {
             None,
             spec.cfg.logging.clone(),
             log,
+            cast,
             logon.clone(),
         );
         self.maybe_autostart_log(id);
+        self.maybe_autostart_cast(id);
         // Start expect/send automation before the transport attaches so early prompts
         // (e.g. a login banner) are not missed; sends are buffered until attached.
         self.start_logon_actions(id, &spec.cfg.logon_actions);
@@ -2728,6 +2786,67 @@ impl VaultCRTApp {
         }
     }
 
+    fn resolve_cast_path(&self, tab: &SessionTab) -> PathBuf {
+        let template = tab
+            .log_config
+            .cast_file_template
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                self.config_dir
+                    .join("logs")
+                    .join("%Y%M%D-%h%m%s-%S.cast")
+                    .to_string_lossy()
+                    .to_string()
+            });
+        expand_log_template(&template, &tab.host, &tab.title)
+    }
+
+    fn maybe_autostart_cast(&mut self, tab_id: Uuid) {
+        let auto = self
+            .tabs
+            .get(&tab_id)
+            .is_some_and(|t| t.log_config.record_cast);
+        if auto {
+            self.start_tab_cast(tab_id);
+        }
+    }
+
+    fn start_tab_cast(&mut self, tab_id: Uuid) {
+        let Some(tab) = self.tabs.get(&tab_id) else {
+            return;
+        };
+        let path = self.resolve_cast_path(tab);
+        let (cols, rows) = tab.view.grid.map(|g| (g.cols, g.rows)).unwrap_or((80, 24));
+        let cols = u16::try_from(cols).unwrap_or(u16::MAX);
+        let rows = u16::try_from(rows).unwrap_or(u16::MAX);
+        match tab.cast.start(&path, &tab.title, cols, rows) {
+            Ok(p) => self.status_notice = Some(format!("Recording to {}", p.display())),
+            Err(e) => self.status_notice = Some(format!("Could not start .cast recording: {e:#}")),
+        }
+    }
+
+    fn stop_tab_cast(&mut self, tab_id: Uuid) {
+        if let Some(tab) = self.tabs.get(&tab_id)
+            && let Some(p) = tab.cast.stop()
+        {
+            self.status_notice = Some(format!("Stopped .cast recording {}", p.display()));
+        }
+    }
+
+    fn toggle_active_cast(&mut self) {
+        let Some(id) = self.active_tab else {
+            return;
+        };
+        let active = self.tabs.get(&id).is_some_and(|t| t.cast.is_active());
+        if active {
+            self.stop_tab_cast(id);
+        } else {
+            self.start_tab_cast(id);
+        }
+    }
+
     fn toggle_active_logging(&mut self) {
         let Some(id) = self.active_tab else {
             return;
@@ -2786,6 +2905,22 @@ impl VaultCRTApp {
                         .clicked()
                     {
                         self.toggle_active_logging();
+                        ui.close();
+                    }
+                    let cast_active = self
+                        .active_tab
+                        .and_then(|id| self.tabs.get(&id))
+                        .is_some_and(|t| t.cast.is_active());
+                    let cast_label = if cast_active {
+                        "Stop .cast Recording"
+                    } else {
+                        "Start .cast Recording"
+                    };
+                    if ui
+                        .add_enabled(self.active_tab.is_some(), egui::Button::new(cast_label))
+                        .clicked()
+                    {
+                        self.toggle_active_cast();
                         ui.close();
                     }
                     ui.separator();
@@ -2952,6 +3087,23 @@ impl VaultCRTApp {
                         ui.close();
                     }
                     ui.separator();
+                    let cast_active = self
+                        .active_tab
+                        .and_then(|id| self.tabs.get(&id))
+                        .is_some_and(|t| t.cast.is_active());
+                    let cast_label = if cast_active {
+                        "Stop .cast Recording"
+                    } else {
+                        "Start .cast Recording"
+                    };
+                    if ui
+                        .add_enabled(self.active_tab.is_some(), egui::Button::new(cast_label))
+                        .clicked()
+                    {
+                        self.toggle_active_cast();
+                        ui.close();
+                    }
+                    ui.separator();
                     ui.checkbox(&mut self.command_window.broadcast, "Broadcast to All Tabs");
                     if ui.button("Disconnect Active").clicked() {
                         if let Some(id) = self.active_tab
@@ -3008,6 +3160,18 @@ impl VaultCRTApp {
                                 .strong(),
                         )
                         .on_hover_text(format!("Logging to {}", log_path.display()));
+                    }
+                    if let Some(cast_path) = tab.cast.active_path() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new("REC")
+                                .color(Color32::from_rgb(235, 80, 80))
+                                .strong(),
+                        )
+                        .on_hover_text(format!(
+                            "Recording asciinema .cast to {}\nUse File -> Stop .cast Recording to finish.",
+                            cast_path.display()
+                        ));
                     }
                     if !tab.status.is_empty() {
                         ui.separator();
@@ -3441,6 +3605,7 @@ impl TabViewer for TermTabViewer<'_> {
         }
         if let Some((grid, _cw, _ch)) = resp.resized {
             let _ = tab.transport.resize(grid.cols as u16, grid.rows as u16);
+            tab.cast.resize(grid.cols as u16, grid.rows as u16);
         }
         if let Some(dir) = resp.split {
             self.pending_split = Some((*tab_id, dir));
@@ -3521,9 +3686,94 @@ impl VaultCRTApp {
     }
 }
 
+impl VaultCRTApp {
+    /// Snapshots the current window geometry and panel visibility.
+    fn current_ui_state(&mut self, ctx: &egui::Context) -> vaultcrt_core::ui_state::UiState {
+        let (maximized, inner, outer) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.maximized.unwrap_or(false), vp.inner_rect, vp.outer_rect)
+        });
+        // Keep the last restored (non-maximized) size/position while maximized or minimized,
+        // so un-maximizing after a restart returns to the previous size.
+        if !maximized {
+            if let Some(r) = inner
+                && r.width() > 0.0
+                && r.height() > 0.0
+            {
+                self.ui_window_geometry.0 = Some(r.width());
+                self.ui_window_geometry.1 = Some(r.height());
+            }
+            if let Some(r) = outer {
+                self.ui_window_geometry.2 = Some(r.min.x);
+                self.ui_window_geometry.3 = Some(r.min.y);
+            }
+        }
+        vaultcrt_core::ui_state::UiState {
+            window_width: self.ui_window_geometry.0,
+            window_height: self.ui_window_geometry.1,
+            window_pos_x: self.ui_window_geometry.2,
+            window_pos_y: self.ui_window_geometry.3,
+            window_maximized: maximized,
+            show_session_manager: self.show_session_manager,
+            show_button_bar: self.show_button_bar,
+            show_command_window: self.show_command_window,
+            session_manager_width: self.session_manager_width,
+        }
+        .clamped()
+    }
+
+    /// Saves `ui_state.toml` when the UI state changed and has been stable for a short
+    /// debounce interval (so dragging/resizing the window does not write every frame).
+    fn poll_ui_state_save(&mut self, ctx: &egui::Context) {
+        const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(750);
+        let current = self.current_ui_state(ctx);
+        if current == self.ui_state_saved {
+            self.ui_state_changed_at = None;
+            self.ui_state_pending = current;
+            return;
+        }
+        if current != self.ui_state_pending || self.ui_state_changed_at.is_none() {
+            self.ui_state_pending = current;
+            self.ui_state_changed_at = Some(std::time::Instant::now());
+            ctx.request_repaint_after(DEBOUNCE);
+            return;
+        }
+        let since = self.ui_state_changed_at.expect("changed_at set above");
+        if since.elapsed() >= DEBOUNCE {
+            self.save_ui_state(ctx);
+        } else {
+            ctx.request_repaint_after(DEBOUNCE.saturating_sub(since.elapsed()));
+        }
+    }
+
+    /// Writes `ui_state.toml` immediately if it differs from the last saved state.
+    fn save_ui_state(&mut self, ctx: &egui::Context) {
+        let current = self.current_ui_state(ctx);
+        if current == self.ui_state_saved {
+            return;
+        }
+        match current.save(&self.config_dir) {
+            Ok(()) => {
+                self.ui_state_saved = current;
+                self.ui_state_changed_at = None;
+            }
+            Err(e) => tracing::warn!("could not save ui_state.toml: {e}"),
+        }
+    }
+}
+
 impl eframe::App for VaultCRTApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_app_close_request(ctx);
+        self.poll_ui_state_save(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let ctx = self.ctx.clone();
+        self.save_ui_state(&ctx);
+        for tab in self.tabs.values() {
+            let _ = tab.cast.stop();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3660,14 +3910,24 @@ impl eframe::App for VaultCRTApp {
         }
 
         if self.show_session_manager {
-            egui::Panel::left("session_manager")
+            let mut panel = egui::Panel::left("session_manager")
                 .default_size(240.0)
-                .resizable(true)
-                .show(ui, |ui| {
-                    if let Some(act) = self.session_manager.show(ui, &self.tree) {
-                        self.handle_session_manager_action(act);
-                    }
-                });
+                .resizable(true);
+            if self.apply_saved_sidebar_width
+                && let Some(w) = self.session_manager_width
+            {
+                panel = panel.default_size(w);
+                self.apply_saved_sidebar_width = false;
+            }
+            let panel_resp = panel.show(ui, |ui| {
+                if let Some(act) = self.session_manager.show(ui, &self.tree) {
+                    self.handle_session_manager_action(act);
+                }
+            });
+            let width = panel_resp.response.rect.width();
+            if width.is_finite() && width > 0.0 {
+                self.session_manager_width = Some(width);
+            }
         }
 
         if self.find_bar.open {
