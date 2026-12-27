@@ -1623,6 +1623,7 @@ struct AgentFwdHandler {
     opened: Arc<Mutex<Option<bool>>>,
 }
 
+#[cfg(unix)]
 impl server::Handler for AgentFwdHandler {
     type Error = anyhow::Error;
 
@@ -1688,6 +1689,7 @@ struct AgentFwdServer {
     opened: Arc<Mutex<Option<bool>>>,
 }
 
+#[cfg(unix)]
 impl server::Server for AgentFwdServer {
     type Handler = AgentFwdHandler;
     fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
