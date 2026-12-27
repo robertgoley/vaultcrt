@@ -19,7 +19,7 @@ pub enum ForwardKind {
 }
 
 /// Port-forwarding rule attached to an SSH session.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortForward {
     pub kind: ForwardKind,
     /// Local bind address for -L/-D listeners (default loopback); remote bind address for -R.
@@ -37,6 +37,38 @@ pub struct PortForward {
     /// unless the user explicitly opts in, because the SOCKS5 proxy is unauthenticated.
     #[serde(default)]
     pub allow_non_loopback: bool,
+    /// Optional RFC 1929 username required by clients of a dynamic SOCKS5 (`-D`) listener.
+    /// `None`/empty keeps the unauthenticated (method `0x00`) behaviour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks_username: Option<String>,
+    /// Opaque key in `CredentialStore` (e.g. `<session-uuid>/socks_forward/<forward-uuid>`)
+    /// holding the RFC 1929 password for this `-D` listener. The password itself is never
+    /// written to `sessions.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks_password_secret_ref: Option<String>,
+    /// Transient plaintext SOCKS5 password: either newly entered in the UI (before it is
+    /// externalized into `CredentialStore` on save) or resolved from
+    /// `socks_password_secret_ref` just before the listener starts. Never serialized.
+    #[serde(skip)]
+    pub socks_password: Option<zeroize::Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for PortForward {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pw: Option<&str> = self.socks_password.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("PortForward")
+            .field("kind", &self.kind)
+            .field("bind_host", &self.bind_host)
+            .field("bind_port", &self.bind_port)
+            .field("target_host", &self.target_host)
+            .field("target_port", &self.target_port)
+            .field("enabled", &self.enabled)
+            .field("allow_non_loopback", &self.allow_non_loopback)
+            .field("socks_username", &self.socks_username)
+            .field("socks_password_secret_ref", &self.socks_password_secret_ref)
+            .field("socks_password", &pw)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -57,6 +89,9 @@ impl Default for PortForward {
             target_port: 0,
             enabled: true,
             allow_non_loopback: false,
+            socks_username: None,
+            socks_password_secret_ref: None,
+            socks_password: None,
         }
     }
 }
@@ -112,6 +147,36 @@ pub fn is_loopback_bind_host(host: &str) -> bool {
 }
 
 impl PortForward {
+    /// Trimmed RFC 1929 username, if one is configured (non-empty).
+    pub fn socks_username_trimmed(&self) -> Option<&str> {
+        self.socks_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+    }
+
+    /// True when this `-D` rule is configured to require RFC 1929 username/password
+    /// authentication (a username, a stored password reference, or a transient password).
+    pub fn socks_auth_configured(&self) -> bool {
+        self.kind == ForwardKind::Dynamic
+            && (self.socks_username_trimmed().is_some()
+                || self
+                    .socks_password_secret_ref
+                    .as_deref()
+                    .is_some_and(|r| !r.trim().is_empty())
+                || self.socks_password.as_ref().is_some_and(|p| !p.is_empty()))
+    }
+
+    /// Removes every SOCKS5 authentication setting from this rule.
+    pub fn clear_socks_auth(&mut self) {
+        self.socks_username = None;
+        self.socks_password_secret_ref = None;
+        if let Some(p) = self.socks_password.as_mut() {
+            zeroize::Zeroize::zeroize(p);
+        }
+        self.socks_password = None;
+    }
+
     pub fn bind_host_or_loopback(&self) -> &str {
         if self.bind_host.trim().is_empty() {
             "127.0.0.1"
@@ -2692,6 +2757,7 @@ bind_port = 1080
             target_port: 80,
             enabled: true,
             allow_non_loopback: false,
+            ..Default::default()
         };
         let expanded = rule.expand_bind_hosts();
         assert_eq!(expanded.len(), 2);
@@ -2714,5 +2780,49 @@ bind_port = 1080
             ..rule
         };
         assert!(!remote.needs_non_loopback_opt_in());
+    }
+}
+
+#[cfg(test)]
+mod socks_auth_config_tests {
+    use super::*;
+
+    #[test]
+    fn older_sessions_toml_without_socks_auth_fields_loads_cleanly() {
+        let old = r#"
+kind = "dynamic"
+bind_host = "127.0.0.1"
+bind_port = 1080
+allow_non_loopback = false
+"#;
+        let f: PortForward = toml::from_str(old).unwrap();
+        assert_eq!(f.socks_username, None);
+        assert_eq!(f.socks_password_secret_ref, None);
+        assert_eq!(f.socks_password, None);
+        assert!(!f.socks_auth_configured());
+        // Unauthenticated rules serialize without the new fields (older readers unaffected).
+        let text = toml::to_string(&f).unwrap();
+        assert!(!text.contains("socks_"), "{text}");
+    }
+
+    #[test]
+    fn transient_socks_password_is_never_serialized_and_debug_is_redacted() {
+        let f = PortForward {
+            socks_username: Some("alice".into()),
+            socks_password_secret_ref: Some("s/socks_forward/f".into()),
+            socks_password: Some(zeroize::Zeroizing::new("hunter2-socks".into())),
+            ..Default::default()
+        };
+        assert!(f.socks_auth_configured());
+        let text = toml::to_string(&f).unwrap();
+        assert!(!text.contains("hunter2-socks"), "{text}");
+        assert!(text.contains("socks_username"));
+        assert!(text.contains("socks_password_secret_ref"));
+        let back: PortForward = toml::from_str(&text).unwrap();
+        assert_eq!(back.socks_password, None);
+        assert_eq!(back.socks_username.as_deref(), Some("alice"));
+        let dbg = format!("{f:?}");
+        assert!(!dbg.contains("hunter2-socks"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

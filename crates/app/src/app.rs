@@ -35,8 +35,9 @@ pub fn dock_tab_close_allowed(middle_click_close_tab: bool, closed_by_middle_cli
 }
 use vaultcrt_core::secrets::{
     MemoryCredentialStore, OsKeyringStore, actions_need_credential_store,
-    cleanup_removed_logon_secrets, collect_logon_secret_refs, externalize_logon_secrets,
-    resolve_logon_actions, tree_has_pending_logon_secrets,
+    cleanup_removed_logon_secrets, collect_secret_refs, externalize_logon_secrets,
+    externalize_socks_secrets, resolve_logon_actions, resolve_socks_auth,
+    tree_has_pending_logon_secrets, tree_has_pending_socks_secrets,
 };
 use vaultcrt_core::traits::{
     CredentialStore, Emulation, EncryptedFileCredentialStore, ProtocolKind, Transport,
@@ -180,6 +181,7 @@ enum PendingVaultAction {
         tab_id: Uuid,
         actions: Vec<LogonAction>,
     },
+    StartForward(Uuid),
 }
 
 #[derive(Default)]
@@ -323,7 +325,7 @@ impl VaultCRTApp {
         };
 
         let active_credential_pref = tree.preferences.credential_backend;
-        let known_logon_refs = collect_logon_secret_refs(&tree);
+        let known_logon_refs = collect_secret_refs(&tree);
         let (credentials, vault_locked, cred_notice): (
             Arc<dyn CredentialStore>,
             bool,
@@ -829,7 +831,10 @@ impl VaultCRTApp {
     }
 
     fn persist(&mut self, notice: String) {
-        if self.vault_locked && tree_has_pending_logon_secrets(&self.tree) {
+        if self.vault_locked
+            && (tree_has_pending_logon_secrets(&self.tree)
+                || tree_has_pending_socks_secrets(&self.tree))
+        {
             self.open_vault_unlock_modal(Some(PendingVaultAction::Persist(notice)));
             return;
         }
@@ -855,7 +860,14 @@ impl VaultCRTApp {
                 "Credential store write failed ({e}); secrets kept in memory for this session only."
             ));
         }
-        let after_refs = collect_logon_secret_refs(&self.tree);
+        if let Err(e) = externalize_socks_secrets(&mut self.tree, self.credentials.as_ref()) {
+            // Transient SOCKS5 passwords are never serialized, so nothing leaks to disk;
+            // they stay in memory for this session only.
+            extra_warn = Some(format!(
+                "Credential store write failed ({e}); SOCKS5 passwords kept in memory for this session only."
+            ));
+        }
+        let after_refs = collect_secret_refs(&self.tree);
         cleanup_removed_logon_secrets(
             &self.known_logon_refs,
             &after_refs,
@@ -1616,6 +1628,9 @@ impl VaultCRTApp {
                             PendingVaultAction::StartLogon { tab_id, actions } => {
                                 self.start_logon_actions_now(tab_id, &actions);
                             }
+                            PendingVaultAction::StartForward(forward_id) => {
+                                self.start_managed_forward(forward_id);
+                            }
                         }
                     }
                 }
@@ -1636,6 +1651,17 @@ impl VaultCRTApp {
                                 .into(),
                         );
                         self.start_logon_actions_now(tab_id, &actions);
+                    }
+                    PendingVaultAction::StartForward(forward_id) => {
+                        // Fail closed: the listener stays stopped rather than starting
+                        // without its configured SOCKS5 authentication.
+                        self.forwarding_manager.set_state(
+                            forward_id,
+                            ForwardState::Error(
+                                "Local vault locked — SOCKS5 password could not be loaded; forward not started"
+                                    .into(),
+                            ),
+                        );
                     }
                 }
             } else {
@@ -2352,6 +2378,50 @@ impl VaultCRTApp {
         let Some(entry) = self.forwarding_manager.get(forward_id).cloned() else {
             return;
         };
+        // Resolve RFC 1929 credentials before starting a -D listener; fail closed if the
+        // configured password cannot be loaded (never start it unauthenticated).
+        if entry.rule.socks_auth_configured() {
+            let needs_store = entry
+                .rule
+                .socks_password
+                .as_ref()
+                .is_none_or(|p| p.is_empty())
+                && entry.rule.socks_password_secret_ref.is_some();
+            if needs_store && self.vault_locked {
+                self.forwarding_manager.set_state(
+                    forward_id,
+                    ForwardState::Error(
+                        "SOCKS5 password is in the locked local vault; unlock it and start this forward again"
+                            .into(),
+                    ),
+                );
+                self.open_vault_unlock_modal(Some(PendingVaultAction::StartForward(forward_id)));
+                return;
+            }
+            match resolve_socks_auth(&entry.rule, self.credentials.as_ref()) {
+                Ok(Some((_user, password))) => {
+                    if let Some(e) = self
+                        .forwarding_manager
+                        .entries_mut()
+                        .iter_mut()
+                        .find(|e| e.id == forward_id)
+                    {
+                        e.rule.socks_password = Some(password);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.forwarding_manager.set_state(
+                        forward_id,
+                        ForwardState::Error(format!(
+                            "refusing to start {}: SOCKS5 authentication is configured but its password could not be loaded ({e})",
+                            entry.rule.describe()
+                        )),
+                    );
+                    return;
+                }
+            }
+        }
         let Some(client) = self
             .tabs
             .get(&entry.tab_id)
@@ -2366,7 +2436,12 @@ impl VaultCRTApp {
         let tx = self.events_tx.clone();
         let ctx = self.ctx.clone();
         let tab_id = entry.tab_id;
-        let rule = entry.rule;
+        // Re-read the entry so a SOCKS5 password resolved above is included.
+        let rule = self
+            .forwarding_manager
+            .get(forward_id)
+            .map(|e| e.rule.clone())
+            .unwrap_or(entry.rule);
         self.runtime.spawn(async move {
             match client.start_one_forward(&rule).await {
                 Ok(running) => {

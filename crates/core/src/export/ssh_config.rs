@@ -338,6 +338,18 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
             let line = forward_lines(&f);
             text.push_str(&line);
             text.push('\n');
+            if f.kind == ForwardKind::Dynamic
+                && (f.socks_username_trimmed().is_some()
+                    || f.socks_password_secret_ref
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty()))
+            {
+                out.warnings.push(format!(
+                    "{}: {} uses SOCKS5 username/password authentication (RFC 1929); OpenSSH DynamicForward does not support SOCKS5 authentication, so the exported ssh_config runs this -D forward unauthenticated (no credentials were exported)",
+                    sanitize_comment(&path),
+                    sanitize_comment(&f.describe())
+                ));
+            }
         }
         if cfg.keepalive_secs > 0 {
             text.push_str(&format!("    ServerAliveInterval {}\n", cfg.keepalive_secs));
@@ -401,6 +413,7 @@ mod tests {
                         target_port: 80,
                         enabled: true,
                         allow_non_loopback: false,
+                        ..Default::default()
                     },
                     PortForward {
                         kind: ForwardKind::Remote,
@@ -410,6 +423,7 @@ mod tests {
                         target_port: 9001,
                         enabled: true,
                         allow_non_loopback: false,
+                        ..Default::default()
                     },
                     PortForward {
                         kind: ForwardKind::Dynamic,
@@ -419,6 +433,7 @@ mod tests {
                         target_port: 0,
                         enabled: true,
                         allow_non_loopback: false,
+                        ..Default::default()
                     },
                 ]),
                 ..Default::default()
@@ -519,6 +534,7 @@ mod tests {
             target_port: 2000,
             enabled: true,
             allow_non_loopback: false,
+            ..Default::default()
         }
     }
 
@@ -848,6 +864,72 @@ mod tests {
         assert_eq!(
             out.text,
             "# Exported by VaultCRT\n\nHost v6\n    HostName 2001:db8::1\n    User \"ops user\"\n    IdentityFile \"~/.ssh/my key\"\n    ProxyJump ops@jump.example:2222\n    LocalForward [::1]:1000 db.internal:2000\n    DynamicForward 127.0.0.1:1000\n    ServerAliveInterval 30\n"
+        );
+    }
+}
+
+#[cfg(test)]
+mod socks_auth_export_tests {
+    use super::*;
+    use crate::config::{SessionNode, SessionOverride};
+
+    #[test]
+    fn authenticated_socks_exports_dynamic_forward_without_credentials_and_warns() {
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        tree.roots.push(SessionNode::Session {
+            id: Uuid::new_v4(),
+            name: "proxy".into(),
+            overrides: SessionOverride {
+                host: Some("proxy.example.com".into()),
+                forwards: Some(vec![PortForward {
+                    kind: ForwardKind::Dynamic,
+                    bind_host: "127.0.0.1".into(),
+                    bind_port: 1080,
+                    socks_username: Some("alice".into()),
+                    socks_password_secret_ref: Some("s/socks_forward/f1".into()),
+                    socks_password: Some(zeroize::Zeroizing::new("socks-pw-XYZ".into())),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        });
+        let out = export_ssh_config(&tree, &ExportScope::All);
+        assert!(
+            out.text.contains("DynamicForward 127.0.0.1:1080"),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("alice"), "{}", out.text);
+        assert!(!out.text.contains("socks-pw-XYZ"), "{}", out.text);
+        assert!(!out.text.contains("socks_forward"), "{}", out.text);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("proxy")
+                && w.contains("OpenSSH DynamicForward does not support SOCKS5 authentication")),
+            "{:?}",
+            out.warnings
+        );
+
+        // Unauthenticated -D forwards produce no such warning.
+        let mut tree2 = SessionTree::default();
+        tree2.roots.clear();
+        tree2.roots.push(SessionNode::Session {
+            id: Uuid::new_v4(),
+            name: "plain".into(),
+            overrides: SessionOverride {
+                host: Some("plain.example.com".into()),
+                forwards: Some(vec![PortForward::default()]),
+                ..Default::default()
+            },
+        });
+        let out2 = export_ssh_config(&tree2, &ExportScope::All);
+        assert!(
+            !out2
+                .warnings
+                .iter()
+                .any(|w| w.contains("SOCKS5 authentication")),
+            "{:?}",
+            out2.warnings
         );
     }
 }

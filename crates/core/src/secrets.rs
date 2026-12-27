@@ -361,6 +361,216 @@ pub fn resolve_logon_actions(
     (resolved, warnings)
 }
 
+/// Formats a canonical key for a SOCKS5 (`-D`) RFC 1929 password:
+/// `<owner-uuid>/socks_forward/<forward-uuid>` (or `default/socks_forward/<forward-uuid>`
+/// for the root `Default` session).
+pub fn socks_forward_secret_key(owner_id: Option<Uuid>, forward_id: Uuid) -> String {
+    match owner_id {
+        Some(id) => format!("{id}/socks_forward/{forward_id}"),
+        None => format!("default/socks_forward/{forward_id}"),
+    }
+}
+
+fn has_ref(r: &Option<String>) -> bool {
+    r.as_deref().is_some_and(|k| !k.trim().is_empty())
+}
+
+fn externalize_socks_slice(
+    owner_id: Option<Uuid>,
+    forwards: &mut [crate::config::PortForward],
+    store: &dyn CredentialStore,
+) -> CoreResult<usize> {
+    let mut stored = 0usize;
+    for f in forwards.iter_mut() {
+        let pending = f.socks_password.as_ref().is_some_and(|p| !p.is_empty());
+        // A -D rule whose username was cleared loses its auth. A rule that still has a
+        // username (or only a dangling reference, which fails closed at start) is kept.
+        let username_cleared = f.socks_username.is_some() && f.socks_username_trimmed().is_none();
+        if f.kind != crate::config::ForwardKind::Dynamic || username_cleared {
+            // Not a SOCKS5 rule with a username: drop any auth settings. The old secret
+            // (if any) is removed by `cleanup_removed_logon_secrets` once unreferenced.
+            if f.socks_username.is_some()
+                || f.socks_password_secret_ref.is_some()
+                || f.socks_password.is_some()
+            {
+                f.clear_socks_auth();
+            }
+            continue;
+        }
+        if pending {
+            let key = match f.socks_password_secret_ref.as_deref() {
+                Some(existing) if !existing.trim().is_empty() => existing.to_string(),
+                _ => socks_forward_secret_key(owner_id, Uuid::new_v4()),
+            };
+            let pw = f.socks_password.as_ref().expect("pending password");
+            store.set(&key, pw.as_str())?;
+            f.socks_password_secret_ref = Some(key);
+            stored += 1;
+        }
+        if let Some(p) = f.socks_password.as_mut() {
+            p.zeroize();
+        }
+        f.socks_password = None;
+    }
+    Ok(stored)
+}
+
+fn socks_nodes_mut(
+    nodes: &mut [SessionNode],
+    store: &dyn CredentialStore,
+    count: &mut usize,
+) -> CoreResult<()> {
+    for node in nodes.iter_mut() {
+        match node {
+            SessionNode::Folder {
+                id,
+                defaults,
+                children,
+                ..
+            } => {
+                if let Some(fw) = defaults.forwards.as_mut() {
+                    *count += externalize_socks_slice(Some(*id), fw, store)?;
+                }
+                socks_nodes_mut(children, store, count)?;
+            }
+            SessionNode::Session { id, overrides, .. } => {
+                if let Some(fw) = overrides.forwards.as_mut() {
+                    *count += externalize_socks_slice(Some(*id), fw, store)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Moves every newly entered SOCKS5 (`-D`) password (`PortForward::socks_password`) into
+/// `store`, recording the key in `socks_password_secret_ref` and clearing the transient
+/// plaintext so it is never written to `sessions.toml`. Rules that no longer have a
+/// SOCKS5 username lose their auth settings.
+///
+/// Returns the number of passwords written to `store`.
+pub fn externalize_socks_secrets(
+    tree: &mut SessionTree,
+    store: &dyn CredentialStore,
+) -> CoreResult<usize> {
+    let mut count = 0usize;
+    count += externalize_socks_slice(None, &mut tree.default_session.forwards, store)?;
+    socks_nodes_mut(&mut tree.roots, store, &mut count)?;
+    Ok(count)
+}
+
+fn collect_socks_refs_slice(forwards: &[crate::config::PortForward], out: &mut BTreeSet<String>) {
+    for f in forwards {
+        if let Some(key) = f.socks_password_secret_ref.as_deref()
+            && !key.trim().is_empty()
+        {
+            out.insert(key.to_string());
+        }
+    }
+}
+
+fn collect_socks_refs_nodes(nodes: &[SessionNode], out: &mut BTreeSet<String>) {
+    for node in nodes {
+        match node {
+            SessionNode::Folder {
+                defaults, children, ..
+            } => {
+                if let Some(fw) = defaults.forwards.as_deref() {
+                    collect_socks_refs_slice(fw, out);
+                }
+                collect_socks_refs_nodes(children, out);
+            }
+            SessionNode::Session { overrides, .. } => {
+                if let Some(fw) = overrides.forwards.as_deref() {
+                    collect_socks_refs_slice(fw, out);
+                }
+            }
+        }
+    }
+}
+
+/// Collects every secret reference in `tree`: hidden `LogonAction.send_secret_ref` keys and
+/// SOCKS5 `PortForward::socks_password_secret_ref` keys. Used to clean up removed secrets.
+pub fn collect_secret_refs(tree: &SessionTree) -> BTreeSet<String> {
+    let mut out = collect_logon_secret_refs(tree);
+    collect_socks_refs_slice(&tree.default_session.forwards, &mut out);
+    collect_socks_refs_nodes(&tree.roots, &mut out);
+    out
+}
+
+fn socks_slice_pending(forwards: &[crate::config::PortForward]) -> bool {
+    forwards
+        .iter()
+        .any(|f| f.socks_password.as_ref().is_some_and(|p| !p.is_empty()))
+}
+
+fn socks_nodes_pending(nodes: &[SessionNode]) -> bool {
+    nodes.iter().any(|n| match n {
+        SessionNode::Folder {
+            defaults, children, ..
+        } => {
+            defaults
+                .forwards
+                .as_deref()
+                .is_some_and(socks_slice_pending)
+                || socks_nodes_pending(children)
+        }
+        SessionNode::Session { overrides, .. } => overrides
+            .forwards
+            .as_deref()
+            .is_some_and(socks_slice_pending),
+    })
+}
+
+/// Returns `true` if any SOCKS5 forward in `tree` holds a newly entered plaintext password
+/// waiting to be stored in `CredentialStore`.
+pub fn tree_has_pending_socks_secrets(tree: &SessionTree) -> bool {
+    socks_slice_pending(&tree.default_session.forwards) || socks_nodes_pending(&tree.roots)
+}
+
+/// Resolves the RFC 1929 credentials for a `-D` rule.
+///
+/// Returns `Ok(None)` when the rule is unauthenticated. Fails closed (returns `Err`) when
+/// authentication is configured but incomplete or the stored password cannot be loaded, so
+/// callers must refuse to start the listener rather than start it unauthenticated.
+pub fn resolve_socks_auth(
+    rule: &crate::config::PortForward,
+    store: &dyn CredentialStore,
+) -> CoreResult<Option<(Zeroizing<String>, Zeroizing<String>)>> {
+    if !rule.socks_auth_configured() {
+        return Ok(None);
+    }
+    let Some(username) = rule.socks_username_trimmed() else {
+        return Err(CoreError::Storage(
+            "SOCKS5 authentication is configured but the username is missing".into(),
+        ));
+    };
+    let password = if let Some(p) = rule.socks_password.as_ref().filter(|p| !p.is_empty()) {
+        Zeroizing::new(p.as_str().to_string())
+    } else if has_ref(&rule.socks_password_secret_ref) {
+        let key = rule.socks_password_secret_ref.as_deref().unwrap_or("");
+        match store.get(key)? {
+            Some(secret) if !secret.is_empty() => Zeroizing::new(secret),
+            Some(_) => {
+                return Err(CoreError::Storage(format!(
+                    "stored SOCKS5 password '{key}' is empty"
+                )));
+            }
+            None => return Err(CoreError::NotFound(key.to_string())),
+        }
+    } else {
+        return Err(CoreError::Storage(
+            "SOCKS5 authentication is configured but no password is stored".into(),
+        ));
+    };
+    if username.len() > 255 || password.len() > 255 {
+        return Err(CoreError::Storage(
+            "SOCKS5 username and password must be at most 255 bytes (RFC 1929)".into(),
+        ));
+    }
+    Ok(Some((Zeroizing::new(username.to_string()), password)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +739,108 @@ mod tests {
         assert_eq!(dir_mode, 0o700);
         assert_eq!(sessions_mode, 0o600);
         assert_eq!(vault_mode, 0o600);
+    }
+}
+
+#[cfg(test)]
+mod socks_secret_tests {
+    use super::*;
+    use crate::config::{ForwardKind, PortForward, SessionOverride};
+
+    fn tree_with_socks(password: Option<&str>, username: Option<&str>) -> (SessionTree, Uuid) {
+        let id = Uuid::new_v4();
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        tree.insert_node(
+            None,
+            SessionNode::Session {
+                id,
+                name: "proxy".into(),
+                overrides: SessionOverride {
+                    forwards: Some(vec![PortForward {
+                        kind: ForwardKind::Dynamic,
+                        socks_username: username.map(str::to_string),
+                        socks_password: password.map(|p| Zeroizing::new(p.to_string())),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+            },
+        );
+        (tree, id)
+    }
+
+    fn session_forward(tree: &SessionTree, id: Uuid) -> PortForward {
+        match tree.find_node(id).unwrap() {
+            SessionNode::Session { overrides, .. } => {
+                overrides.forwards.as_ref().unwrap()[0].clone()
+            }
+            _ => panic!("not a session"),
+        }
+    }
+
+    #[test]
+    fn socks_password_externalized_and_never_in_sessions_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sessions.toml");
+        let store = MemoryCredentialStore::new();
+        let (mut tree, id) = tree_with_socks(Some("socks-pw-XYZ"), Some("alice"));
+        assert!(tree_has_pending_socks_secrets(&tree));
+        assert_eq!(externalize_socks_secrets(&mut tree, &store).unwrap(), 1);
+        assert!(!tree_has_pending_socks_secrets(&tree));
+        let f = session_forward(&tree, id);
+        let key = f.socks_password_secret_ref.clone().unwrap();
+        assert!(key.starts_with(&format!("{id}/socks_forward/")), "{key}");
+        assert_eq!(store.get(&key).unwrap().as_deref(), Some("socks-pw-XYZ"));
+        assert!(f.socks_password.is_none());
+        tree.save_to_toml_atomic(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("socks-pw-XYZ"), "{raw}");
+        assert!(raw.contains("socks_password_secret_ref"));
+
+        // Resolve for listener start.
+        let (u, p) = resolve_socks_auth(&f, &store).unwrap().unwrap();
+        assert_eq!(u.as_str(), "alice");
+        assert_eq!(p.as_str(), "socks-pw-XYZ");
+
+        // Missing secret fails closed.
+        store.delete(&key).unwrap();
+        assert!(resolve_socks_auth(&f, &store).is_err());
+    }
+
+    #[test]
+    fn clearing_username_drops_ref_and_cleanup_removes_secret() {
+        let store = MemoryCredentialStore::new();
+        let (mut tree, id) = tree_with_socks(Some("pw"), Some("alice"));
+        externalize_socks_secrets(&mut tree, &store).unwrap();
+        let before = collect_secret_refs(&tree);
+        let key = session_forward(&tree, id)
+            .socks_password_secret_ref
+            .unwrap();
+        assert!(before.contains(&key));
+        if let Some(SessionNode::Session { overrides, .. }) = tree.find_node_mut(id) {
+            let f = &mut overrides.forwards.as_mut().unwrap()[0];
+            f.socks_username = None;
+            f.socks_password_secret_ref = None;
+        }
+        externalize_socks_secrets(&mut tree, &store).unwrap();
+        let f = session_forward(&tree, id);
+        assert!(f.socks_password_secret_ref.is_none());
+        assert!(!f.socks_auth_configured());
+        let after = collect_secret_refs(&tree);
+        cleanup_removed_logon_secrets(&before, &after, &store);
+        assert_eq!(store.get(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn username_without_password_fails_closed() {
+        let store = MemoryCredentialStore::new();
+        let f = PortForward {
+            socks_username: Some("alice".into()),
+            ..Default::default()
+        };
+        assert!(resolve_socks_auth(&f, &store).is_err());
+        let plain = PortForward::default();
+        assert!(resolve_socks_auth(&plain, &store).unwrap().is_none());
     }
 }

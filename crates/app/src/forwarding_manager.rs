@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, RichText, Ui};
 use uuid::Uuid;
 use vaultcrt_core::config::{ForwardKind, PortForward, is_loopback_bind_host};
 
-use crate::session_dialogs::non_loopback_warning;
+use crate::session_dialogs::non_loopback_warning_auth;
 
 /// Live runtime status of a managed port forward.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +25,10 @@ pub struct ManagedForward {
     pub state: ForwardState,
     /// Draft bind address typed into this row's "Add bind" field.
     pub add_bind_draft: String,
+    /// Draft RFC 1929 username typed for a `-D` row (applied with "Set auth").
+    pub socks_user_draft: String,
+    /// Draft RFC 1929 password typed for a `-D` row (masked; blank keeps the current one).
+    pub socks_pass_draft: String,
 }
 
 /// Action emitted by the Forwarding Manager.
@@ -68,6 +72,8 @@ impl ForwardingManagerState {
                 rule: rule.clone(),
                 state: ForwardState::Stopped,
                 add_bind_draft: String::new(),
+                socks_user_draft: rule.socks_username.clone().unwrap_or_default(),
+                socks_pass_draft: String::new(),
             });
             assigned.push((id, rule));
         }
@@ -78,6 +84,10 @@ impl ForwardingManagerState {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == forward_id) {
             entry.state = state;
         }
+    }
+
+    pub fn entries_mut(&mut self) -> &mut [ManagedForward] {
+        &mut self.entries
     }
 
     pub fn get(&self, forward_id: Uuid) -> Option<&ManagedForward> {
@@ -182,6 +192,8 @@ impl ForwardingManagerState {
                     rule,
                     state: ForwardState::Stopped,
                     add_bind_draft: String::new(),
+                    socks_user_draft: source.rule.socks_username.clone().unwrap_or_default(),
+                    socks_pass_draft: String::new(),
                 },
             );
             insert_at += 1;
@@ -191,6 +203,57 @@ impl ForwardingManagerState {
             return Err("that bind address is already listed for this port".into());
         }
         Ok(added)
+    }
+
+    /// Applies the RFC 1929 drafts of a stopped `-D` entry to its rule (live tab only).
+    ///
+    /// A blank username removes authentication. A blank password keeps the current
+    /// password (transient or stored reference). Returns an error message on invalid input.
+    pub fn apply_socks_auth(&mut self, forward_id: Uuid) -> Result<(), String> {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == forward_id) else {
+            return Err("forward not found".into());
+        };
+        if entry.rule.kind != ForwardKind::Dynamic {
+            return Err("SOCKS5 authentication only applies to -D forwards".into());
+        }
+        if matches!(entry.state, ForwardState::Running(_)) {
+            return Err("stop this forward before changing SOCKS5 authentication".into());
+        }
+        let user = entry.socks_user_draft.trim().to_string();
+        if user.is_empty() {
+            entry.rule.clear_socks_auth();
+            zeroize::Zeroize::zeroize(&mut entry.socks_pass_draft);
+            entry.socks_pass_draft.clear();
+            entry.state = ForwardState::Stopped;
+            return Ok(());
+        }
+        if user.len() > 255 || entry.socks_pass_draft.len() > 255 {
+            return Err("SOCKS5 username and password must be at most 255 bytes (RFC 1929)".into());
+        }
+        let has_existing = entry
+            .rule
+            .socks_password
+            .as_ref()
+            .is_some_and(|p| !p.is_empty())
+            || entry
+                .rule
+                .socks_password_secret_ref
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty());
+        if entry.socks_pass_draft.is_empty() && !has_existing {
+            return Err("enter a SOCKS5 password".into());
+        }
+        entry.rule.socks_username = Some(user);
+        if !entry.socks_pass_draft.is_empty() {
+            entry.rule.socks_password =
+                Some(zeroize::Zeroizing::new(entry.socks_pass_draft.clone()));
+        }
+        zeroize::Zeroize::zeroize(&mut entry.socks_pass_draft);
+        entry.socks_pass_draft.clear();
+        if matches!(entry.state, ForwardState::Error(_)) {
+            entry.state = ForwardState::Stopped;
+        }
+        Ok(())
     }
 
     /// Renders the dockable Forwarding Manager panel.
@@ -222,6 +285,7 @@ impl ForwardingManagerState {
         }
 
         let mut pending_add: Option<(Uuid, String)> = None;
+        let mut pending_auth: Option<Uuid> = None;
         let mut warnings: Vec<&'static str> = Vec::new();
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("forwarding_manager_grid")
@@ -239,7 +303,14 @@ impl ForwardingManagerState {
 
                     for entry in &mut self.entries {
                         ui.label(&entry.tab_title);
-                        ui.monospace(entry.rule.describe());
+                        ui.horizontal(|ui| {
+                            ui.monospace(entry.rule.describe());
+                            if entry.rule.socks_auth_configured() {
+                                ui.label(RichText::new("Auth").small().weak()).on_hover_text(
+                                    "This SOCKS5 listener requires RFC 1929 username/password authentication.",
+                                );
+                            }
+                        });
                         match &entry.state {
                             ForwardState::Running(info) => {
                                 ui.label(
@@ -274,7 +345,10 @@ impl ForwardingManagerState {
                                 }
                             }
                             if allow {
-                                let w = non_loopback_warning(entry.rule.kind);
+                                let w = non_loopback_warning_auth(
+                                    entry.rule.kind,
+                                    entry.rule.socks_auth_configured(),
+                                );
                                 if !warnings.contains(&w) {
                                     warnings.push(w);
                                 }
@@ -312,6 +386,57 @@ impl ForwardingManagerState {
                             }
                         }
                         ui.end_row();
+                        if entry.rule.kind == ForwardKind::Dynamic {
+                            let running = matches!(entry.state, ForwardState::Running(_));
+                            ui.label("");
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("SOCKS5 auth user").small().weak());
+                                ui.add_enabled(
+                                    !running,
+                                    egui::TextEdit::singleline(&mut entry.socks_user_draft)
+                                        .desired_width(90.0)
+                                        .hint_text("(none)"),
+                                );
+                            });
+                            let stored = entry
+                                .rule
+                                .socks_password_secret_ref
+                                .as_deref()
+                                .is_some_and(|r| !r.trim().is_empty())
+                                || entry
+                                    .rule
+                                    .socks_password
+                                    .as_ref()
+                                    .is_some_and(|p| !p.is_empty());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Password").small().weak());
+                                ui.add_enabled(
+                                    !running,
+                                    egui::TextEdit::singleline(&mut entry.socks_pass_draft)
+                                        .password(true)
+                                        .desired_width(110.0)
+                                        .hint_text(if stored {
+                                            "(stored in vault; blank to keep)"
+                                        } else {
+                                            "(none)"
+                                        }),
+                                );
+                            });
+                            if ui
+                                .add_enabled(!running, egui::Button::new("Set auth").small())
+                                .on_hover_text(if running {
+                                    "Stop this forward to change SOCKS5 authentication."
+                                } else {
+                                    "Require RFC 1929 username/password for this SOCKS5 listener (live tab only; blank username removes authentication). Edit Session Properties to save."
+                                })
+                                .clicked()
+                            {
+                                pending_auth = Some(entry.id);
+                            }
+                            ui.label("");
+                            ui.label("");
+                            ui.end_row();
+                        }
                     }
                 });
         });
@@ -336,6 +461,12 @@ impl ForwardingManagerState {
                         entry.add_bind_draft = draft;
                     }
                 }
+            }
+        }
+        if let Some(id) = pending_auth {
+            match self.apply_socks_auth(id) {
+                Ok(()) => self.notice = None,
+                Err(e) => self.notice = Some(e),
             }
         }
         if let Some(notice) = &self.notice {
@@ -369,6 +500,7 @@ mod tests {
                 target_port: 80,
                 enabled: true,
                 allow_non_loopback: false,
+                ..Default::default()
             },
         ];
         let assigned = mgr.register_tab_forwards(tab_a, "prod-jump", &rules_a);
@@ -410,6 +542,7 @@ mod f04_tests {
             target_port: 80,
             enabled: true,
             allow_non_loopback: false,
+            ..Default::default()
         }
     }
 

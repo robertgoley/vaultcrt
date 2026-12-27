@@ -695,6 +695,7 @@ async fn live_local_remote_and_dynamic_socks5_forwarding() {
         target_port: echo_addr.port(),
         enabled: true,
         allow_non_loopback: false,
+        ..Default::default()
     };
     let running_local = client
         .start_one_forward(&local_rule)
@@ -721,6 +722,7 @@ async fn live_local_remote_and_dynamic_socks5_forwarding() {
         target_port: 0,
         enabled: true,
         allow_non_loopback: false,
+        ..Default::default()
     };
     let running_socks = client
         .start_one_forward(&socks_rule)
@@ -763,6 +765,7 @@ async fn live_local_remote_and_dynamic_socks5_forwarding() {
         target_port: echo_addr.port(),
         enabled: true,
         allow_non_loopback: false,
+        ..Default::default()
     };
     let running_remote = client
         .start_one_forward(&remote_rule)

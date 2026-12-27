@@ -334,6 +334,7 @@ fn forward(key: &str, args: &[String]) -> Option<Forward> {
             target_port: 0,
             enabled: true,
             allow_non_loopback: false,
+            ..Default::default()
         });
     }
     let target = args.get(1)?;
@@ -355,6 +356,7 @@ fn forward(key: &str, args: &[String]) -> Option<Forward> {
         target_port,
         enabled: true,
         allow_non_loopback: false,
+        ..Default::default()
     })
 }
 
@@ -502,6 +504,7 @@ Host *
             target_port: port,
             enabled: true,
             allow_non_loopback: false,
+            ..Default::default()
         };
         assert_eq!(
             app.forwards,

@@ -64,7 +64,7 @@ pub struct SessionForm {
 }
 
 /// Editable row of the session dialog's Port Forwarding list (ports kept as text while typing).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ForwardRow {
     pub kind: ForwardKind,
     pub bind_host: String,
@@ -74,6 +74,36 @@ pub struct ForwardRow {
     pub enabled: bool,
     /// Explicit opt-in for binding a `-L`/`-D` listener on a non-loopback address.
     pub allow_non_loopback: bool,
+    /// Optional RFC 1929 username for a `-D` SOCKS5 listener (blank = no authentication).
+    pub socks_username: String,
+    /// Newly typed SOCKS5 password (blank = keep the stored one). Never persisted here.
+    pub socks_password: String,
+    /// Existing `CredentialStore` reference for the stored SOCKS5 password, if any.
+    pub socks_password_secret_ref: Option<String>,
+}
+
+impl std::fmt::Debug for ForwardRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwardRow")
+            .field("kind", &self.kind)
+            .field("bind_host", &self.bind_host)
+            .field("bind_port", &self.bind_port)
+            .field("target_host", &self.target_host)
+            .field("target_port", &self.target_port)
+            .field("enabled", &self.enabled)
+            .field("allow_non_loopback", &self.allow_non_loopback)
+            .field("socks_username", &self.socks_username)
+            .field(
+                "socks_password",
+                &if self.socks_password.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("socks_password_secret_ref", &self.socks_password_secret_ref)
+            .finish()
+    }
 }
 
 impl Default for ForwardRow {
@@ -86,8 +116,19 @@ impl Default for ForwardRow {
             target_port: String::new(),
             enabled: true,
             allow_non_loopback: false,
+            socks_username: String::new(),
+            socks_password: String::new(),
+            socks_password_secret_ref: None,
         }
     }
+}
+
+/// True when a `-D` row is configured for RFC 1929 SOCKS5 authentication.
+pub fn forward_row_has_socks_auth(row: &ForwardRow) -> bool {
+    row.kind == ForwardKind::Dynamic
+        && (!row.socks_username.trim().is_empty()
+            || !row.socks_password.is_empty()
+            || row.socks_password_secret_ref.is_some())
 }
 
 /// True when a bind-host field (possibly a comma-separated list) names any
@@ -107,6 +148,15 @@ pub fn forward_row_shows_non_loopback_opt_in(row: &ForwardRow) -> bool {
 
 /// Inline warning shown when a non-loopback bind is allowed.
 pub fn non_loopback_warning(kind: ForwardKind) -> &'static str {
+    non_loopback_warning_auth(kind, false)
+}
+
+/// Inline warning shown when a non-loopback bind is allowed; for `-D` the text depends on
+/// whether RFC 1929 SOCKS5 authentication is configured.
+pub fn non_loopback_warning_auth(kind: ForwardKind, socks_auth: bool) -> &'static str {
+    if kind == ForwardKind::Dynamic && socks_auth {
+        return "Note: SOCKS5 password authentication is sent in cleartext over the local network (RFC 1929); only bind non-loopback on trusted networks.";
+    }
     match kind {
         ForwardKind::Dynamic => {
             "Warning: SOCKS5 has no authentication; binding to a non-loopback address exposes this proxy to your network."
@@ -128,6 +178,17 @@ impl ForwardRow {
             target_port: port(f.target_port),
             enabled: f.enabled,
             allow_non_loopback: f.allow_non_loopback,
+            socks_username: if f.kind == ForwardKind::Dynamic {
+                f.socks_username.clone().unwrap_or_default()
+            } else {
+                String::new()
+            },
+            socks_password: String::new(),
+            socks_password_secret_ref: if f.kind == ForwardKind::Dynamic {
+                f.socks_password_secret_ref.clone()
+            } else {
+                None
+            },
         }
     }
 
@@ -156,6 +217,8 @@ impl ForwardRow {
         };
         let hosts = vaultcrt_core::config::split_bind_hosts(&self.bind_host);
         let bind_host = hosts.join(", ");
+        let (socks_username, socks_password_secret_ref, socks_password) =
+            self.socks_auth_fields(n)?;
         Ok(PortForward {
             kind: self.kind,
             bind_host,
@@ -165,7 +228,66 @@ impl ForwardRow {
             enabled: self.enabled,
             allow_non_loopback: self.allow_non_loopback
                 && forward_row_shows_non_loopback_opt_in(self),
+            socks_username,
+            socks_password_secret_ref,
+            socks_password,
         })
+    }
+}
+
+type SocksAuthFields = (
+    Option<String>,
+    Option<String>,
+    Option<zeroize::Zeroizing<String>>,
+);
+
+impl ForwardRow {
+    /// Validates the optional RFC 1929 settings of a `-D` row into
+    /// `(socks_username, socks_password_secret_ref, transient socks_password)`.
+    ///
+    /// Clearing the username removes authentication (and the stored password reference).
+    /// A blank password keeps the previously stored secret.
+    fn socks_auth_fields(&self, n: usize) -> Result<SocksAuthFields, String> {
+        if self.kind != ForwardKind::Dynamic {
+            return Ok((None, None, None));
+        }
+        let user = self.socks_username.trim();
+        if user.is_empty() {
+            if !self.socks_password.is_empty() {
+                return Err(format!(
+                    "Port forward {n}: enter a SOCKS5 username to require password authentication, or clear the password"
+                ));
+            }
+            return Ok((None, None, None));
+        }
+        if user.len() > 255 {
+            return Err(format!(
+                "Port forward {n}: SOCKS5 username must be at most 255 bytes (RFC 1929)"
+            ));
+        }
+        if self.socks_password.len() > 255 {
+            return Err(format!(
+                "Port forward {n}: SOCKS5 password must be at most 255 bytes (RFC 1929)"
+            ));
+        }
+        let stored = self
+            .socks_password_secret_ref
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .map(str::to_string);
+        if self.socks_password.is_empty() {
+            if stored.is_none() {
+                return Err(format!(
+                    "Port forward {n}: enter a SOCKS5 password for user '{user}', or clear the username to disable authentication"
+                ));
+            }
+            return Ok((Some(user.to_string()), stored, None));
+        }
+        Ok((
+            Some(user.to_string()),
+            stored,
+            Some(zeroize::Zeroizing::new(self.socks_password.clone())),
+        ))
     }
 }
 
@@ -1513,7 +1635,8 @@ fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
                             "Allow this listener to bind a non-loopback address (off by default).",
                         );
                     if row.allow_non_loopback {
-                        let w = non_loopback_warning(row.kind);
+                        let w =
+                            non_loopback_warning_auth(row.kind, forward_row_has_socks_auth(row));
                         if !warnings.contains(&w) {
                             warnings.push(w);
                         }
@@ -1525,6 +1648,9 @@ fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
                     remove = Some(i);
                 }
                 ui.end_row();
+                if row.kind == ForwardKind::Dynamic {
+                    socks_auth_row_ui(ui, i, row);
+                }
             }
         });
     if let Some(i) = remove {
@@ -1550,6 +1676,60 @@ fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
             .weak(),
         );
     }
+}
+
+/// Optional RFC 1929 username/password controls shown under each `-D` row.
+fn socks_auth_row_ui(ui: &mut egui::Ui, i: usize, row: &mut ForwardRow) {
+    ui.label("");
+    ui.label(RichText::new("SOCKS5 auth").small().weak())
+        .on_hover_text(
+            "Optional RFC 1929 username/password authentication for this SOCKS5 proxy. Leave the username blank for no authentication.",
+        );
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("User").small());
+        ui.add(
+            egui::TextEdit::singleline(&mut row.socks_username)
+                .id_salt(("fwd_socks_user", i))
+                .desired_width(90.0)
+                .hint_text("(none)"),
+        );
+    });
+    let stored = row
+        .socks_password_secret_ref
+        .as_deref()
+        .is_some_and(|r| !r.trim().is_empty());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Password").small());
+        ui.add(
+            egui::TextEdit::singleline(&mut row.socks_password)
+                .id_salt(("fwd_socks_pass", i))
+                .password(true)
+                .desired_width(150.0)
+                .hint_text(if stored {
+                    "(stored in vault; blank to keep)"
+                } else {
+                    "(none)"
+                }),
+        );
+    });
+    ui.horizontal(|ui| {
+        if forward_row_has_socks_auth(row)
+            && ui
+                .small_button("Clear auth")
+                .on_hover_text(
+                    "Remove SOCKS5 authentication from this forward (the stored password is deleted on save).",
+                )
+                .clicked()
+        {
+            row.socks_username.clear();
+            zeroize::Zeroize::zeroize(&mut row.socks_password);
+            row.socks_password_secret_ref = None;
+        }
+    });
+    ui.label("");
+    ui.label("");
+    ui.label("");
+    ui.end_row();
 }
 
 #[cfg(test)]
@@ -1670,6 +1850,7 @@ mod tests {
             target_port: "80".into(),
             enabled: false,
             allow_non_loopback: false,
+            ..Default::default()
         });
         let (_, o) = f.to_overrides(&SessionOverride::default()).unwrap();
         let fw = o.forwards.clone().unwrap();
