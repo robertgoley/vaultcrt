@@ -843,3 +843,26 @@ mod cert_tests {
         assert!(text.contains("@cert-authority *"), "{text}");
     }
 }
+
+/// Whether VaultCRT's `known_hosts` or the user's `~/.ssh/known_hosts` has an
+/// `@cert-authority` entry whose host patterns match `host:port`.
+///
+/// Like OpenSSH, the client advertises host certificate algorithms only when this is true;
+/// otherwise the server's plain host key is negotiated and raw-key verification applies.
+/// Unreadable files count as having no entry.
+pub fn has_cert_authority_for(own: &Path, user: Option<&Path>, host: &str, port: u16) -> bool {
+    let spec = host_spec(host, port);
+    for path in std::iter::once(own).chain(user) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if text
+            .lines()
+            .filter_map(parse_line)
+            .any(|line| line.marker == Some("@cert-authority") && hosts_match(line.hosts, &spec))
+        {
+            return true;
+        }
+    }
+    false
+}

@@ -1011,3 +1011,123 @@ async fn reuse_auth_on_jump_hosts_allows_destination_credentials() {
         .expect("reuse opt-in should authenticate the hop with destination credentials");
     assert_eq!(hop_seen.lock().clone(), vec![TEST_PASS.to_string()]);
 }
+
+/// Server that holds an Ed25519 host key and a host certificate for it signed by `ca`.
+async fn start_cert_ssh_server() -> (SocketAddr, russh::keys::PublicKey, russh::keys::PublicKey) {
+    use russh::keys::ssh_key::certificate;
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    getrandom::fill(&mut seed).unwrap();
+    let ca_key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut builder = certificate::Builder::new(
+        vec![3u8; 32],
+        host_key.public_key().key_data().clone(),
+        now - 3600,
+        now + 3600,
+    )
+    .unwrap();
+    builder
+        .cert_type(certificate::CertType::Host)
+        .unwrap()
+        .valid_principal("127.0.0.1")
+        .unwrap();
+    let cert = builder.sign(&ca_key).unwrap();
+
+    let mut cfg = server::Config::default();
+    cfg.keys.push(host_key.clone());
+    cfg.certificates.push(cert);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut srv = TestSshServer {
+        sftp_root: std::env::temp_dir(),
+    };
+    tokio::spawn(async move {
+        let _ = srv.run_on_socket(Arc::new(cfg), &listener).await;
+    });
+    (
+        addr,
+        host_key.public_key().clone(),
+        ca_key.public_key().clone(),
+    )
+}
+
+fn openssh_parts(key: &russh::keys::PublicKey) -> String {
+    let text = key.to_openssh().unwrap();
+    let mut it = text.split_whitespace();
+    format!("{} {}", it.next().unwrap(), it.next().unwrap())
+}
+
+#[tokio::test]
+async fn host_cert_server_connects_via_plain_key_without_cert_authority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (addr, host_pub, _ca_pub) = start_cert_ssh_server().await;
+    let kh = tmp.path().join("known_hosts");
+    // The plain host key is already trusted; there is no @cert-authority entry.
+    vaultcrt_net::ssh::known_hosts::learn(&kh, "127.0.0.1", addr.port(), &host_pub).unwrap();
+
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    let calls = prompt_calls.clone();
+    let prompt: HostKeyPrompt = Arc::new(move |_ch: HostKeyChallenge| {
+        let c = calls.clone();
+        Box::pin(async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            HostKeyDecision::Reject
+        })
+    });
+    let _client = SshClient::connect(&base_params(addr, kh.clone(), Some(prompt)))
+        .await
+        .expect("trusted plain host key should connect when no CA is configured");
+    assert_eq!(
+        prompt_calls.load(Ordering::SeqCst),
+        0,
+        "no host key prompt expected"
+    );
+}
+
+#[tokio::test]
+async fn host_cert_server_with_trusted_ca_accepts_certificate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (addr, _host_pub, ca_pub) = start_cert_ssh_server().await;
+    let kh = tmp.path().join("known_hosts");
+    std::fs::write(
+        &kh,
+        format!("@cert-authority * {}\n", openssh_parts(&ca_pub)),
+    )
+    .unwrap();
+    let prompt: HostKeyPrompt = Arc::new(|_ch: HostKeyChallenge| {
+        Box::pin(async move { panic!("certificate signed by trusted CA must not prompt") })
+    });
+    let _client = SshClient::connect(&base_params(addr, kh.clone(), Some(prompt)))
+        .await
+        .expect("certificate signed by trusted CA should be accepted");
+}
+
+#[tokio::test]
+async fn host_cert_server_with_other_ca_trusted_rejects_untrusted_certificate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (addr, host_pub, _ca_pub) = start_cert_ssh_server().await;
+    let kh = tmp.path().join("known_hosts");
+    // A CA entry matches the host, so the certificate is negotiated, but it names a
+    // different CA. Even though the plain key is trusted, the bad certificate is refused.
+    let mut seed = [9u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let other_ca = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    vaultcrt_net::ssh::known_hosts::learn(&kh, "127.0.0.1", addr.port(), &host_pub).unwrap();
+    let mut text = std::fs::read_to_string(&kh).unwrap();
+    text.push_str(&format!(
+        "@cert-authority * {}\n",
+        openssh_parts(other_ca.public_key())
+    ));
+    std::fs::write(&kh, text).unwrap();
+    let err = SshClient::connect(&base_params(addr, kh, None))
+        .await
+        .err()
+        .expect("certificate from an untrusted CA must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("host certificate"), "{msg}");
+}

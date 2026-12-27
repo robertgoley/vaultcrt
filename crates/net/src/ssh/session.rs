@@ -196,11 +196,11 @@ pub fn preferred_algorithms(allow_legacy: bool) -> russh::Preferred {
 
     russh::Preferred {
         kex: Cow::Owned(kex),
-        // Advertise the OpenSSH host certificate variant of every offered host key
-        // algorithm (ahead of the plain keys), so servers configured with a host
-        // certificate present it. Certificates are verified against `@cert-authority`
-        // entries in `check_server_key`.
-        host_key_certificates: Cow::Owned(key.clone()),
+        // No host certificate algorithms by default. `client_config` advertises the
+        // certificate variants only for a host that has a matching `@cert-authority`
+        // entry (as OpenSSH does), so servers with a HostCertificate stay reachable
+        // through their plain host key for users without a trusted CA.
+        host_key_certificates: Cow::Borrowed(&[]),
         key: Cow::Owned(key),
         cipher: Cow::Owned(cipher),
         mac: Cow::Owned(mac),
@@ -877,9 +877,27 @@ async fn authenticate_destination(
     )
 }
 
-fn client_config(params: &SshConnectParams, allow_legacy: bool) -> client::Config {
+/// Client config for one connection to `host:port` (the destination or one jump hop).
+///
+/// Host certificate algorithms are advertised only when a matching `@cert-authority`
+/// entry exists for that host and port, decided independently for each hop.
+fn client_config(
+    params: &SshConnectParams,
+    allow_legacy: bool,
+    host: &str,
+    port: u16,
+) -> client::Config {
+    let mut preferred = preferred_algorithms(allow_legacy);
+    if known_hosts::has_cert_authority_for(
+        &params.known_hosts_file(),
+        params.user_known_hosts.as_deref(),
+        host,
+        port,
+    ) {
+        preferred.host_key_certificates = preferred.key.clone();
+    }
     let mut config = client::Config {
-        preferred: preferred_algorithms(allow_legacy),
+        preferred,
         ..Default::default()
     };
     if params.keepalive_secs > 0 {
@@ -891,7 +909,12 @@ fn client_config(params: &SshConnectParams, allow_legacy: bool) -> client::Confi
 
 impl SshClient {
     pub async fn connect(params: &SshConnectParams) -> Result<Self> {
-        let config = Arc::new(client_config(params, params.allow_legacy_ssh_algorithms));
+        let config = Arc::new(client_config(
+            params,
+            params.allow_legacy_ssh_algorithms,
+            &params.host,
+            params.port,
+        ));
         let mut jump_handles: Vec<Arc<Handle<ClientHandler>>> = Vec::new();
         let hop_total = params.jump_hops.len() + 1;
 
@@ -899,7 +922,7 @@ impl SshClient {
             let hop_legacy = hop
                 .allow_legacy_ssh_algorithms
                 .unwrap_or(params.allow_legacy_ssh_algorithms);
-            let hop_config = Arc::new(client_config(params, hop_legacy));
+            let hop_config = Arc::new(client_config(params, hop_legacy, &hop.host, hop.port));
             let hop_handler = ClientHandler {
                 host: hop.host.clone(),
                 port: hop.port,
@@ -1500,6 +1523,145 @@ mod security_tests {
                 path: PathBuf::from("/k"),
                 passphrase: None
             })
+        );
+    }
+}
+
+#[cfg(test)]
+mod cert_advertisement_tests {
+    use super::*;
+
+    fn params(
+        own: &std::path::Path,
+        user: Option<&std::path::Path>,
+        host: &str,
+        port: u16,
+    ) -> SshConnectParams {
+        SshConnectParams {
+            host: host.into(),
+            port,
+            username: "u".into(),
+            auth: SshAuth::Agent,
+            term_env: "xterm".into(),
+            cols: 80,
+            rows: 24,
+            keepalive_secs: 0,
+            host_key_policy: HostKeyPolicy::Strict,
+            known_hosts_path: Some(own.to_path_buf()),
+            user_known_hosts: user.map(std::path::Path::to_path_buf),
+            host_key_prompt: None,
+            jump_hops: Vec::new(),
+            allow_legacy_ssh_algorithms: false,
+            reuse_auth_on_jump_hosts: false,
+            hop_auth_prompt: None,
+            destination_auth_prompt: false,
+            session_name: None,
+        }
+    }
+
+    fn ca_line(patterns: &str) -> String {
+        // Any syntactically valid public key works: advertisement only checks patterns.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca");
+        assert!(
+            std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let text = std::fs::read_to_string(path.with_extension("pub")).unwrap();
+        let mut it = text.split_whitespace();
+        format!(
+            "@cert-authority {patterns} {} {}\n",
+            it.next().unwrap(),
+            it.next().unwrap()
+        )
+    }
+
+    #[test]
+    fn preferred_algorithms_do_not_advertise_certificates_by_default() {
+        assert!(preferred_algorithms(false).host_key_certificates.is_empty());
+        assert!(preferred_algorithms(true).host_key_certificates.is_empty());
+    }
+
+    #[test]
+    fn certificate_algorithms_advertised_only_with_matching_cert_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("known_hosts");
+        let user = dir.path().join("user_known_hosts");
+
+        // No known_hosts at all.
+        let p = params(&own, Some(&user), "web.example", 22);
+        assert!(
+            client_config(&p, false, "web.example", 22)
+                .preferred
+                .host_key_certificates
+                .is_empty()
+        );
+
+        // Plain host key entries and a CA for a different host do not count.
+        std::fs::write(
+            &own,
+            format!("web.example ssh-ed25519 AAAA\n{}", ca_line("*.internal")),
+        )
+        .unwrap();
+        assert!(
+            client_config(&p, false, "web.example", 22)
+                .preferred
+                .host_key_certificates
+                .is_empty()
+        );
+
+        // Matching CA in the user's file: advertise the certificate variant of each
+        // offered host key algorithm.
+        std::fs::write(&user, ca_line("*.example,!bad.example")).unwrap();
+        let cfg = client_config(&p, false, "web.example", 22);
+        assert!(!cfg.preferred.host_key_certificates.is_empty());
+        assert_eq!(
+            cfg.preferred.host_key_certificates.to_vec(),
+            cfg.preferred.key.to_vec()
+        );
+        // Negated pattern: not advertised.
+        assert!(
+            client_config(&p, false, "bad.example", 22)
+                .preferred
+                .host_key_certificates
+                .is_empty()
+        );
+
+        // Port-specific CA entry only matches that port.
+        std::fs::remove_file(&user).unwrap();
+        std::fs::write(&own, ca_line("[web.example]:2222")).unwrap();
+        assert!(
+            client_config(&p, false, "web.example", 22)
+                .preferred
+                .host_key_certificates
+                .is_empty()
+        );
+        assert!(
+            !client_config(&p, false, "web.example", 2222)
+                .preferred
+                .host_key_certificates
+                .is_empty()
+        );
+
+        // Per-hop decision: a jump hop is evaluated for its own host, independently of
+        // the destination.
+        std::fs::write(&own, ca_line("bastion.example")).unwrap();
+        let p = params(&own, None, "web.example", 22);
+        assert!(
+            !client_config(&p, false, "bastion.example", 22)
+                .preferred
+                .host_key_certificates
+                .is_empty()
+        );
+        assert!(
+            client_config(&p, false, &p.host, p.port)
+                .preferred
+                .host_key_certificates
+                .is_empty()
         );
     }
 }
