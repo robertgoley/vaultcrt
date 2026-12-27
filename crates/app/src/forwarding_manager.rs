@@ -29,6 +29,18 @@ pub struct ManagedForward {
     pub socks_user_draft: String,
     /// Draft RFC 1929 password typed for a `-D` row (masked; blank keeps the current one).
     pub socks_pass_draft: String,
+    /// Live connection counter of the running forward (set while running).
+    pub active_conns: Option<vaultcrt_net::ssh::forward::ActiveConnCounter>,
+}
+
+impl ManagedForward {
+    /// Live number of client connections, when this forward is running.
+    pub fn active_connection_count(&self) -> Option<usize> {
+        if !matches!(self.state, ForwardState::Running(_)) {
+            return None;
+        }
+        self.active_conns.as_ref().map(|c| c.get())
+    }
 }
 
 /// Action emitted by the Forwarding Manager.
@@ -74,6 +86,7 @@ impl ForwardingManagerState {
                 add_bind_draft: String::new(),
                 socks_user_draft: rule.socks_username.clone().unwrap_or_default(),
                 socks_pass_draft: String::new(),
+                active_conns: None,
             });
             assigned.push((id, rule));
         }
@@ -82,8 +95,27 @@ impl ForwardingManagerState {
 
     pub fn set_state(&mut self, forward_id: Uuid, state: ForwardState) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == forward_id) {
+            if !matches!(state, ForwardState::Running(_)) {
+                entry.active_conns = None;
+            }
             entry.state = state;
         }
+    }
+
+    /// Attaches the live connection counter of a forward that just started.
+    pub fn set_active_counter(
+        &mut self,
+        forward_id: Uuid,
+        counter: vaultcrt_net::ssh::forward::ActiveConnCounter,
+    ) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == forward_id) {
+            entry.active_conns = Some(counter);
+        }
+    }
+
+    /// True when at least one forward is running (used to refresh live counts).
+    pub fn has_running(&self) -> bool {
+        self.running_count() > 0
     }
 
     pub fn entries_mut(&mut self) -> &mut [ManagedForward] {
@@ -172,7 +204,8 @@ impl ForwardingManagerState {
                 e.tab_id == source.tab_id
                     && e.rule.kind == source.rule.kind
                     && e.rule.bind_port == source.rule.bind_port
-                    && e.rule.bind_host_or_loopback() == host
+                    && vaultcrt_core::config::normalize_bind_host(e.rule.bind_host_or_loopback())
+                        == vaultcrt_core::config::normalize_bind_host(&host)
             });
             if duplicate {
                 continue;
@@ -194,6 +227,7 @@ impl ForwardingManagerState {
                     add_bind_draft: String::new(),
                     socks_user_draft: source.rule.socks_username.clone().unwrap_or_default(),
                     socks_pass_draft: String::new(),
+                    active_conns: None,
                 },
             );
             insert_at += 1;
@@ -313,9 +347,17 @@ impl ForwardingManagerState {
                         });
                         match &entry.state {
                             ForwardState::Running(info) => {
+                                let active = entry
+                                    .active_conns
+                                    .as_ref()
+                                    .map(|c| format!("  Active: {}", c.get()))
+                                    .unwrap_or_default();
                                 ui.label(
-                                    RichText::new(format!("Running ({info})"))
+                                    RichText::new(format!("Running ({info}){active}"))
                                         .color(Color32::from_rgb(90, 200, 120)),
+                                )
+                                .on_hover_text(
+                                    "Active: client connections currently served by this forward.",
                                 );
                             }
                             ForwardState::Stopped => {
@@ -360,7 +402,7 @@ impl ForwardingManagerState {
                             ui.add(
                                 egui::TextEdit::singleline(&mut entry.add_bind_draft)
                                     .desired_width(110.0)
-                                    .hint_text("e.g. ::1"),
+                                    .hint_text("e.g. ::1 or [::1]"),
                             );
                             if ui
                                 .small_button("Add")

@@ -260,17 +260,31 @@ struct ClientHandler {
 
 /// One active remote (-R) forward: the requested server bind address and the local
 /// (host, port) to deliver connections to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct RemoteTarget {
     pub bind_host: String,
     pub target_host: String,
     pub target_port: u16,
+    /// Live count of `forwarded-tcpip` connections served for this rule.
+    pub active_conns: crate::ssh::forward::ActiveConnCounter,
 }
 
 /// Shared table of active remote forwards keyed by the port the server listens on.
 /// Several rules may share a port when they bind different server addresses
 /// (for example `-R 127.0.0.1:9000` and `-R 192.168.1.5:9000`).
 pub type RemoteTargets = Arc<Mutex<HashMap<u16, Vec<RemoteTarget>>>>;
+
+/// Normalizes a `-R` bind address before sending `tcpip-forward`: surrounding IPv6
+/// brackets (`[::1]`) are removed because the SSH protocol carries the bare address.
+/// A blank address stays blank (server default).
+pub fn normalize_remote_bind_request(bind_host: &str) -> String {
+    let b = bind_host.trim();
+    b.strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(b)
+        .trim()
+        .to_string()
+}
 
 fn normalize_bind(addr: &str) -> String {
     let a = addr.trim();
@@ -295,7 +309,18 @@ pub fn select_remote_target(
     connected_address: &str,
     connected_port: u32,
 ) -> Option<(String, u16)> {
-    let pick = |t: &RemoteTarget| Some((t.target_host.clone(), t.target_port));
+    select_remote_target_counted(map, connected_address, connected_port)
+        .map(|(host, port, _)| (host, port))
+}
+
+/// [`select_remote_target`], also returning the matched rule's live connection counter.
+pub fn select_remote_target_counted(
+    map: &HashMap<u16, Vec<RemoteTarget>>,
+    connected_address: &str,
+    connected_port: u32,
+) -> Option<(String, u16, crate::ssh::forward::ActiveConnCounter)> {
+    let pick =
+        |t: &RemoteTarget| Some((t.target_host.clone(), t.target_port, t.active_conns.clone()));
     if let Some(rules) = map.get(&(connected_port as u16)) {
         if rules.len() == 1 {
             return pick(&rules[0]);
@@ -334,7 +359,8 @@ fn register_remote_target(
     bind_host: &str,
     target_host: &str,
     target_port: u16,
-) {
+) -> crate::ssh::forward::ActiveConnCounter {
+    let counter = crate::ssh::forward::ActiveConnCounter::new();
     if let Ok(mut map) = map.lock() {
         let rules = map.entry(port).or_default();
         rules.retain(|t| normalize_bind(&t.bind_host) != normalize_bind(bind_host));
@@ -342,8 +368,10 @@ fn register_remote_target(
             bind_host: bind_host.to_string(),
             target_host: target_host.to_string(),
             target_port,
+            active_conns: counter.clone(),
         });
     }
+    counter
 }
 
 fn unregister_remote_target(map: &RemoteTargets, port: u16, bind_host: &str) {
@@ -427,11 +455,15 @@ impl Handler for ClientHandler {
         reply: russh::client::ChannelOpenHandle,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
-        let Some((host, port)) = self.remote_target(connected_address, connected_port) else {
+        let Some((host, port, counter)) =
+            self.remote_target_counted(connected_address, connected_port)
+        else {
             return Ok(()); // dropped reply rejects the channel
         };
         reply.accept().await;
+        let conn_guard = counter.acquire();
         tokio::spawn(async move {
+            let _conn_guard = conn_guard;
             if let Ok(mut local) = tokio::net::TcpStream::connect((host.as_str(), port)).await {
                 let mut stream = channel.into_stream();
                 let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
@@ -442,9 +474,13 @@ impl Handler for ClientHandler {
 }
 
 impl ClientHandler {
-    fn remote_target(&self, connected_address: &str, connected_port: u32) -> Option<(String, u16)> {
+    fn remote_target_counted(
+        &self,
+        connected_address: &str,
+        connected_port: u32,
+    ) -> Option<(String, u16, crate::ssh::forward::ActiveConnCounter)> {
         let map = self.remote_targets.lock().ok()?;
-        select_remote_target(&map, connected_address, connected_port)
+        select_remote_target_counted(&map, connected_address, connected_port)
     }
 }
 
@@ -1037,7 +1073,7 @@ impl SshClient {
                     }
                 }
                 ForwardKind::Remote => {
-                    let bind = rule.bind_host_or_loopback().to_string();
+                    let bind = normalize_remote_bind_request(rule.bind_host_or_loopback());
                     match self
                         .handle
                         .tcpip_forward(bind.clone(), u32::from(rule.bind_port))
@@ -1106,7 +1142,7 @@ impl SshClient {
                 Ok(RunningForward::Local(active))
             }
             ForwardKind::Remote => {
-                let bind = rule.bind_host_or_loopback().to_string();
+                let bind = normalize_remote_bind_request(rule.bind_host_or_loopback());
                 let assigned = self
                     .handle
                     .tcpip_forward(bind.clone(), u32::from(rule.bind_port))
@@ -1117,7 +1153,7 @@ impl SshClient {
                 } else {
                     rule.bind_port
                 };
-                register_remote_target(
+                let active_conns = register_remote_target(
                     &self.remote_targets,
                     key,
                     &bind,
@@ -1127,6 +1163,7 @@ impl SshClient {
                 Ok(RunningForward::Remote {
                     bind_host: bind,
                     port: u32::from(key),
+                    active_conns,
                 })
             }
         }
@@ -1139,7 +1176,9 @@ impl SshClient {
                 active.stop();
                 Ok(())
             }
-            RunningForward::Remote { bind_host, port } => {
+            RunningForward::Remote {
+                bind_host, port, ..
+            } => {
                 unregister_remote_target(&self.remote_targets, port as u16, &bind_host);
                 self.handle
                     .cancel_tcpip_forward(bind_host, port)
@@ -1250,15 +1289,40 @@ mod host_key_tests {
 /// Handle to a single active port forward (-L, -D SOCKS5, or -R).
 pub enum RunningForward {
     Local(crate::ssh::forward::ActiveForward),
-    Remote { bind_host: String, port: u32 },
+    Remote {
+        bind_host: String,
+        port: u32,
+        active_conns: crate::ssh::forward::ActiveConnCounter,
+    },
+}
+
+impl RunningForward {
+    /// Shared live connection counter for this active forward.
+    pub fn active_counter(&self) -> crate::ssh::forward::ActiveConnCounter {
+        match self {
+            RunningForward::Local(a) => a.active_counter(),
+            RunningForward::Remote { active_conns, .. } => active_conns.clone(),
+        }
+    }
+
+    /// Live number of client connections currently served by this forward.
+    pub fn active_connections(&self) -> usize {
+        self.active_counter().get()
+    }
 }
 
 impl RunningForward {
     pub fn bound_summary(&self) -> String {
         match self {
             RunningForward::Local(a) => format!("listening on {}", a.bound_summary()),
-            RunningForward::Remote { bind_host, port } => {
-                format!("server listening on {bind_host}:{port}")
+            RunningForward::Remote {
+                bind_host, port, ..
+            } => {
+                if bind_host.contains(':') && !bind_host.starts_with('[') {
+                    format!("server listening on [{bind_host}]:{port}")
+                } else {
+                    format!("server listening on {bind_host}:{port}")
+                }
             }
         }
     }

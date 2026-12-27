@@ -81,6 +81,10 @@ pub struct OptionsDialogState {
     scrollback_buf: String,
     keepalive_buf: String,
     font_size_buf: String,
+    /// True when the local encrypted vault is currently unlocked (enables "Lock Vault").
+    pub vault_unlocked: bool,
+    /// Set when the user clicks "Lock Vault"; consumed by the app.
+    pub lock_vault_requested: bool,
 }
 
 impl Default for OptionsDialogState {
@@ -100,6 +104,8 @@ impl Default for OptionsDialogState {
             scrollback_buf: String::new(),
             keepalive_buf: String::new(),
             font_size_buf: String::new(),
+            vault_unlocked: false,
+            lock_vault_requested: false,
         }
     }
 }
@@ -189,7 +195,7 @@ pub fn show_options_dialog(
                 .max_height(height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| match state.section {
-                    OptionsSection::General => general_ui(ui, tree),
+                    OptionsSection::General => general_ui(ui, state, tree),
                     OptionsSection::TerminalDefaults => {
                         terminal_defaults_ui(ui, state, tree, fonts)
                     }
@@ -223,7 +229,7 @@ pub fn show_options_dialog(
     outcome
 }
 
-fn general_ui(ui: &mut egui::Ui, tree: &mut SessionTree) {
+fn general_ui(ui: &mut egui::Ui, state: &mut OptionsDialogState, tree: &mut SessionTree) {
     ui.heading("Closing");
     ui.checkbox(
         &mut tree.preferences.confirm_app_close,
@@ -279,11 +285,48 @@ fn general_ui(ui: &mut egui::Ui, tree: &mut SessionTree) {
             "Hidden Logon Action secrets are never written in plaintext to sessions.toml. \
              When Local Encrypted Vault is active, secrets are stored in vault.enc (Argon2id + \
              XChaCha20-Poly1305, 0600 on Unix) and can also be accessed offline via \
-             `vaultcrt vault list|get|set|delete`.",
+             `vaultcrt vault list|get|set|delete|passwd`.",
         )
         .small()
         .weak(),
     );
+    ui.separator();
+    ui.heading("Local Vault Locking");
+    ui.horizontal(|ui| {
+        ui.label("Auto-lock local vault after");
+        ui.add(
+            egui::DragValue::new(&mut tree.preferences.vault_auto_lock_minutes)
+                .range(0..=1440)
+                .suffix(" min"),
+        );
+        ui.label("(0 = off)");
+    })
+    .response
+    .on_hover_text(
+        "When the local encrypted vault (vault.enc) has been unlocked and there is no keyboard          or mouse activity in VaultCRT for this many minutes, the vault is locked and its          decrypted contents are wiped from memory. 0 disables auto-lock.",
+    );
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(state.vault_unlocked, egui::Button::new("Lock Vault"))
+            .on_hover_text(if state.vault_unlocked {
+                "Lock the local encrypted vault now. Saved secrets need the master passphrase again."
+            } else {
+                "The local encrypted vault is not currently unlocked."
+            })
+            .clicked()
+        {
+            state.lock_vault_requested = true;
+        }
+        ui.label(
+            RichText::new(if state.vault_unlocked {
+                "Local vault is unlocked."
+            } else {
+                "Local vault is locked or not in use."
+            })
+            .small()
+            .weak(),
+        );
+    });
 }
 
 fn terminal_defaults_ui(

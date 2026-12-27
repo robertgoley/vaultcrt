@@ -586,3 +586,114 @@ Host *
         assert_eq!(jump_alias("[::1]:22"), "::1");
     }
 }
+
+#[cfg(test)]
+mod ipv6_bind_round_trip_tests {
+    use super::*;
+    use crate::config::{ForwardKind, SessionNode, SessionTree, split_bind_hosts};
+    use crate::export::ExportScope;
+    use crate::export::ssh_config::export_ssh_config;
+
+    fn fwd(kind: ForwardKind, bind: &str, port: u16) -> PortForward {
+        PortForward {
+            kind,
+            bind_host: bind.into(),
+            bind_port: port,
+            target_host: "db.internal".into(),
+            target_port: 5432,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bracketed_and_bare_ipv6_bind_addresses_normalize() {
+        assert_eq!(split_bind_hosts("[::1]"), vec!["::1"]);
+        assert_eq!(split_bind_hosts("::1"), vec!["::1"]);
+        assert_eq!(
+            split_bind_hosts("127.0.0.1, [::1], ::1"),
+            vec!["127.0.0.1", "::1"]
+        );
+        assert_eq!(crate::config::normalize_bind_host(" [::1] "), "::1");
+        for h in ["::1", "[::1]", "[::1] "] {
+            assert!(crate::config::is_loopback_bind_host(h), "{h}");
+        }
+        assert!(!crate::config::is_loopback_bind_host("[::]"));
+        let rule = fwd(ForwardKind::Dynamic, "[::1]", 1080);
+        let expanded = rule.expand_bind_hosts();
+        assert_eq!(expanded.len(), 1);
+        assert_eq!(expanded[0].bind_host, "::1");
+    }
+
+    #[test]
+    fn ipv6_loopback_forwards_round_trip_through_ssh_config() {
+        let mut tree = SessionTree::default();
+        tree.roots.push(SessionNode::Session {
+            id: uuid::Uuid::new_v4(),
+            name: "v6".into(),
+            overrides: SessionOverride {
+                host: Some("2001:db8::1".into()),
+                forwards: Some(vec![
+                    fwd(ForwardKind::Local, "[::1]", 8080),
+                    fwd(ForwardKind::Remote, "::1", 9000),
+                    fwd(ForwardKind::Dynamic, "127.0.0.1, [::1]", 1080),
+                ]),
+                ..Default::default()
+            },
+        });
+        let out = export_ssh_config(&tree, &ExportScope::All);
+        assert!(
+            out.text
+                .contains("LocalForward [::1]:8080 db.internal:5432"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("RemoteForward [::1]:9000"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("DynamicForward [::1]:1080"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("DynamicForward 127.0.0.1:1080"),
+            "{}",
+            out.text
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, &out.text).unwrap();
+        let bundle = SshConfigImporter.import(&path).unwrap();
+        let v6 = bundle
+            .sessions()
+            .into_iter()
+            .find(|s| s.name == "v6")
+            .unwrap()
+            .clone();
+        let forwards = v6.overrides.forwards.unwrap();
+        let binds: Vec<(ForwardKind, String, u16)> = forwards
+            .iter()
+            .map(|f| (f.kind, f.bind_host.clone(), f.bind_port))
+            .collect();
+        assert!(
+            binds.contains(&(ForwardKind::Local, "::1".into(), 8080)),
+            "{binds:?}"
+        );
+        assert!(
+            binds.contains(&(ForwardKind::Remote, "::1".into(), 9000)),
+            "{binds:?}"
+        );
+        assert!(
+            binds.contains(&(ForwardKind::Dynamic, "::1".into(), 1080)),
+            "{binds:?}"
+        );
+        assert!(
+            binds.contains(&(ForwardKind::Dynamic, "127.0.0.1".into(), 1080)),
+            "{binds:?}"
+        );
+        assert!(forwards.iter().all(|f| f.binds_loopback_only()));
+    }
+}

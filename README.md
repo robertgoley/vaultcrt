@@ -15,6 +15,7 @@ VaultCRT is a cross-platform, SecureCRT-style terminal client for Linux and Wind
 - **Quick Connect (`Alt+Q`)** and Session Manager create/edit/delete dialogs, saved atomically to `sessions.toml`.
 - **Host-key trust on first use:** a prompt for unknown or changed host keys, with Accept & Save, Accept Once and Reject.
 - **Port forwarding:** local (`-L`), remote (`-R`) and dynamic SOCKS5 (`-D`), configurable per session.
+  - Bind addresses accept IPv4 (`127.0.0.1`) and IPv6 loopback, written bare (`::1`) or bracketed (`[::1]`); brackets are stripped when parsing, and comma-separated lists (for example `127.0.0.1, [::1]`) bind each address. Both forms count as loopback for the non-loopback opt-in check. `ssh_config` export writes IPv6 binds in brackets (`DynamicForward [::1]:1080`), and a bracketed `-R` bind is sent to the server without brackets. The Forwarding Manager shows the live number of client connections served by each running rule (`Active: N`).
 - **Credentials:** a pluggable `CredentialStore` trait with an OS keychain backend, and an optional OpenBao backend planned behind the same trait.
 - **Built-in MCP test harness:** a loopback-only, token-authenticated Model Context Protocol server for UI automation and testing, compiled only with the `mcp-test` feature (excluded from default and release builds).
 
@@ -86,7 +87,7 @@ Not stored: VaultCRT does not save window size, position, or layout. `eframe` is
 ### What `sessions.toml` contains
 
 - `[default_session]` and the session tree (`roots`): folders and sessions, with `Default → folder → session` inheritance, including per-session port forwards, logon actions (hidden steps store only a `send_secret_ref` key), logging options, and credential references (`credential_ref`).
-- `[preferences]`: app-wide preferences such as middle-click tab close, close confirmation, the credential storage backend, and `osc52_clipboard_policy`.
+- `[preferences]`: app-wide preferences such as middle-click tab close, close confirmation, the credential storage backend, `osc52_clipboard_policy`, and `vault_auto_lock_minutes`.
 - `[[color_schemes]]`: custom terminal color schemes.
 - `[[highlight_sets]]`: named keyword highlight sets.
 - `[button_bar]`: Button Bar groups and buttons.
@@ -171,12 +172,25 @@ printf '%s\n' 'my-secret-value' | vaultcrt vault set <key>
 # Delete a secret key
 vaultcrt vault delete <key>
 
+# Change the master passphrase (verifies the current one, then asks for the new one twice)
+vaultcrt vault passwd
+
 # Target a specific vault file (e.g., a backup copy)
 vaultcrt vault list --vault /path/to/backup/vault.enc
 
 # Non-interactive / script usage via environment variable (passphrases are never accepted as CLI flags)
 VAULTCRT_VAULT_PASSPHRASE='...' vaultcrt vault get <key>
+
+# Non-interactive passphrase change (current passphrase + new passphrase)
+VAULTCRT_VAULT_PASSPHRASE='...' VAULTCRT_NEW_VAULT_PASSPHRASE='...' vaultcrt vault passwd
 ```
+
+`vaultcrt vault passwd` decrypts `vault.enc` with the current master passphrase, then re-encrypts every entry under the new passphrase with a fresh random Argon2id salt and a fresh random XChaCha20-Poly1305 nonce. The file is replaced atomically (`0600` on Unix), and passphrase buffers are zeroized. On a TTY the new passphrase is requested twice for confirmation; without a TTY, set `VAULTCRT_NEW_VAULT_PASSPHRASE`. If the current passphrase is wrong, the vault is left unchanged.
+
+Locking the local vault in the GUI:
+
+- **Options → Lock Vault** (shown while the local encrypted vault is unlocked), or **Lock Vault** under **Options → Global Options → General → Local Vault Locking**, locks it immediately. The in-memory master passphrase and decrypted entries are wiped, and the next use of a saved secret asks for the master passphrase again.
+- `preferences.vault_auto_lock_minutes` (Global Options → General → Local Vault Locking; default `0` = off) locks an unlocked local vault automatically after that many minutes without keyboard or mouse activity in VaultCRT. The setting has no effect when the OS keyring backend is in use.
 
 ## MCP UI testing
 

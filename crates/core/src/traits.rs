@@ -342,9 +342,18 @@ impl CredentialStore for OpenBaoCredentialStoreStub {
 /// Local encrypted credential store backed by Argon2id + XChaCha20-Poly1305 (`crate::crypto`).
 pub struct EncryptedFileCredentialStore {
     path: PathBuf,
-    passphrase: Zeroizing<String>,
     kdf_params: Option<(u32, u32, u32)>,
-    cache: RwLock<BTreeMap<String, Zeroizing<String>>>,
+    state: RwLock<VaultState>,
+}
+
+/// In-memory unlocked state. `passphrase` is `None` once the vault has been locked.
+struct VaultState {
+    passphrase: Option<Zeroizing<String>>,
+    cache: BTreeMap<String, Zeroizing<String>>,
+}
+
+fn vault_locked_error() -> CoreError {
+    CoreError::Storage("The local vault is locked. Unlock it with the master passphrase.".into())
 }
 
 impl EncryptedFileCredentialStore {
@@ -383,9 +392,11 @@ impl EncryptedFileCredentialStore {
         };
         Ok(Self {
             path,
-            passphrase,
             kdf_params,
-            cache: RwLock::new(map),
+            state: RwLock::new(VaultState {
+                passphrase: Some(passphrase),
+                cache: map,
+            }),
         })
     }
 
@@ -394,16 +405,66 @@ impl EncryptedFileCredentialStore {
         &self.path
     }
 
+    /// True when [`Self::lock`] has cleared the in-memory passphrase and decrypted entries.
+    pub fn is_locked(&self) -> bool {
+        self.state.read().passphrase.is_none()
+    }
+
+    /// Locks the vault: zeroizes and drops the in-memory master passphrase and every
+    /// decrypted entry. Later reads and writes fail until the vault is opened again
+    /// with the master passphrase. The file on disk is not modified.
+    pub fn lock(&self) {
+        let mut state = self.state.write();
+        // Dropping the `Zeroizing` passphrase and cached values wipes their buffers.
+        state.passphrase = None;
+        state.cache = BTreeMap::new();
+    }
+
+    /// Changes the master passphrase of an unlocked vault.
+    ///
+    /// Every entry is re-encrypted under `new_passphrase` with a fresh random Argon2id
+    /// salt and a fresh random XChaCha20-Poly1305 nonce, written atomically with `0600`
+    /// permissions on Unix. On failure the previous passphrase stays in effect.
+    pub fn change_passphrase(&self, new_passphrase: &str) -> CoreResult<()> {
+        let new_passphrase = Zeroizing::new(new_passphrase.to_string());
+        if new_passphrase.is_empty() {
+            return Err(CoreError::Storage(
+                "The new vault passphrase must not be empty.".into(),
+            ));
+        }
+        let mut state = self.state.write();
+        if state.passphrase.is_none() {
+            return Err(vault_locked_error());
+        }
+        self.write_blob(&state.cache, &new_passphrase)?;
+        state.passphrase = Some(new_passphrase);
+        Ok(())
+    }
+
     /// Ensures the encrypted vault file exists on disk (writing an empty encrypted map if new).
     pub fn ensure_created(&self) -> CoreResult<()> {
         if !self.path.exists() {
-            let guard = self.cache.read();
-            self.flush(&guard)?;
+            let state = self.state.read();
+            let Some(passphrase) = state.passphrase.as_ref() else {
+                return Err(vault_locked_error());
+            };
+            self.write_blob(&state.cache, passphrase)?;
         }
         Ok(())
     }
 
-    fn flush(&self, map: &BTreeMap<String, Zeroizing<String>>) -> CoreResult<()> {
+    fn flush(&self, state: &VaultState) -> CoreResult<()> {
+        let Some(passphrase) = state.passphrase.as_ref() else {
+            return Err(vault_locked_error());
+        };
+        self.write_blob(&state.cache, passphrase)
+    }
+
+    fn write_blob(
+        &self,
+        map: &BTreeMap<String, Zeroizing<String>>,
+        passphrase: &str,
+    ) -> CoreResult<()> {
         let serializable: BTreeMap<&str, &str> =
             map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let plain = Zeroizing::new(
@@ -411,8 +472,8 @@ impl EncryptedFileCredentialStore {
                 .map_err(|e| CoreError::Storage(format!("serialize vault map: {e}")))?,
         );
         let blob = match self.kdf_params {
-            Some(p) => crypto::encrypt_with(&self.passphrase, &plain, p),
-            None => crypto::encrypt(&self.passphrase, &plain),
+            Some(p) => crypto::encrypt_with(passphrase, &plain, p),
+            None => crypto::encrypt(passphrase, &plain),
         }
         .map_err(|e| CoreError::Storage(e.to_string()))?;
         let raw = serde_json::to_string_pretty(&blob)
@@ -428,23 +489,39 @@ impl CredentialStore for EncryptedFileCredentialStore {
     }
 
     fn get(&self, key: &str) -> CoreResult<Option<String>> {
-        Ok(self.cache.read().get(key).map(|v| v.as_str().to_string()))
+        let state = self.state.read();
+        if state.passphrase.is_none() {
+            return Err(vault_locked_error());
+        }
+        Ok(state.cache.get(key).map(|v| v.as_str().to_string()))
     }
 
     fn set(&self, key: &str, value: &str) -> CoreResult<()> {
-        let mut guard = self.cache.write();
-        guard.insert(key.to_string(), Zeroizing::new(value.to_string()));
-        self.flush(&guard)
+        let mut state = self.state.write();
+        if state.passphrase.is_none() {
+            return Err(vault_locked_error());
+        }
+        state
+            .cache
+            .insert(key.to_string(), Zeroizing::new(value.to_string()));
+        self.flush(&state)
     }
 
     fn delete(&self, key: &str) -> CoreResult<()> {
-        let mut guard = self.cache.write();
-        guard.remove(key);
-        self.flush(&guard)
+        let mut state = self.state.write();
+        if state.passphrase.is_none() {
+            return Err(vault_locked_error());
+        }
+        state.cache.remove(key);
+        self.flush(&state)
     }
 
     fn list_keys(&self) -> CoreResult<Vec<String>> {
-        Ok(self.cache.read().keys().cloned().collect())
+        let state = self.state.read();
+        if state.passphrase.is_none() {
+            return Err(vault_locked_error());
+        }
+        Ok(state.cache.keys().cloned().collect())
     }
 }
 
@@ -610,5 +687,92 @@ mod tests {
             bao.get("openbao://secret/data/ssh#pw"),
             Err(CoreError::UnsupportedFeature(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod vault_lifecycle_tests {
+    use super::*;
+
+    const FAST: Option<(u32, u32, u32)> = Some((1024, 1, 1));
+
+    fn blob_field(path: &Path, field: &str) -> String {
+        let raw = std::fs::read_to_string(path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        v[field].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn change_passphrase_reencrypts_with_fresh_salt_and_nonce() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("vault.enc");
+        let store =
+            EncryptedFileCredentialStore::open_with_params(&path, "old-pass", FAST).unwrap();
+        store.set("a/password", "secret-a").unwrap();
+        store.set("b/passphrase", "secret-b").unwrap();
+        let salt_before = blob_field(&path, "salt");
+        let nonce_before = blob_field(&path, "nonce");
+
+        store.change_passphrase("new-pass").unwrap();
+        assert_ne!(blob_field(&path, "salt"), salt_before, "fresh salt");
+        assert_ne!(blob_field(&path, "nonce"), nonce_before, "fresh nonce");
+        // Still usable in this process under the new passphrase.
+        assert_eq!(
+            store.get("a/password").unwrap().as_deref(),
+            Some("secret-a")
+        );
+        store.set("c/password", "secret-c").unwrap();
+
+        assert!(
+            EncryptedFileCredentialStore::open_with_params(&path, "old-pass", FAST).is_err(),
+            "old passphrase must fail after change"
+        );
+        let reopened =
+            EncryptedFileCredentialStore::open_with_params(&path, "new-pass", FAST).unwrap();
+        assert_eq!(
+            reopened.get("a/password").unwrap().as_deref(),
+            Some("secret-a")
+        );
+        assert_eq!(
+            reopened.get("b/passphrase").unwrap().as_deref(),
+            Some("secret-b")
+        );
+        assert_eq!(
+            reopened.get("c/password").unwrap().as_deref(),
+            Some("secret-c")
+        );
+        assert!(store.change_passphrase("").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn lock_clears_state_and_blocks_access_until_reopened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("vault.enc");
+        let store = EncryptedFileCredentialStore::open_with_params(&path, "master", FAST).unwrap();
+        store.set("k", "v").unwrap();
+        assert!(!store.is_locked());
+        let before = std::fs::read(&path).unwrap();
+
+        store.lock();
+        assert!(store.is_locked());
+        assert!(store.get("k").is_err());
+        assert!(store.list_keys().is_err());
+        assert!(store.set("k2", "v2").is_err());
+        assert!(store.delete("k").is_err());
+        assert!(store.change_passphrase("other").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before, "lock never writes");
+        store.lock(); // idempotent
+
+        let reopened =
+            EncryptedFileCredentialStore::open_with_params(&path, "master", FAST).unwrap();
+        assert_eq!(reopened.get("k").unwrap().as_deref(), Some("v"));
+        assert_eq!(reopened.get("k2").unwrap(), None);
     }
 }

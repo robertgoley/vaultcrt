@@ -78,7 +78,7 @@ fn parse_args() -> Result<Args> {
             "--help" | "-h" => {
                 println!(
                     "vaultcrt [--mock] [--config-dir <path>] [--mcp-listen 127.0.0.1:<port>] [--scale <factor>]\n\
-vaultcrt vault <list|get|set|delete> [--vault <path>] [--config-dir <dir>]"
+vaultcrt vault <list|get|set|delete|passwd> [--vault <path>] [--config-dir <dir>]"
                 );
                 std::process::exit(0);
             }

@@ -123,6 +123,17 @@ pub fn split_bind_hosts(bind_host: &str) -> Vec<String> {
     out
 }
 
+/// Normalizes one bind address: trims whitespace and removes surrounding IPv6
+/// brackets (`[::1]` -> `::1`). Returns an empty string for a blank input.
+pub fn normalize_bind_host(host: &str) -> String {
+    let h = host.trim();
+    h.strip_prefix('[')
+        .and_then(|p| p.strip_suffix(']'))
+        .unwrap_or(h)
+        .trim()
+        .to_string()
+}
+
 /// Returns true when `host` names only the local machine: blank (defaults to
 /// `127.0.0.1`), `localhost`, or any loopback IP (`127.0.0.0/8`, `::1`, including
 /// bracketed or IPv4-mapped forms). Wildcards (`0.0.0.0`, `::`, `*`) and any other
@@ -1054,6 +1065,10 @@ pub struct AppPreferences {
     /// How remote OSC 52 clipboard writes are handled (disabled, prompt, or allow).
     #[serde(default)]
     pub osc52_clipboard_policy: Osc52ClipboardPolicy,
+    /// Minutes of inactivity after which an unlocked local encrypted vault (`vault.enc`)
+    /// is locked automatically. `0` (default) disables auto-lock.
+    #[serde(default)]
+    pub vault_auto_lock_minutes: u32,
 }
 
 impl Default for AppPreferences {
@@ -1063,8 +1078,28 @@ impl Default for AppPreferences {
             confirm_app_close: true,
             credential_backend: CredentialBackend::Auto,
             osc52_clipboard_policy: Osc52ClipboardPolicy::Disabled,
+            vault_auto_lock_minutes: 0,
         }
     }
+}
+
+/// True when an unlocked local vault should be auto-locked: auto-lock is enabled
+/// (`auto_lock_minutes > 0`) and the vault has been idle for at least that long.
+pub fn vault_auto_lock_due(auto_lock_minutes: u32, idle: std::time::Duration) -> bool {
+    auto_lock_minutes > 0
+        && idle >= std::time::Duration::from_secs(u64::from(auto_lock_minutes) * 60)
+}
+
+/// Time remaining before an unlocked local vault is auto-locked, or `None` when
+/// auto-lock is disabled.
+pub fn vault_auto_lock_remaining(
+    auto_lock_minutes: u32,
+    idle: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if auto_lock_minutes == 0 {
+        return None;
+    }
+    Some(std::time::Duration::from_secs(u64::from(auto_lock_minutes) * 60).saturating_sub(idle))
 }
 
 /// Root persisted configuration file (`sessions.toml`).
@@ -3073,5 +3108,42 @@ mod ssh_security_option_tests {
         assert!(text.contains("strip_ansi_from_logs = false"), "{text}");
         let back: SessionTree = toml::from_str(&text).unwrap();
         assert!(!back.default_session.logging.strip_ansi_from_logs);
+    }
+}
+
+#[cfg(test)]
+mod vault_auto_lock_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn vault_auto_lock_minutes_round_trips_and_defaults_to_disabled() {
+        assert_eq!(AppPreferences::default().vault_auto_lock_minutes, 0);
+        let legacy =
+            SessionTree::from_toml_str("[preferences]\nmiddle_click_close_tab = true\n").unwrap();
+        assert_eq!(legacy.preferences.vault_auto_lock_minutes, 0);
+        let mut tree = SessionTree::default();
+        tree.preferences.vault_auto_lock_minutes = 15;
+        let text = tree.to_toml_string().unwrap();
+        assert!(text.contains("vault_auto_lock_minutes = 15"), "{text}");
+        let back = SessionTree::from_toml_str(&text).unwrap();
+        assert_eq!(back.preferences.vault_auto_lock_minutes, 15);
+    }
+
+    #[test]
+    fn vault_auto_lock_idle_expiry() {
+        assert!(!vault_auto_lock_due(0, Duration::from_secs(10 * 24 * 3600)));
+        assert!(!vault_auto_lock_due(5, Duration::from_secs(299)));
+        assert!(vault_auto_lock_due(5, Duration::from_secs(300)));
+        assert!(vault_auto_lock_due(5, Duration::from_secs(301)));
+        assert_eq!(vault_auto_lock_remaining(0, Duration::ZERO), None);
+        assert_eq!(
+            vault_auto_lock_remaining(1, Duration::from_secs(20)),
+            Some(Duration::from_secs(40))
+        );
+        assert_eq!(
+            vault_auto_lock_remaining(1, Duration::from_secs(90)),
+            Some(Duration::ZERO)
+        );
     }
 }

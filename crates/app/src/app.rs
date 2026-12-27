@@ -254,6 +254,10 @@ pub struct VaultCRTApp {
     /// Known `LogonAction.send_secret_ref` keys so removed refs are cleaned up on save/delete.
     known_logon_refs: BTreeSet<String>,
     vault_unlock: VaultUnlockState,
+    /// Handle to the unlocked local encrypted vault, so it can be locked explicitly.
+    local_vault: Option<Arc<EncryptedFileCredentialStore>>,
+    /// Last keyboard/mouse activity (or vault unlock), used for idle auto-lock.
+    vault_last_activity: std::time::Instant,
     session_manager: SessionManagerState,
     command_window: CommandWindowState,
     quick_connect: QuickConnectState,
@@ -424,6 +428,8 @@ impl VaultCRTApp {
             active_credential_pref,
             known_logon_refs,
             vault_unlock: VaultUnlockState::default(),
+            local_vault: None,
+            vault_last_activity: std::time::Instant::now(),
             session_manager: SessionManagerState::default(),
             command_window: CommandWindowState::new(),
             quick_connect: QuickConnectState::default(),
@@ -774,6 +780,66 @@ impl VaultCRTApp {
         }
     }
 
+    /// True when the local encrypted vault (`vault.enc`) is currently unlocked in memory.
+    fn local_vault_unlocked(&self) -> bool {
+        self.local_vault
+            .as_ref()
+            .is_some_and(|vault| !vault.is_locked())
+    }
+
+    /// Locks the local encrypted vault now: wipes its in-memory passphrase and decrypted
+    /// entries, and drops it from the credential store so later secret use prompts again.
+    fn lock_local_vault(&mut self, notice: &str) {
+        let Some(vault) = self.local_vault.take() else {
+            return;
+        };
+        vault.lock();
+        self.credentials = Arc::new(MemoryCredentialStore::new());
+        self.vault_locked = true;
+        self.vault_unlock.clear_secrets();
+        self.status_notice = Some(notice.to_string());
+    }
+
+    /// Tracks user activity and auto-locks an idle unlocked local vault.
+    fn poll_vault_auto_lock(&mut self, ctx: &egui::Context) {
+        if !self.local_vault_unlocked() {
+            return;
+        }
+        let active = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key { .. }
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::PointerMoved(_)
+                        | egui::Event::MouseWheel { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Touch { .. }
+                        | egui::Event::Ime(_)
+                )
+            })
+        });
+        let now = std::time::Instant::now();
+        if active {
+            self.vault_last_activity = now;
+        }
+        let minutes = self.tree.preferences.vault_auto_lock_minutes;
+        let idle = now.saturating_duration_since(self.vault_last_activity);
+        if vaultcrt_core::config::vault_auto_lock_due(minutes, idle) {
+            self.lock_local_vault(&format!(
+                "Locked the local encrypted vault after {minutes} minute(s) of inactivity"
+            ));
+            ctx.request_repaint();
+        } else if let Some(remaining) =
+            vaultcrt_core::config::vault_auto_lock_remaining(minutes, idle)
+        {
+            ctx.request_repaint_after(remaining + std::time::Duration::from_millis(250));
+        }
+    }
+
     fn open_vault_unlock_modal(&mut self, pending: Option<PendingVaultAction>) {
         let vault_path = default_vault_path(&self.config_dir);
         self.vault_unlock.clear_secrets();
@@ -788,6 +854,9 @@ impl VaultCRTApp {
             return;
         }
         self.active_credential_pref = pref;
+        if let Some(vault) = self.local_vault.take() {
+            vault.lock();
+        }
         match pref {
             CredentialBackend::LocalVault => {
                 self.credentials = Arc::new(MemoryCredentialStore::new());
@@ -1408,6 +1477,8 @@ impl VaultCRTApp {
                     running,
                 } => {
                     let info = running.bound_summary();
+                    self.forwarding_manager
+                        .set_active_counter(forward_id, running.active_counter());
                     self.running_forwards.insert(forward_id, running);
                     self.forwarding_manager
                         .set_state(forward_id, ForwardState::Running(info.clone()));
@@ -1601,6 +1672,7 @@ impl VaultCRTApp {
         if self.options_dialog.open {
             use crate::options_dialog::OptionsOutcome;
             let fonts = self.font_manager.discovered_fonts().to_vec();
+            self.options_dialog.vault_unlocked = self.local_vault_unlocked();
             match crate::options_dialog::show_options_dialog(
                 ctx,
                 &mut self.options_dialog,
@@ -1616,6 +1688,11 @@ impl VaultCRTApp {
                 }
                 OptionsOutcome::Reverted | OptionsOutcome::None => {}
             }
+        }
+        if self.options_dialog.lock_vault_requested {
+            self.options_dialog.lock_vault_requested = false;
+            self.lock_local_vault("Locked the local encrypted vault");
+            self.options_dialog.vault_unlocked = false;
         }
         if self.import_dialog.open
             && let crate::import_dialog::ImportOutcome::Imported(msg) =
@@ -1734,7 +1811,10 @@ impl VaultCRTApp {
                         self.vault_unlock.error = Some(format!("Could not create vault: {e}"));
                         return;
                     }
-                    self.credentials = Arc::new(store);
+                    let store = Arc::new(store);
+                    self.credentials = store.clone();
+                    self.local_vault = Some(store);
+                    self.vault_last_activity = std::time::Instant::now();
                     self.vault_locked = false;
                     let pending = self.vault_unlock.pending.take();
                     self.vault_unlock.clear_secrets();
@@ -2830,6 +2910,12 @@ impl VaultCRTApp {
                         ui.close();
                     }
                     ui.separator();
+                    if self.local_vault_unlocked()
+                        && ui.button("Lock Vault").clicked()
+                    {
+                        self.lock_local_vault("Locked the local encrypted vault");
+                        ui.close();
+                    }
                     if ui.button("Global Options...").clicked() {
                         self.options_dialog.open_section(
                             &self.tree,
@@ -3442,6 +3528,7 @@ impl eframe::App for VaultCRTApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events();
+        self.poll_vault_auto_lock(ui.ctx());
         self.poll_osc52_clipboard(ui.ctx());
         let mut button_event: Option<ButtonBarEvent> = None;
 
@@ -3451,6 +3538,11 @@ impl eframe::App for VaultCRTApp {
         self.show_status_bar(ui);
 
         if self.show_forwarding_manager {
+            if self.forwarding_manager.has_running() {
+                // Keep live "Active: N" connection counts fresh.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(500));
+            }
             egui::Panel::bottom("forwarding_manager")
                 .default_size(150.0)
                 .resizable(true)

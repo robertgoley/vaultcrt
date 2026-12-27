@@ -8,6 +8,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -134,6 +135,46 @@ pub fn check_bind_allowed(rule: &PortForward, bind_host: &str) -> Result<()> {
     )
 }
 
+/// Live count of client connections currently served by one active forwarding rule.
+///
+/// Cheap to clone and share between the listener tasks and the UI.
+#[derive(Clone, Debug, Default)]
+pub struct ActiveConnCounter {
+    count: Arc<AtomicUsize>,
+}
+
+impl ActiveConnCounter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current number of active connections.
+    pub fn get(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// Records a new active connection; the count drops again when the returned guard
+    /// is dropped (normal end, error, cancellation, or panic unwind).
+    pub fn acquire(&self) -> ActiveConnGuard {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        ActiveConnGuard {
+            count: self.count.clone(),
+        }
+    }
+}
+
+/// RAII guard that decrements its [`ActiveConnCounter`] when dropped.
+#[derive(Debug)]
+pub struct ActiveConnGuard {
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Active port-forward handle; dropping or cancelling stops the listener(s).
 ///
 /// One rule may list several bind addresses (comma-separated, like repeating an
@@ -145,11 +186,22 @@ pub struct ActiveForward {
     /// Every bound address, one per bind address of the rule.
     pub bound_addrs: Vec<SocketAddr>,
     cancel: CancellationToken,
+    active_conns: ActiveConnCounter,
 }
 
 impl ActiveForward {
     pub fn stop(&self) {
         self.cancel.cancel();
+    }
+
+    /// Live number of client connections currently served by this forward.
+    pub fn active_connections(&self) -> usize {
+        self.active_conns.get()
+    }
+
+    /// Shared live connection counter for this forward.
+    pub fn active_counter(&self) -> ActiveConnCounter {
+        self.active_conns.clone()
     }
 
     /// Human-readable list of bound addresses, e.g. `127.0.0.1:1080, [::1]:1080`.
@@ -223,6 +275,7 @@ where
     }
     let bound_addr = bound_addrs[0];
     let cancel = CancellationToken::new();
+    let active_conns = ActiveConnCounter::new();
 
     for listener in listeners {
         let child_cancel = cancel.clone();
@@ -230,6 +283,7 @@ where
         let auth_listener = socks_auth.clone();
         let opener = open_tunnel.clone();
         let permits = Arc::new(Semaphore::new(limits.max_concurrent_conns.max(1)));
+        let counter = active_conns.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -249,7 +303,9 @@ where
                         let opener = opener.clone();
                         let rule_conn = rule_clone.clone();
                         let auth_conn = auth_listener.clone();
+                        let conn_guard = counter.acquire();
                         tokio::spawn(async move {
+                            let _conn_guard = conn_guard;
                             let _permit: OwnedSemaphorePermit = permit;
                             serve_forward_conn(inbound, &rule_conn, opener, limits, auth_conn)
                                 .await;
@@ -265,6 +321,7 @@ where
         bound_addr,
         bound_addrs,
         cancel,
+        active_conns,
     })
 }
 
@@ -717,6 +774,7 @@ mod tests {
             bind_host: bind.into(),
             target_host: host.into(),
             target_port: port,
+            active_conns: Default::default(),
         };
         let mut map: HashMap<u16, Vec<RemoteTarget>> = HashMap::new();
         map.insert(9000, vec![t("127.0.0.1", "a", 1), t("192.168.1.5", "b", 2)]);
@@ -899,5 +957,89 @@ mod socks5_auth_tests {
             .err()
             .expect("must fail closed");
         assert!(format!("{err:#}").contains("refusing to start"));
+    }
+}
+
+#[cfg(test)]
+mod active_counter_and_ipv6_tests {
+    use super::*;
+
+    #[test]
+    fn active_connection_counter_raii_increments_and_decrements() {
+        let counter = ActiveConnCounter::new();
+        assert_eq!(counter.get(), 0);
+        let a = counter.acquire();
+        let b = counter.clone().acquire();
+        assert_eq!(counter.get(), 2);
+        drop(a);
+        assert_eq!(counter.get(), 1);
+        // A panic inside a connection task must still release the count.
+        let c = counter.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = c.acquire();
+            assert_eq!(c.get(), 2);
+            panic!("connection task failed");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(counter.get(), 1);
+        drop(b);
+        assert_eq!(counter.get(), 0);
+    }
+
+    fn socks_rule(bind: &str) -> PortForward {
+        PortForward {
+            kind: ForwardKind::Dynamic,
+            bind_host: bind.into(),
+            bind_port: 0,
+            ..Default::default()
+        }
+    }
+
+    fn opener() -> Arc<
+        impl Fn(String, u16) -> std::future::Ready<Result<tokio::io::DuplexStream>> + Send + Sync,
+    > {
+        Arc::new(|_h: String, _p: u16| std::future::ready(Ok(tokio::io::duplex(64).0)))
+    }
+
+    async fn wait_for(counter: &ActiveConnCounter, want: usize) {
+        for _ in 0..100 {
+            if counter.get() == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(counter.get(), want);
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_binds_bracketed_or_bare_and_counts_connections() {
+        if std::net::TcpListener::bind(("::1", 0)).is_err() {
+            eprintln!("skipping: IPv6 loopback unavailable");
+            return;
+        }
+        for bind in ["::1", "[::1]", "127.0.0.1, [::1]"] {
+            let active = start_local_or_socks(socks_rule(bind), opener())
+                .await
+                .unwrap_or_else(|e| panic!("bind {bind}: {e:#}"));
+            assert!(
+                active.bound_addrs.iter().all(|a| a.ip().is_loopback()),
+                "{bind}: {:?}",
+                active.bound_addrs
+            );
+            assert!(
+                active.bound_addrs.iter().any(|a| a.is_ipv6()),
+                "{bind} should bind IPv6 loopback"
+            );
+            let v6 = *active.bound_addrs.iter().find(|a| a.is_ipv6()).unwrap();
+            assert!(active.bound_summary().contains("[::1]:"));
+            assert_eq!(active.active_connections(), 0);
+            let c1 = TcpStream::connect(v6).await.unwrap();
+            let c2 = TcpStream::connect(v6).await.unwrap();
+            wait_for(&active.active_counter(), 2).await;
+            drop(c1);
+            drop(c2);
+            wait_for(&active.active_counter(), 0).await;
+            active.stop();
+        }
     }
 }
