@@ -2544,6 +2544,97 @@ mod security_tests {
         };
         assert!(custom_algorithms(false, &legacy).is_err());
         assert!(custom_algorithms(true, &legacy).is_ok());
+        let bad_pubkey = vaultcrt_core::shorthand::SshAlgorithms {
+            pubkey: "not-a-real-alg".into(),
+            ..Default::default()
+        };
+        assert!(custom_algorithms(false, &bad_pubkey).is_err());
+        let legacy_pubkey = vaultcrt_core::shorthand::SshAlgorithms {
+            pubkey: "+ssh-rsa".into(),
+            ..Default::default()
+        };
+        assert!(custom_algorithms(false, &legacy_pubkey).is_err());
+        assert!(custom_algorithms(true, &legacy_pubkey).is_ok());
+    }
+
+    #[test]
+    fn pubkey_plan_filters_orders_and_gates_legacy() {
+        use russh::keys::HashAlg;
+        use russh::keys::ssh_key::Algorithm as A;
+
+        let rsa = A::Rsa { hash: None };
+        let ed = A::Ed25519;
+
+        // Empty list keeps default behavior (None).
+        assert_eq!(pubkey_plan("", false, &rsa, false).unwrap(), None);
+        assert_eq!(pubkey_plan("   ", true, &ed, true).unwrap(), None);
+
+        // RSA orders hashes according to the configured list.
+        let plan = pubkey_plan("rsa-sha2-256,rsa-sha2-512", false, &rsa, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                PubkeySig {
+                    name: "rsa-sha2-256",
+                    hash: Some(HashAlg::Sha256),
+                },
+                PubkeySig {
+                    name: "rsa-sha2-512",
+                    hash: Some(HashAlg::Sha512),
+                },
+            ]
+        );
+
+        // Legacy ssh-rsa requires allow_legacy = true.
+        assert!(pubkey_plan("+ssh-rsa", false, &rsa, false).is_err());
+        let legacy_plan = pubkey_plan("rsa-sha2-256,ssh-rsa", true, &rsa, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            legacy_plan,
+            vec![
+                PubkeySig {
+                    name: "rsa-sha2-256",
+                    hash: Some(HashAlg::Sha256),
+                },
+                PubkeySig {
+                    name: "ssh-rsa",
+                    hash: None,
+                },
+            ]
+        );
+
+        // Key with no matching algorithm produces an empty plan (skip).
+        let skip = pubkey_plan("rsa-sha2-256", false, &ed, false)
+            .unwrap()
+            .unwrap();
+        assert!(skip.is_empty());
+
+        // Certificate variants are matched separately from plain keys.
+        let cert_only = pubkey_plan("ssh-ed25519-cert-v01@openssh.com", false, &ed, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cert_only,
+            vec![PubkeySig {
+                name: "ssh-ed25519-cert-v01@openssh.com",
+                hash: None,
+            }]
+        );
+        assert!(
+            pubkey_plan("ssh-ed25519-cert-v01@openssh.com", false, &ed, false)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            pubkey_plan("ssh-ed25519", false, &ed, true)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

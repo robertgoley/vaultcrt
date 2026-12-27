@@ -506,6 +506,68 @@ fn algorithm_lists() {
     let all = format!("-{}", k.modern().join(","));
     assert!(k.resolve(&all, false).is_err());
     assert!(AlgKind::Kex.resolve("ext-info-c", true).is_err());
+
+    // Public-key signature algorithms (PubkeyAcceptedAlgorithms).
+    let pk = AlgKind::Pubkey;
+    assert_eq!(pk.resolve("", false).unwrap(), pk.modern());
+    assert!(pk.resolve("", true).unwrap().contains(&"ssh-rsa"));
+    assert!(
+        pk.resolve("", true)
+            .unwrap()
+            .contains(&"ssh-rsa-cert-v01@openssh.com")
+    );
+    assert_eq!(
+        pk.resolve("rsa-sha2-256,ssh-ed25519", false).unwrap(),
+        ["rsa-sha2-256", "ssh-ed25519"]
+    );
+    assert_eq!(
+        pk.resolve("^rsa-sha2-256", false).unwrap()[0],
+        "rsa-sha2-256"
+    );
+    assert!(
+        !pk.resolve("-rsa-sha2-512", false)
+            .unwrap()
+            .contains(&"rsa-sha2-512")
+    );
+    assert!(pk.resolve("+ssh-rsa", false).is_err());
+    assert!(pk.resolve("+ssh-rsa-cert-v01@openssh.com", false).is_err());
+    assert!(pk.resolve("+ssh-rsa", true).unwrap().contains(&"ssh-rsa"));
+    assert!(
+        pk.resolve("+ssh-rsa-cert-v01@openssh.com", true)
+            .unwrap()
+            .contains(&"ssh-rsa-cert-v01@openssh.com")
+    );
+    let only_pubkey = SshAlgorithms {
+        pubkey: "ssh-ed25519".into(),
+        ..Default::default()
+    };
+    assert!(!only_pubkey.is_empty());
+    assert!(only_pubkey.validate(false).is_ok());
+
+    // Pasted ssh command -o PubkeyAcceptedAlgorithms / PubkeyAcceptedKeyTypes.
+    let tree = empty_tree();
+    let cmd = parse_ssh_command(
+        "ssh -o PubkeyAcceptedAlgorithms=rsa-sha2-256,ssh-ed25519 alice@h",
+        &tree,
+    )
+    .unwrap();
+    assert_eq!(
+        cmd.overrides.ssh_algorithms.as_ref().unwrap().pubkey,
+        "rsa-sha2-256,ssh-ed25519"
+    );
+    let alias_cmd = parse_ssh_command(
+        "ssh -o PubkeyAcceptedKeyTypes=ssh-ed25519 -o PubkeyAcceptedAlgorithms=rsa-sha2-512 alice@h",
+        &tree,
+    )
+    .unwrap();
+    assert_eq!(
+        alias_cmd.overrides.ssh_algorithms.as_ref().unwrap().pubkey,
+        "ssh-ed25519"
+    );
+    // Legacy algorithms are rejected in pasted ssh commands just like the other -o lists.
+    let legacy_cmd =
+        parse_ssh_command("ssh -o PubkeyAcceptedAlgorithms=+ssh-rsa alice@h", &tree).unwrap();
+    assert!(legacy_cmd.overrides.ssh_algorithms.is_none());
 }
 
 #[test]

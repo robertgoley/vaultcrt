@@ -2479,3 +2479,88 @@ async fn environment_is_sent_before_the_shell_and_custom_algorithms_connect() {
     params.ssh_algorithms.ciphers = "aes128-cbc".into();
     assert!(SshClient::connect(&params).await.is_err());
 }
+
+#[tokio::test]
+async fn pubkey_accepted_algorithms_filters_publickey_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = [7u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let client_key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    let key_path = dir.path().join("id_ed25519");
+    std::fs::write(
+        &key_path,
+        client_key
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Reuse start_kbd_server with a minimal key-only server: start_kbd_server accepts any
+    // public key in KeyPartialThenOtp (returning partial_success) — instead start a tiny
+    // dedicated Ed25519 publickey server so we verify full authentication success and skip.
+    struct PubkeyOnlyHandler;
+    impl server::Handler for PubkeyOnlyHandler {
+        type Error = anyhow::Error;
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            _key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            if user == TEST_USER {
+                Ok(Auth::Accept)
+            } else {
+                Ok(Auth::reject())
+            }
+        }
+    }
+    struct PubkeyOnlyServer;
+    impl server::Server for PubkeyOnlyServer {
+        type Handler = PubkeyOnlyHandler;
+        fn new_client(&mut self, _: Option<SocketAddr>) -> Self::Handler {
+            PubkeyOnlyHandler
+        }
+    }
+    let mut hseed = [8u8; 32];
+    getrandom::fill(&mut hseed).unwrap();
+    let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&hseed));
+    let mut cfg = server::Config::default();
+    cfg.keys.push(host_key);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = Arc::new(cfg);
+    let srv = tokio::spawn(async move {
+        let mut s = PubkeyOnlyServer;
+        let _ = s.run_on_socket(cfg, &listener).await;
+    });
+
+    let kh = dir.path().join("known_hosts");
+    let mut params = base_params(addr, kh, None);
+    params.auth = SshAuth::KeyFile {
+        path: key_path,
+        passphrase: None,
+        certificate: None,
+    };
+
+    // Allowing ssh-ed25519 succeeds.
+    params.ssh_algorithms.pubkey = "ssh-ed25519".into();
+    let c = SshClient::connect(&params)
+        .await
+        .expect("ssh-ed25519 allowed should authenticate");
+    let _ = c.disconnect().await;
+
+    // Restricting to rsa-sha2-256 skips the Ed25519 key and fails publickey auth.
+    params.ssh_algorithms.pubkey = "rsa-sha2-256".into();
+    assert!(
+        SshClient::connect(&params).await.is_err(),
+        "Ed25519 key should be skipped when PubkeyAcceptedAlgorithms only allows rsa-sha2-256"
+    );
+
+    // Empty list keeps default behavior and succeeds.
+    params.ssh_algorithms.pubkey.clear();
+    let c = SshClient::connect(&params)
+        .await
+        .expect("empty pubkey list should keep default behavior");
+    let _ = c.disconnect().await;
+
+    srv.abort();
+}

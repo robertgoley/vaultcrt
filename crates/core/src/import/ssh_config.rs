@@ -1071,6 +1071,79 @@ Host *
     }
 
     #[test]
+    fn imports_pubkey_accepted_algorithms_and_alias_with_legacy_handling() {
+        let b = import_text(concat!(
+            "Host modern
+",
+            " PubkeyAcceptedAlgorithms rsa-sha2-256,ssh-ed25519,bogus-alg
+",
+            "Host legacy
+",
+            " PubkeyAcceptedAlgorithms +ssh-rsa
+",
+            "Host alias-first
+",
+            " PubkeyAcceptedKeyTypes ssh-ed25519
+",
+            " PubkeyAcceptedAlgorithms rsa-sha2-512
+",
+            "Host canonical-first
+",
+            " PubkeyAcceptedAlgorithms rsa-sha2-512
+",
+            " PubkeyAcceptedKeyTypes ssh-ed25519
+",
+            "Host wild
+",
+            " PubkeyAcceptedAlgorithms rsa-sha2-*,ssh-rsa-cert-*
+",
+        ));
+        let m = find(&b, "modern");
+        assert_eq!(
+            m.overrides.ssh_algorithms.as_ref().unwrap().pubkey,
+            "rsa-sha2-256,ssh-ed25519"
+        );
+        assert_eq!(m.overrides.allow_legacy_ssh_algorithms, None);
+        assert!(m.warnings.iter().any(|w| w.contains("bogus-alg")));
+
+        let l = find(&b, "legacy");
+        let l_pk = &l.overrides.ssh_algorithms.as_ref().unwrap().pubkey;
+        assert!(l_pk.ends_with(",ssh-rsa"), "{l_pk}");
+        assert_eq!(l.overrides.allow_legacy_ssh_algorithms, Some(true));
+        assert!(
+            l.warnings
+                .iter()
+                .any(|w| w.contains("legacy algorithm(s) kept") && w.contains("ssh-rsa"))
+        );
+
+        assert_eq!(
+            find(&b, "alias-first")
+                .overrides
+                .ssh_algorithms
+                .as_ref()
+                .unwrap()
+                .pubkey,
+            "ssh-ed25519"
+        );
+        assert_eq!(
+            find(&b, "canonical-first")
+                .overrides
+                .ssh_algorithms
+                .as_ref()
+                .unwrap()
+                .pubkey,
+            "rsa-sha2-512"
+        );
+
+        let w = find(&b, "wild");
+        assert_eq!(
+            w.overrides.ssh_algorithms.as_ref().unwrap().pubkey,
+            "rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256,ssh-rsa-cert-v01@openssh.com"
+        );
+        assert_eq!(w.overrides.allow_legacy_ssh_algorithms, Some(true));
+    }
+
+    #[test]
     fn imports_setenv_and_sendenv() {
         let b = import_text(
             "Host a\n SetEnv LANG=C.UTF-8 \"GREETING=hello there\" DB_PASSWORD=hunter2\n SetEnv IGNORED=1\n SendEnv LC_*\n",
