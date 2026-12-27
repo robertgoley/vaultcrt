@@ -37,6 +37,14 @@ pub enum SessionManagerAction {
     ExportFolder(Uuid),
     /// Open Export Profiles pre-scoped to one session (Session context menu).
     ExportSession(Uuid),
+    /// Create a session from a pasted ssh command line.
+    NewFromSshCommand {
+        parent: Option<Uuid>,
+    },
+    /// Apply a preset to a session or folder.
+    ApplyPreset(Uuid),
+    /// Create many sessions in a folder from a host list.
+    BulkCreate(Uuid),
 }
 
 #[derive(Default)]
@@ -227,6 +235,19 @@ impl SessionManagerState {
                         action = Some(SessionManagerAction::NewSession { parent: Some(*id) });
                         ui.close();
                     }
+                    if ui.button("New session from ssh command...").clicked() {
+                        action =
+                            Some(SessionManagerAction::NewFromSshCommand { parent: Some(*id) });
+                        ui.close();
+                    }
+                    if ui.button("New sessions from list...").clicked() {
+                        action = Some(SessionManagerAction::BulkCreate(*id));
+                        ui.close();
+                    }
+                    if ui.button("Apply preset...").clicked() {
+                        action = Some(SessionManagerAction::ApplyPreset(*id));
+                        ui.close();
+                    }
                     if ui.button("New Subfolder...").clicked() {
                         action = Some(SessionManagerAction::NewFolder { parent: Some(*id) });
                         ui.close();
@@ -296,6 +317,16 @@ impl SessionManagerState {
                         action = Some(SessionManagerAction::Edit(*id));
                         ui.close();
                     }
+                    if ui.button("Apply preset...").clicked() {
+                        action = Some(SessionManagerAction::ApplyPreset(*id));
+                        ui.close();
+                    }
+                    if ui.button("New session from ssh command...").clicked() {
+                        action = Some(SessionManagerAction::NewFromSshCommand {
+                            parent: tree.parent_of(*id).flatten(),
+                        });
+                        ui.close();
+                    }
                     if ui.button("Duplicate").clicked() {
                         action = Some(SessionManagerAction::Duplicate(*id));
                         ui.close();
@@ -357,6 +388,10 @@ fn show_root_context_menu(
 ) {
     if ui.button("New Session...").clicked() {
         *action = Some(SessionManagerAction::NewSession { parent: None });
+        ui.close();
+    }
+    if ui.button("New session from ssh command...").clicked() {
+        *action = Some(SessionManagerAction::NewFromSshCommand { parent: None });
         ui.close();
     }
     if ui.button("New Folder...").clicked() {
@@ -474,14 +509,18 @@ mod export_context_menu_tests {
 
         /// Right-clicks the row with this label, then left-clicks the Export menu item.
         fn export_via_context_menu(&mut self, target: &str) -> Option<SessionManagerAction> {
+            self.menu_item(target, "Export...")
+        }
+
+        fn menu_item(&mut self, target: &str, label: &str) -> Option<SessionManagerAction> {
             let pos = self
                 .pos_of(target)
                 .unwrap_or_else(|| panic!("missing {target}: {:?}", self.last));
             self.click(pos, egui::PointerButton::Secondary);
             self.frame(vec![]);
             let item = self
-                .pos_of("Export...")
-                .unwrap_or_else(|| panic!("no Export item: {:?}", self.last));
+                .pos_of(label)
+                .unwrap_or_else(|| panic!("no {label} item: {:?}", self.last));
             let a = self.click(item, egui::PointerButton::Primary);
             self.frame(vec![]);
             a
@@ -514,6 +553,41 @@ mod export_context_menu_tests {
             h.frame(vec![]);
         }
         (h, folder, session)
+    }
+
+    #[test]
+    fn shorthand_context_menu_items() {
+        let (mut h, folder, session) = harness();
+        let f = h.label_containing("Lab");
+        let s = h.label_containing("inside");
+        assert_eq!(
+            h.menu_item("Sessions", "New session from ssh command..."),
+            Some(SessionManagerAction::NewFromSshCommand { parent: None })
+        );
+        assert_eq!(
+            h.menu_item(&f, "New session from ssh command..."),
+            Some(SessionManagerAction::NewFromSshCommand {
+                parent: Some(folder)
+            })
+        );
+        assert_eq!(
+            h.menu_item(&f, "New sessions from list..."),
+            Some(SessionManagerAction::BulkCreate(folder))
+        );
+        assert_eq!(
+            h.menu_item(&f, "Apply preset..."),
+            Some(SessionManagerAction::ApplyPreset(folder))
+        );
+        assert_eq!(
+            h.menu_item(&s, "Apply preset..."),
+            Some(SessionManagerAction::ApplyPreset(session))
+        );
+        assert_eq!(
+            h.menu_item(&s, "New session from ssh command..."),
+            Some(SessionManagerAction::NewFromSshCommand {
+                parent: Some(folder)
+            })
+        );
     }
 
     #[test]

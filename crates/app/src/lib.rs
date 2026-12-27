@@ -22,6 +22,7 @@ pub mod scale;
 pub mod session_dialogs;
 pub mod session_manager;
 pub mod sftp_panel;
+pub mod shorthand_ui;
 pub mod terminal_widget;
 pub mod vault_change;
 pub mod vault_cli;

@@ -65,6 +65,13 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 
 ## In Progress
 
+- **alpha.14 shorthand configuration UI (items 1–11)**: implemented, not tagged. Details and locations are in `docs/profile-definition.md` §6.
+  - **Code**: parsers in `crates/core/src/shorthand.rs`, widgets in `crates/app/src/shorthand_ui.rs`, wired into `session_dialogs.rs`, `quick_connect.rs`, `session_manager.rs`, `forwarding_manager.rs` and the File menu in `app.rs`.
+  - **Items**: one-line target, forward shorthand, jump chain, paste an ssh command, presets, bulk create from a host list, logon-action one-liner, environment shorthand, algorithm preset selector, log template builder, effective-value viewer.
+  - **New fields**: `environment.set` (sent with SSH `env` requests by `SshClient::open_shell_with_env`) and `ssh_algorithms` (applied by `custom_algorithms` in `crates/net/src/ssh/session.rs`). The algorithm catalog in core is checked against russh by a unit test.
+  - **Security**: shorthands reject control characters and directive injection, never accept secrets, never set `allow_non_loopback`, keep `-A` behind an explicit opt-in, and keep legacy algorithms off by default.
+  - **Follow-ups**: map `environment` and `ssh_algorithms` in the importers and exporter; `SendEnv` and `PubkeyAcceptedAlgorithms` are not modeled.
+
 - **alpha.14 mouse copy & paste**: implemented, not tagged.
   - **Behavior**: finishing a mouse selection fills PRIMARY (X11/Wayland cut buffer; an in-memory buffer on Windows) and, by default, CLIPBOARD. Copy fills PRIMARY and CLIPBOARD. Middle-click pastes per `preferences.middle_click_paste` (default `primary`). `preferences.copy_selection_to_clipboard` (default `true`) can be turned off so selections only fill PRIMARY. Shift-click extends a selection; Shift bypasses remote mouse tracking. Edit and right-click menus have Copy, Paste and Paste Selection.
   - **Keymap**: `copy` (Ctrl+Shift+C), `copy_alternate` (Ctrl+Insert), `paste` (Ctrl+Shift+V) and `paste_primary` (Shift+Insert; PRIMARY on Linux, CLIPBOARD on Windows) are dispatched by the keymap. egui 0.38 only turns plain Ctrl+C/Ctrl+V into clipboard events, so the default Ctrl+Shift+C/V bindings previously did nothing.
@@ -81,7 +88,7 @@ Every contributor and coding agent must adhere to these locked-in constraints:
     - Known limits: on Wayland compositors without data-control, Shift+Insert and the Paste Selection menu may only see VaultCRT's own selection; middle-click still reads the system PRIMARY. The OS clipboard itself cannot be wiped by VaultCRT.
 
 
-- **Profile definition reference**: [`docs/profile-definition.md`](docs/profile-definition.md) documents the current `sessions.toml` session schema (every field, type, default, inheritance, and SecureCRT / ssh_config import and export mapping), lists imported concepts with no native field, recommends schema additions, and proposes shorthand configuration UI candidates pending Robert's choice. Companion format specs: `docs/securecrt-import-definition.md` and `docs/ssh_config-import-definition.md`.
+- **Profile definition reference**: [`docs/profile-definition.md`](docs/profile-definition.md) documents the current `sessions.toml` session schema (every field, type, default, inheritance, and SecureCRT / ssh_config import and export mapping), lists imported concepts with no native field, recommends schema additions, and documents the implemented shorthand configuration UI. Companion format specs: `docs/securecrt-import-definition.md` and `docs/ssh_config-import-definition.md`.
 
 - **alpha.13 improvements, wave 1 (items 1, 2, 3, 4, 9)**: implemented, not tagged.
   - **Keyboard-interactive login**: server name, instructions and prompts shown in a hop-labeled dialog; non-echo prompts masked; responses zeroized and never logged; at most 10 rounds; Cancel aborts. Falls back to keyboard-interactive when password/agent/none auth fails and the server offers it, and after partial success (for example key accepted, then keyboard-interactive required). A single hidden password prompt is answered once with the already-entered password. Applies to the destination and each jump hop in connection order. The Keyboard-Interactive auth method goes straight to the server prompts.

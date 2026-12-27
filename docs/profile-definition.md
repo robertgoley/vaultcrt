@@ -1,8 +1,8 @@
 # VaultCRT Profile Definition
 
-**Purpose.** This is the living reference for VaultCRT's native session/profile model: what `sessions.toml` stores today, how `Default` and folder inheritance resolve it, and how the SecureCRT and OpenSSH `ssh_config` importers and the `ssh_config` exporter map onto it. It then lists the imported concepts that have no native field yet, recommends schema additions, and proposes shorthand configuration UI elements.
+**Purpose.** This is the living reference for VaultCRT's native session/profile model: what `sessions.toml` stores today, how `Default` and folder inheritance resolve it, and how the SecureCRT and OpenSSH `ssh_config` importers and the `ssh_config` exporter map onto it. It then lists the imported concepts that have no native field yet, recommends schema additions, and describes the shorthand configuration UI elements.
 
-**Status.** Descriptive for the current schema as of `main` at `e8906db` (the alpha.13 feature set, not yet tagged). Everything under [Recommended schema additions](#5-recommended-schema-additions) and [Shorthand configuration UI](#6-shorthand-configuration-ui-proposed-pending-roberts-choice) is a proposal, not implemented.
+**Status.** Descriptive for the current schema on `main` (alpha.14 feature set). The [Shorthand configuration UI](#6-shorthand-configuration-ui-implemented) is implemented. The [recommended schema additions](#5-gaps-and-recommended-schema-additions) are proposals except `environment` and `ssh_algorithms`, which are implemented.
 
 **See also.** [securecrt-import-definition.md](securecrt-import-definition.md) and [ssh_config-import-definition.md](ssh_config-import-definition.md), the format specs for the two importers (backlog #7).
 
@@ -17,6 +17,7 @@
 | 2026-12-27 | 0.1.2 | Added the mouse and clipboard preferences (`middle_click_paste`, `copy_selection_to_clipboard`, `clipboard_max_mib`). |
 | 2026-12-27 | 0.1.3 | Added the `paste_control_chars` preference. |
 | 2026-12-27 | 0.1.4 | `copy_selection_to_clipboard` now defaults to `true`. |
+| 2026-12-27 | 0.2 | Implemented all 11 shorthand UI elements and recorded their locations. Added the `environment` and `ssh_algorithms` fields. |
 
 ## Contents
 
@@ -25,7 +26,7 @@
 3. [Current session fields](#3-current-session-fields)
 4. [Other top-level tables](#4-other-top-level-tables)
 5. [Gaps and recommended schema additions](#5-gaps-and-recommended-schema-additions)
-6. [Shorthand configuration UI (Proposed, pending Robert's choice)](#6-shorthand-configuration-ui-proposed-pending-roberts-choice)
+6. [Shorthand configuration UI (implemented)](#6-shorthand-configuration-ui-implemented)
 7. [Compatibility and secret rules](#7-compatibility-and-secret-rules)
 8. [Open questions](#8-open-questions)
 
@@ -214,6 +215,20 @@ Import/export mapping (the SecureCRT forward parser has suspected layout bugs; s
 | `timeout_ms` | u64 | 10 000 | 0 = no timeout |
 | `enabled` | bool | `true` | |
 
+### 3.9 Environment and custom algorithms
+
+Both are optional tables, omitted from `sessions.toml` when empty, and replaced as a whole by an override. Neither importer nor the exporter maps them yet.
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `environment.set` | map of `NAME` to value | empty | Sent as SSH `env` requests on the destination shell channel. The server must allow the name in `AcceptEnv`. Plain text; must not hold secrets. |
+| `ssh_algorithms.ciphers` | string | `""` | OpenSSH-style list: `a,b`, `+a`, `-a` or `^a`. Empty keeps the preset list. |
+| `ssh_algorithms.macs` | string | `""` | Same syntax. |
+| `ssh_algorithms.kex` | string | `""` | Same syntax. Key-exchange extension markers are always kept. |
+| `ssh_algorithms.host_key` | string | `""` | Same syntax. |
+
+Custom lists are validated on save and again at connect; an invalid list fails the connection. A saved jump session uses its own lists, and a raw jump spec uses the destination's.
+
 ## 4. Other top-level tables
 
 These are not per-session profile fields, but they are stored in the same file and referenced by sessions:
@@ -247,9 +262,9 @@ These are not per-session profile fields, but they are stored in the same file a
 | `ClearAllForwardings`, `GatewayPorts`, `ExitOnForwardFailure` | ssh_config | Ignored |
 | `ProxyCommand` | ssh_config | Ignored |
 | `Match` blocks | ssh_config | Ignored (no warning) |
-| Environment | ssh_config `SetEnv`, `SendEnv` | No field |
+| Environment | ssh_config `SetEnv`, `SendEnv` | `environment.set` exists; importer does not map it; no `SendEnv` field |
 | Remote command / no TTY | ssh_config `RemoteCommand`, `RequestTTY` | No field |
-| Crypto lists | ssh_config `Ciphers`, `MACs`, `KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` | Only the boolean `allow_legacy_ssh_algorithms` |
+| Crypto lists | ssh_config `Ciphers`, `MACs`, `KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` | `ssh_algorithms` exists for the first four; importer does not map it; no `PubkeyAcceptedAlgorithms` field |
 | Compression | ssh_config `Compression` | No field |
 | Host key policy | ssh_config `StrictHostKeyChecking`, `UserKnownHostsFile`, `HostKeyAlias` | No per-session field |
 | Address family / bind | ssh_config `AddressFamily`, `BindAddress` | No field |
@@ -285,7 +300,7 @@ Proposed additions, roughly in priority order:
    ```toml
    description = "Core router, rack 4"
    ```
-5. **Environment variables.**
+5. **Environment variables.** Implemented as `environment.set`; `send` is not implemented.
    ```toml
    [overrides.environment]
    set = { LANG = "en_US.UTF-8" }
@@ -312,7 +327,7 @@ Proposed additions, roughly in priority order:
    proxy_command = "ssh -W %h:%p bastion"
    ```
    Prefer converting `ssh -W %h:%p <jump>` forms into `jump_hosts`.
-9. **Crypto lists** (advanced; legacy opt-in stays as is).
+9. **Crypto lists** (advanced; legacy opt-in stays as is). Implemented without `pubkey_accepted`.
    ```toml
    [overrides.ssh_algorithms]
    ciphers = "-aes128-cbc"
@@ -349,21 +364,25 @@ Proposed additions, roughly in priority order:
 
 Not recommended: storing `Match` blocks natively. Resolve statically decidable `Match` criteria at import time into per-session values and warn about the rest.
 
-## 6. Shorthand configuration UI (Proposed, pending Robert's choice)
+## 6. Shorthand configuration UI (implemented)
 
-Robert asked for "some short hand configs UI elements that don't exist in either of the import profiles directly either", without naming specific ones. The candidates below are proposals only; none is implemented. Each shorthand would fill the normal structured fields, show the parsed result before saving, and never accept or display a secret.
+All 11 shorthand elements are implemented for v0.1.0-alpha.14. Parsers live in `crates/core/src/shorthand.rs` and the shared widgets in `crates/app/src/shorthand_ui.rs`. Each one fills the normal structured fields, shows the parsed result or an error before it is applied, and never accepts or displays a secret.
 
-1. **One-line target.** A single `[user@]host[:port]` field in Quick Connect and Session Properties that fills username, host and port, with bracketed IPv6 (`ops@[2001:db8::1]:2222`). Example: `deploy@web1.example.com:2222`.
-2. **Forward shorthand.** One text line per rule using `ssh -L/-R/-D` syntax, including bind addresses and IPv6. Example: `L 8080:intranet:80`, `R 9000:localhost:9001`, `D 1080`, `L 0.0.0.0:8080:db:5432`.
-3. **Jump chain shorthand.** A comma-separated chain of hops, each a saved session name/path or `[user@]host[:port]`, outermost first. Example: `ops@jump1:2222, jump2`.
-4. **Paste an ssh command line.** Paste a full `ssh` command to create or fill a session: destination, `-p`, `-l`, `-i`, `-J`, `-L/-R/-D`, `-A`, `-o Key=Value` for supported keys; unknown options are listed, not applied. Example: `ssh -J ops@bastion -p 2222 -i ~/.ssh/id_ed25519 -L 8080:db:5432 deploy@app`.
-5. **Presets / templates.** Named starting points applied to a session or folder, for example "Network device" (Telnet or SSH, VT100, anti-idle on) and "Legacy device" (SSH2 with `allow_legacy_ssh_algorithms` on, shown with a warning). Example: choose "Legacy device" for an old switch.
-6. **Bulk create from a host list.** Paste lines of targets (optionally `name,target`) to create many sessions in a folder that share the folder defaults. Example: `core-sw1, admin@10.0.0.1` / `core-sw2, admin@10.0.0.2`.
-7. **Logon action one-liner.** Enter a step as `expect => send` with escapes, and `secret:` to mark a hidden send stored in the credential store. Example: `login: => admin\r` then `Password: => secret:`.
-8. **Environment shorthand.** Space-separated `NAME=VALUE` pairs for `SetEnv`. Example: `LANG=en_US.UTF-8 TERM_NOTE=lab`.
-9. **Algorithm preset selector.** "Modern" (default), "Legacy allowed", or "Custom list" instead of editing algorithm lists by hand. Example: "Legacy allowed" for `ssh-rsa`/`diffie-hellman-group14-sha1` devices.
-10. **Log file template builder.** Token buttons (`%Y %M %D %h %m %s %H %S`) with a live preview of the resulting path. Example: `logs/%S-%Y%M%D.log` → `logs/core-sw1-20261227.log`.
-11. **Effective-value viewer.** Not an input, but a read-only view in Session Properties showing each field's resolved value and where it came from (Default, folder, or session), with a "reset to inherited" action. Example: `keepalive_secs = 30 (from folder "Lab")`.
+Session Properties (the New/Edit Session dialog) is one scrolling form with sections rather than separate pages, so the "pages" below are those sections. The dialog now has two tabs: **Settings** and **Effective values**.
+
+Common input rules: single-line inputs are limited to 4096 bytes and reject line breaks, control characters and invisible or bidirectional formatting characters. Hostnames allow only letters, digits, `.`, `-` and `_`. Hosts and usernames cannot start with `-`. `user:password@host` is refused. Ports must be 1–65535. The resulting values are safe for `ssh_config` export.
+
+1. **One-line target.** `[user@]host[:port]` with bracketed IPv6 (`ops@[2001:db8::1]:2222`). Fills host, and username and port when given. **Where:** top of Quick Connect, and **Quick target** above Hostname in Session Properties.
+2. **Forward shorthand.** `L [bind:]port:host:hostport`, `R …`, `D [bind:]port` (`-L` also accepted), bracketed IPv6. The bind defaults to `127.0.0.1`; `*` or an empty bind means `0.0.0.0`. `allow_non_loopback` is never set by the shorthand, so a non-loopback `-L`/`-D` still needs the existing opt-in. Unix-socket forwards are refused. **Where:** above the Port Forwarding table in Session Properties, and at the top of the Forwarding Manager, which adds a stopped forward to a chosen live SSH tab.
+3. **Jump chain.** Comma-separated hops, outermost first, at most 16. A hop that matches a saved session path or a unique session name becomes a `session` reference; anything else must be `[user@]host[:port]`. Ambiguous names, repeats, cycles and non-SSH2 sessions are errors. `none` clears the chain. Credentials stay per hop. **Where:** the JumpHosts (ProxyJump) section of Session Properties, with **Edit as text** to load the current chain.
+4. **Paste an ssh command line.** Supports the destination (including `ssh://` URIs), `-p`, `-l`, `-i` (first key only, sets public-key auth), `-J`, `-L`/`-R`/`-D`, `-A`/`-a`, and `-o` `HostName`, `Port`, `User`, `IdentityFile`, `CertificateFile`, `ProxyJump`, `ForwardAgent`, `LocalForward`, `RemoteForward`, `DynamicForward`, `ServerAliveInterval`, `ConnectTimeout`, `SetEnv`, `Ciphers`, `MACs`, `KexAlgorithms` and `HostKeyAlgorithms` (modern names only). Other options and any remote command are listed as not applied. The command is never run. `-A` only shows an unchecked **Enable agent forwarding for this session** box. **Where:** Quick Connect (**Paste ssh command**, or paste the command into the target field), and **New session from ssh command...** in the File menu and the Session Manager root, folder and session context menus, which continues into a prefilled New Session dialog.
+5. **Presets.** "Network device (SSH)" and "Network device (Telnet)" set the protocol, VT100 and `anti_idle` on. "Legacy device" sets SSH2 and `allow_legacy_ssh_algorithms` on, with a warning. Telnet also shows a warning. **Where:** the top of the New Session dialog, and **Apply preset...** on a session or folder in the Session Manager (a folder's defaults are changed).
+6. **Bulk create from a host list.** One `target` or `name,target` per line; `#` comments and blank lines are skipped; at most 500. Only `host` and any given `username` and `port` are stored, so everything else inherits from the folder. Duplicate names are refused. **Where:** **New sessions from list...** on a Session Manager folder.
+7. **Logon action one-liner.** `expect => send` with `\r \n \t \e \0 \xHH \\` escapes. `secret:` creates a hidden step with an empty send; the secret is then typed into that step's masked Send field and stored in the credential store. Text typed after `secret:` is discarded. A plain send after a password-like prompt shows a warning. **Where:** above the step list in the Logon Actions editor.
+8. **Environment shorthand.** Space-separated `NAME=VALUE` pairs (quote values with spaces), stored in `environment.set` and sent as SSH `env` requests before the shell starts. Names that look like secrets (`PASSWORD`, `TOKEN`, `API_KEY`, …) are refused. **Where:** the new **Environment** section under SSH security in Session Properties.
+9. **Algorithm preset selector.** Inherit, Modern (default), Legacy allowed, or Custom list, replacing the bare legacy-algorithms control. Custom lists are stored in `ssh_algorithms` and validated against the algorithms VaultCRT offers through russh. Legacy names need `allow_legacy_ssh_algorithms`, which stays off by default. **Where:** SSH security in Session Properties.
+10. **Log file template builder.** Buttons for `%Y %M %D %h %m %s %H %S %%` with a live path preview and a warning for unknown tokens. **Where:** next to the Log file field in Session Properties.
+11. **Effective-value viewer.** A read-only table of each setting's resolved value and its source (Default, a folder, or the session), with **Reset to inherited** for session overrides. Logon actions show only a count. Protocol and a required host cannot be reset because the dialog always writes them. **Where:** the **Effective values** tab of Session Properties.
 
 ## 7. Compatibility and secret rules
 
@@ -374,7 +393,7 @@ Robert asked for "some short hand configs UI elements that don't exist in either
 
 ## 8. Open questions
 
-1. Which shorthand candidates in §6 does Robert want, and in which dialogs?
+1. Should the importers and exporter map `environment` and `ssh_algorithms`?
 2. Should `identity_file` stay as the primary key alongside a new `identity_files` list, or be migrated?
 3. Should preserved unmapped options be exported back to `ssh_config`?
 4. Should `proxy_command` be supported at all, given the execution risk?

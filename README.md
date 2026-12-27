@@ -13,6 +13,7 @@ VaultCRT is a cross-platform, SecureCRT-style terminal client for Linux and Wind
 - **Protocols:** SSH2 (password, key file, or SSH agent), Telnet (RFC 854), Raw TCP, and a local shell via PTY. VT100/VT220/Linux/xterm/xterm-256color emulation.
 - **SecureCRT-style workspace:** menu bar, dockable Session Manager with folders and `Default` inheritance, tabs and splits (`egui_dock`), Button Bar, Command Window with broadcast, and a status bar.
 - **Quick Connect (`Alt+Q`)** and Session Manager create/edit/delete dialogs, saved atomically to `sessions.toml`.
+- **Shorthand configuration:** one-line targets, `-L`/`-R`/`-D` forward shorthand, jump chains, sessions from a pasted `ssh` command, presets, bulk create from a host list, logon-action one-liners, SSH environment variables, algorithm presets, a log filename builder and an effective-value viewer. See [`docs/profile-definition.md`](docs/profile-definition.md).
 - **Host-key trust on first use:** a prompt for unknown or changed host keys, with Accept & Save, Accept Once and Reject.
 - **Port forwarding:** local (`-L`), remote (`-R`) and dynamic SOCKS5 (`-D`), configurable per session.
   - Bind addresses accept IPv4 (`127.0.0.1`) and IPv6 loopback, written bare (`::1`) or bracketed (`[::1]`); brackets are stripped when parsing, and comma-separated lists (for example `127.0.0.1, [::1]`) bind each address. Both forms count as loopback for the non-loopback opt-in check. `ssh_config` export writes IPv6 binds in brackets (`DynamicForward [::1]:1080`), and a bracketed `-R` bind is sent to the server without brackets. The Forwarding Manager shows the live number of client connections served by each running rule (`Active: N`).
@@ -24,6 +25,7 @@ VaultCRT is a cross-platform, SecureCRT-style terminal client for Linux and Wind
 
 Format references for profile import and export, kept up to date as the importers change:
 
+- [`docs/profile-definition.md`](docs/profile-definition.md): the `sessions.toml` session schema, inheritance, and the shorthand configuration UI.
 - [`docs/securecrt-import-definition.md`](docs/securecrt-import-definition.md): SecureCRT `Config/Sessions` `.ini` trees and XML exports, and how they map to VaultCRT sessions (**File → Import Profiles...**).
 - [`docs/ssh_config-import-definition.md`](docs/ssh_config-import-definition.md): OpenSSH `ssh_config`, and how it maps to VaultCRT sessions for import and export (**File → Import Profiles...** / **File → Export Profiles...**).
 
@@ -172,6 +174,11 @@ Anti-idle for Telnet and Raw TCP (Session Properties -> Anti-idle (Telnet / Raw 
 - `anti_idle_string` (default empty): the string to send. Button Bar send-string escapes are decoded (`\r`, `\n`, `\t`, `\e`, `\0`, `\\`, `\xHH`). On Telnet, literal `0xFF` (IAC) bytes are doubled per RFC 854. An empty string sends nothing.
 - `anti_idle_string` is stored in plain text in `sessions.toml`. Do not put a password or other secret in it.
 
+Optional SSH environment and custom algorithm settings (inheritable, omitted when empty):
+
+- `[...environment.set]` (default empty): `NAME = "value"` pairs sent as SSH `env` requests before the remote shell starts. The server only accepts names allowed by its `AcceptEnv`. Values are stored in plain text in `sessions.toml`; names that look like secrets are refused.
+- `[...ssh_algorithms]` (default empty): custom `ciphers`, `macs`, `kex` and `host_key` lists in OpenSSH syntax (`a,b`, `+a`, `-a`, `^a`). Legacy algorithms are accepted only when `allow_legacy_ssh_algorithms` is on. An invalid list makes the connection fail.
+
 Changing the vault passphrase in the app (Options -> Global Options -> General -> Local Vault Locking -> **Change Vault Passphrase...**):
 
 - The dialog asks for the current master passphrase and the new passphrase twice. It performs the same checks as `vaultcrt vault passwd`: the current passphrase must open `vault.enc`, the new passphrase must not be empty, both new entries must match, and the new passphrase must differ from the current one. Errors are shown in the dialog. On success `vault.enc` is re-encrypted with a fresh Argon2id salt and XChaCha20-Poly1305 nonce through the same atomic `0600` temporary file (`.vault.enc.<pid>.<seq>.tmp`). The Argon2id work runs on a background thread so the window stays responsive, and the entered passphrases are zeroized when the dialog finishes or closes. If the vault is unlocked in the app, it stays unlocked under the new passphrase.
@@ -207,7 +214,7 @@ Log path templates are set per session, folder, or `Default` (Session Properties
 | `%S` | Session name (tab title) | sanitized |
 | `%%` | Literal `%` | |
 
-Default when no template is set: `<config-dir>/logs/%S-%Y%M%D-%h%m%s.log`.
+Default when no template is set: `<config-dir>/logs/%S-%Y%M%D-%h%m%s.log`. Session Properties has a button for each token and a live preview of the resulting path.
 
 ### Secret key patterns
 

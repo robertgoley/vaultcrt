@@ -2,7 +2,10 @@
 
 use eframe::egui::{self, Color32, RichText};
 use uuid::Uuid;
-use vaultcrt_core::config::SessionTree;
+use vaultcrt_core::config::{SessionOverride, SessionTree};
+use vaultcrt_core::shorthand::{self as sh, Target};
+
+use crate::shorthand_ui::{self as sui, SshCommandDraft};
 use vaultcrt_core::traits::{AuthMethod, ProtocolKind};
 
 /// Editable state of the Quick Connect dialog.
@@ -22,6 +25,13 @@ pub struct QuickConnectState {
     pub session_name: String,
     pub folder: Option<Uuid>,
     pub error: Option<String>,
+    /// One-line target, or a pasted ssh command.
+    pub target: String,
+    /// Pasted ssh command.
+    pub ssh_command: SshCommandDraft,
+    pub ssh_command_open: bool,
+    /// Extra settings taken from a pasted ssh command.
+    pub extras: Option<Box<SessionOverride>>,
 }
 
 impl Default for QuickConnectState {
@@ -41,6 +51,10 @@ impl Default for QuickConnectState {
             session_name: String::new(),
             folder: None,
             error: None,
+            target: String::new(),
+            ssh_command: SshCommandDraft::default(),
+            ssh_command_open: false,
+            extras: None,
         }
     }
 }
@@ -59,6 +73,8 @@ pub struct ConnectRequest {
     pub credential_ref: Option<String>,
     /// (session name, folder) when "Save session" is checked.
     pub save_as: Option<(String, Option<Uuid>)>,
+    /// Jump hosts, forwards and other settings from a pasted ssh command.
+    pub extras: Option<Box<SessionOverride>>,
 }
 
 /// Protocols offered in the Quick Connect selector.
@@ -98,6 +114,48 @@ impl QuickConnectState {
     pub fn open_dialog(&mut self) {
         self.open = true;
         self.error = None;
+        self.target.clear();
+        self.ssh_command = SshCommandDraft::default();
+        self.ssh_command_open = false;
+        self.extras = None;
+    }
+
+    /// Fills host, and username and port when given.
+    pub fn apply_target(&mut self, t: &Target) {
+        if !matches!(
+            self.protocol,
+            ProtocolKind::Ssh2 | ProtocolKind::Telnet | ProtocolKind::Raw
+        ) {
+            self.set_protocol(ProtocolKind::Ssh2);
+        }
+        self.host = t.host.clone();
+        if let Some(u) = &t.user {
+            self.username = u.clone();
+        }
+        if let Some(p) = t.port {
+            self.port = p.to_string();
+        }
+    }
+
+    /// Fills the dialog from overrides parsed out of an ssh command.
+    pub fn apply_ssh_command(&mut self, o: SessionOverride) {
+        self.set_protocol(ProtocolKind::Ssh2);
+        self.host = o.host.clone().unwrap_or_default();
+        self.port = o.port.unwrap_or(22).to_string();
+        self.username = o.username.clone().unwrap_or_default();
+        self.password.clear();
+        self.passphrase.clear();
+        self.credential_ref.clear();
+        if let Some(k) = &o.identity_file {
+            self.auth_method = AuthMethod::PublicKey;
+            self.key_file = k.clone();
+        } else {
+            self.key_file.clear();
+            if self.auth_method == AuthMethod::PublicKey {
+                self.auth_method = AuthMethod::Auto;
+            }
+        }
+        self.extras = Some(Box::new(o));
     }
 
     /// Switches protocol and updates the port when it still holds the previous protocol default.
@@ -165,6 +223,11 @@ impl QuickConnectState {
             passphrase: (!self.passphrase.is_empty()).then(|| self.passphrase.clone()),
             credential_ref: opt(&self.credential_ref),
             save_as,
+            extras: if self.protocol == ProtocolKind::Ssh2 {
+                self.extras.clone()
+            } else {
+                None
+            },
         })
     }
 
@@ -184,6 +247,50 @@ impl QuickConnectState {
             ui.set_width(440.0);
             ui.heading("Quick Connect");
             ui.add_space(6.0);
+            ui.label("Target:");
+            if sh::looks_like_ssh_command(&self.target) {
+                // A whole ssh command pasted into the target field.
+                self.ssh_command = SshCommandDraft {
+                    text: std::mem::take(&mut self.target),
+                    enable_forward_agent: false,
+                };
+                self.ssh_command_open = true;
+            }
+            if let Some(t) = sui::target_line(ui, &mut self.target) {
+                self.apply_target(&t);
+            }
+            ui.checkbox(&mut self.ssh_command_open, "Paste ssh command");
+            if self.ssh_command_open
+                && let Some(o) =
+                    sui::ssh_command_ui(ui, &mut self.ssh_command, tree, "Use ssh command")
+            {
+                self.apply_ssh_command(o);
+                self.ssh_command_open = false;
+            }
+            if let Some(x) = self.extras.as_ref() {
+                let cmd = sh::SshCommand {
+                    overrides: SessionOverride {
+                        host: None,
+                        username: None,
+                        port: None,
+                        identity_file: None,
+                        ..(**x).clone()
+                    },
+                    wants_forward_agent: false,
+                    ignored: Vec::new(),
+                };
+                ui.small("From the ssh command:");
+                for line in cmd.preview(tree) {
+                    sui::ok_label(ui, line);
+                }
+                if x.forward_agent == Some(true) {
+                    sui::warn_label(ui, "Agent forwarding: on");
+                }
+                if ui.small_button("Clear ssh command settings").clicked() {
+                    self.extras = None;
+                }
+            }
+            ui.separator();
             egui::Grid::new("quick_connect_grid")
                 .num_columns(2)
                 .spacing([10.0, 6.0])
@@ -330,6 +437,7 @@ impl QuickConnectState {
             self.open = false;
             self.password.clear();
             self.passphrase.clear();
+            self.extras = None;
         }
         result
     }

@@ -13,6 +13,27 @@ use crate::fonts::{BUILTIN_FONT_LABEL, DiscoveredFont};
 use vaultcrt_core::traits::{AuthMethod, Emulation, ProtocolKind};
 
 use crate::quick_connect::{AUTH_CHOICES, auth_label};
+use crate::shorthand_ui::{self as sui, SshCommandDraft};
+use vaultcrt_core::shorthand::{self as sh, EnvironmentConfig, Preset, SshAlgorithms};
+
+/// Transient input state of the shorthand controls in the session dialog.
+#[derive(Clone, Debug, Default)]
+pub struct ShorthandState {
+    pub target: String,
+    pub forward: String,
+    pub jump: String,
+    pub logon: String,
+    pub env: String,
+    pub preset: Option<Preset>,
+    pub custom_algs_open: bool,
+    pub effective_tab: bool,
+    /// Overrides not edited by the form that were reset from the effective-value tab.
+    pub reset_keys: Vec<&'static str>,
+    /// Extra overrides carried by a pasted ssh command (e.g. keepalive).
+    pub extra: SessionOverride,
+    /// The jump chain was explicitly set to none.
+    pub clear_jumps: bool,
+}
 
 /// Protocols offered when creating/editing a saved session.
 const SESSION_PROTOCOLS: [ProtocolKind; 5] = [
@@ -86,6 +107,11 @@ pub struct SessionForm {
     pub anti_idle_interval_secs: String,
     /// Anti-idle string (empty = inherit).
     pub anti_idle_string: String,
+    /// SSH environment variables (None = inherit).
+    pub environment: Option<EnvironmentConfig>,
+    /// Custom SSH algorithm lists (None = inherit).
+    pub ssh_algorithms: Option<SshAlgorithms>,
+    pub shorthand: ShorthandState,
 }
 
 /// Editable row of the session dialog's Port Forwarding list (ports kept as text while typing).
@@ -367,6 +393,9 @@ impl Default for SessionForm {
             anti_idle: None,
             anti_idle_interval_secs: String::new(),
             anti_idle_string: String::new(),
+            environment: None,
+            ssh_algorithms: None,
+            shorthand: ShorthandState::default(),
         }
     }
 }
@@ -451,6 +480,130 @@ impl SessionForm {
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
             anti_idle_string: o.anti_idle_string.clone().unwrap_or_default(),
+            environment: o.environment.clone(),
+            ssh_algorithms: o.ssh_algorithms.clone(),
+            shorthand: ShorthandState::default(),
+        }
+    }
+
+    /// Fills host, and username and port when given, from a one-line target.
+    pub fn apply_target(&mut self, t: &sh::Target) {
+        self.host = t.host.clone();
+        if let Some(u) = &t.user {
+            self.username = u.clone();
+        }
+        if let Some(p) = t.port {
+            self.port = p.to_string();
+        }
+        if self.name.trim().is_empty() {
+            self.name = t.host.clone();
+        }
+    }
+
+    /// Builds a new-session form from overrides parsed out of an ssh command.
+    pub fn from_ssh_command(o: &SessionOverride) -> Self {
+        let name = o.host.clone().unwrap_or_default();
+        let mut form = Self::from_session(&name, o);
+        form.shorthand.extra.keepalive_secs = o.keepalive_secs;
+        form
+    }
+
+    /// Applies a preset to the form.
+    pub fn apply_preset(&mut self, p: Preset) {
+        let o = p.overrides();
+        if let Some(proto) = o.protocol {
+            if proto != self.protocol
+                && self.port.trim() == self.protocol.default_port().to_string()
+            {
+                self.port.clear();
+            }
+            self.protocol = proto;
+        }
+        if o.emulation.is_some() {
+            self.emulation = o.emulation;
+        }
+        if o.anti_idle.is_some() {
+            self.anti_idle = o.anti_idle;
+        }
+        if o.allow_legacy_ssh_algorithms.is_some() {
+            self.allow_legacy_ssh_algorithms = o.allow_legacy_ssh_algorithms;
+            self.ssh_algorithms = o.ssh_algorithms;
+            self.shorthand.custom_algs_open = false;
+        }
+    }
+
+    /// Whether the effective-value tab can reset `key`. Protocol and a required host are
+    /// always written by this dialog.
+    pub fn can_reset(&self, key: &str) -> bool {
+        match key {
+            "protocol" => false,
+            "host" => !matches!(
+                self.protocol,
+                ProtocolKind::Ssh2 | ProtocolKind::Telnet | ProtocolKind::Raw
+            ),
+            "port" => !self.port.trim().is_empty(),
+            _ => true,
+        }
+    }
+
+    /// Clears one setting so it is inherited again.
+    pub fn reset_field(&mut self, key: &'static str) {
+        match key {
+            "host" => self.host.clear(),
+            "port" => self.port.clear(),
+            "username" => self.username.clear(),
+            "auth_method" => self.auth_method = None,
+            "identity_file" => self.identity_file.clear(),
+            "certificate_file" => self.certificate_file.clear(),
+            "credential_ref" => self.credential_ref.clear(),
+            "allow_legacy_ssh_algorithms" => {
+                self.allow_legacy_ssh_algorithms = None;
+                self.ssh_algorithms = None;
+                self.shorthand.custom_algs_open = false;
+            }
+            "ssh_algorithms" => {
+                self.ssh_algorithms = None;
+                self.shorthand.custom_algs_open = false;
+            }
+            "forward_agent" => self.forward_agent = None,
+            "jump_hosts" | "proxy_jump" => {
+                self.jump_hosts.clear();
+                self.proxy_jump.clear();
+                self.shorthand.clear_jumps = false;
+                self.shorthand.reset_keys.push("jump_hosts");
+                self.shorthand.reset_keys.push("proxy_jump");
+            }
+            "reuse_auth_on_jump_hosts" => self.reuse_auth_on_jump_hosts = None,
+            "forwards" => {
+                self.forwards.clear();
+                self.shorthand.reset_keys.push("forwards");
+            }
+            "environment" => self.environment = None,
+            "ssh_connect_timeout_secs" => self.ssh_connect_timeout_secs.clear(),
+            "auto_reconnect" => self.auto_reconnect = None,
+            "auto_reconnect_max_attempts" => self.auto_reconnect_max_attempts.clear(),
+            "anti_idle" => self.anti_idle = None,
+            "anti_idle_interval_secs" => self.anti_idle_interval_secs.clear(),
+            "anti_idle_string" => self.anti_idle_string.clear(),
+            "emulation" => self.emulation = None,
+            "color_scheme" => self.color_scheme = None,
+            "font_family" => self.font_family.clear(),
+            "font_size" => self.font_size.clear(),
+            "foreground_color" => self.foreground_color.clear(),
+            "background_color" => self.background_color.clear(),
+            "highlight_set" => self.highlight_set = None,
+            "logging.file_template" => self.log_file_template.clear(),
+            "logging.auto_start" => self.log_auto_start = None,
+            "logging.append" => self.log_append = None,
+            "logging.timestamp_lines" => self.log_timestamp_lines = None,
+            "logging.strip_ansi_from_logs" => self.log_strip_ansi = None,
+            "logging.record_cast" => self.log_record_cast = None,
+            "logging.cast_file_template" => self.cast_file_template.clear(),
+            "logon_actions" => {
+                self.logon_inherit = true;
+                self.logon_actions.clear();
+            }
+            other => self.shorthand.reset_keys.push(other),
         }
     }
 
@@ -483,13 +636,19 @@ impl SessionForm {
             (!t.is_empty()).then(|| t.to_string())
         };
         let mut o = base.clone();
+        if self.shorthand.extra.keepalive_secs.is_some() {
+            o.keepalive_secs = self.shorthand.extra.keepalive_secs;
+        }
+        for key in &self.shorthand.reset_keys {
+            sh::reset_to_inherited(&mut o, key);
+        }
         o.protocol = Some(self.protocol);
         o.host = opt(&self.host);
         o.port = port;
         o.username = opt(&self.username);
         o.auth_method = self.auth_method;
         o.identity_file = opt(&self.identity_file);
-        if !self.jump_hosts.is_empty() || base.jump_hosts.is_some() {
+        if !self.jump_hosts.is_empty() || o.jump_hosts.is_some() || self.shorthand.clear_jumps {
             o.jump_hosts = Some(self.jump_hosts.clone());
             // Keep legacy proxy_jump cleared when structured jump_hosts is authoritative.
             o.proxy_jump = None;
@@ -522,7 +681,7 @@ impl SessionForm {
                 forwards.extend(row.to_forward(i)?.expand_bind_hosts());
             }
             // Keep "inherit" (None) when nothing was configured and nothing was inherited.
-            if !forwards.is_empty() || base.forwards.is_some() {
+            if !forwards.is_empty() || o.forwards.is_some() {
                 o.forwards = Some(forwards);
             }
         }
@@ -555,6 +714,24 @@ impl SessionForm {
         o.anti_idle_interval_secs = self.anti_idle_interval_secs.trim().parse::<u64>().ok();
         o.anti_idle_string =
             (!self.anti_idle_string.is_empty()).then(|| self.anti_idle_string.clone());
+        if let Some(env) = &self.environment {
+            env.validate().map_err(|e| format!("Environment: {e}"))?;
+        }
+        o.environment = self.environment.clone();
+        o.ssh_algorithms = self.ssh_algorithms.clone().map(|mut a| {
+            for k in sh::AlgKind::ALL {
+                let s = a.get_mut(k);
+                if s.trim().is_empty() {
+                    s.clear();
+                } else {
+                    *s = s.trim().to_string();
+                }
+            }
+            a
+        });
+        if let (Some(a), Some(allow)) = (&o.ssh_algorithms, self.allow_legacy_ssh_algorithms) {
+            a.validate(allow)?;
+        }
         Ok((name, o))
     }
 }
@@ -590,6 +767,20 @@ pub enum SessionDialog {
     },
     ConfirmDelete {
         id: Uuid,
+    },
+    FromSshCommand {
+        parent: Option<Uuid>,
+        draft: SshCommandDraft,
+    },
+    ApplyPreset {
+        id: Uuid,
+        choice: Option<Preset>,
+        error: Option<String>,
+    },
+    BulkCreate {
+        folder: Uuid,
+        text: String,
+        error: Option<String>,
     },
 }
 
@@ -749,6 +940,19 @@ fn session_form_ui(
                     }
                 });
             ui.end_row();
+            if matches!(
+                form.protocol,
+                ProtocolKind::Ssh2 | ProtocolKind::Telnet | ProtocolKind::Raw
+            ) {
+                ui.label("Quick target:");
+                let applied = ui
+                    .vertical(|ui| sui::target_line(ui, &mut form.shorthand.target))
+                    .inner;
+                if let Some(t) = applied {
+                    form.apply_target(&t);
+                }
+                ui.end_row();
+            }
             ui.label("Hostname:");
             ui.add(egui::TextEdit::singleline(&mut form.host).desired_width(260.0));
             ui.end_row();
@@ -873,11 +1077,25 @@ fn session_form_ui(
             );
             ui.end_row();
             ui.label("Log file:");
-            ui.add(
-                egui::TextEdit::singleline(&mut form.log_file_template)
-                    .hint_text("e.g. ~/logs/%S-%Y%M%D-%h%m%s.log")
-                    .desired_width(260.0),
-            );
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.log_file_template)
+                        .hint_text("e.g. ~/logs/%S-%Y%M%D-%h%m%s.log")
+                        .desired_width(260.0),
+                );
+                let host = if form.host.trim().is_empty() {
+                    inherited.host.as_str()
+                } else {
+                    form.host.as_str()
+                };
+                sui::log_template_builder(
+                    ui,
+                    &mut form.log_file_template,
+                    inherited.logging.file_template.as_deref(),
+                    host,
+                    &form.name,
+                );
+            });
             ui.end_row();
             ui.label("Color scheme:");
             let scheme_choice = form.color_scheme.clone().filter(|s| !s.trim().is_empty());
@@ -948,18 +1166,12 @@ fn session_form_ui(
             ui.end_row();
             ui.label("SSH security:");
             ui.vertical(|ui| {
-                tristate_bool(
+                sui::algorithm_ui(
                     ui,
-                    "sf_legacy_ssh",
-                    "Allow legacy SSH algorithms",
                     &mut form.allow_legacy_ssh_algorithms,
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Off by default. Turn on only for legacy switches/appliances that need CBC ciphers, DSA, or SHA-1.",
-                    )
-                    .small()
-                    .weak(),
+                    &mut form.ssh_algorithms,
+                    &mut form.shorthand.custom_algs_open,
+                    inherited,
                 );
                 tristate_bool(
                     ui,
@@ -1033,6 +1245,12 @@ fn session_form_ui(
             });
             ui.end_row();
 
+            if form.protocol == ProtocolKind::Ssh2 {
+                ui.label("Environment:");
+                ui.vertical(|ui| environment_ui(ui, form, &inherited.environment));
+                ui.end_row();
+            }
+
             ui.label("Anti-idle (Telnet / Raw TCP):");
             ui.vertical(|ui| {
                 tristate_bool(ui, "sf_anti_idle", "Send anti-idle string", &mut form.anti_idle);
@@ -1060,6 +1278,58 @@ fn session_form_ui(
             });
             ui.end_row();
         });
+}
+
+/// Environment section of the SSH settings.
+fn environment_ui(ui: &mut egui::Ui, form: &mut SessionForm, inherited: &EnvironmentConfig) {
+    let current = form.environment.as_ref().unwrap_or(inherited).clone();
+    if form.environment.is_none() {
+        let text = if inherited.is_empty() {
+            "Inherited: none".to_string()
+        } else {
+            format!("Inherited: {}", sh::format_environment(inherited))
+        };
+        ui.small(text);
+    }
+    let mut remove = None;
+    for (k, v) in &current.set {
+        ui.horizontal(|ui| {
+            ui.monospace(format!("{k}={v}"));
+            if ui
+                .small_button("X")
+                .on_hover_text("Remove variable")
+                .clicked()
+            {
+                remove = Some(k.clone());
+            }
+        });
+    }
+    if let Some(k) = remove {
+        let mut next = current.clone();
+        next.set.remove(&k);
+        form.environment = Some(next);
+    }
+    if let Some(added) = sui::environment_line(ui, &mut form.shorthand.env) {
+        let mut next = form
+            .environment
+            .clone()
+            .unwrap_or_else(|| inherited.clone());
+        next.set.extend(added.set);
+        form.environment = Some(next);
+    }
+    if let Some(env) = &form.environment
+        && let Err(e) = env.validate()
+    {
+        sui::err_label(ui, e);
+    }
+    if form.environment.is_some() && ui.small_button("Inherit environment").clicked() {
+        form.environment = None;
+    }
+    ui.label(
+        RichText::new("Sent with SSH env requests when the shell opens. The server must allow each name in AcceptEnv. Stored in plain text; do not use secrets.")
+            .small()
+            .weak(),
+    );
 }
 
 fn tristate_bool(ui: &mut egui::Ui, id: &str, label: &str, val: &mut Option<bool>) {
@@ -1128,6 +1398,14 @@ pub fn show_dialog(
     }
     if is_session {
         return show_session_dialog(ctx, dialog, tree, fonts);
+    }
+    if matches!(
+        dialog,
+        SessionDialog::FromSshCommand { .. }
+            | SessionDialog::ApplyPreset { .. }
+            | SessionDialog::BulkCreate { .. }
+    ) {
+        return show_shorthand_dialog(ctx, dialog, tree);
     }
     if let SessionDialog::RenameSession { id, name, error } = dialog {
         let id = *id;
@@ -1346,9 +1624,45 @@ fn show_session_dialog(
         } else {
             "New Session"
         });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut form.shorthand.effective_tab, false, "Settings");
+            ui.selectable_value(&mut form.shorthand.effective_tab, true, "Effective values");
+        });
+        ui.separator();
         egui::ScrollArea::vertical()
             .max_height(540.0)
             .show(ui, |ui| {
+                if form.shorthand.effective_tab {
+                    let own = match form.to_overrides(&base) {
+                        Ok((_, o)) => o,
+                        Err(e) => {
+                            sui::warn_label(
+                                ui,
+                                format!(
+                                    "Fix this to see unsaved changes: {e}. Showing saved values."
+                                ),
+                            );
+                            base.clone()
+                        }
+                    };
+                    let reset = sui::effective_values_ui(ui, tree, parent_edit, &own, |k| {
+                        form.can_reset(k)
+                    });
+                    if let Some(k) = reset {
+                        form.reset_field(k);
+                    }
+                    return;
+                }
+                if !editing {
+                    sui::preset_picker(ui, &mut form.shorthand.preset, "sf_preset");
+                    if let Some(p) = form.shorthand.preset
+                        && ui.button("Apply preset").clicked()
+                    {
+                        form.apply_preset(p);
+                        form.shorthand.preset = None;
+                    }
+                    ui.separator();
+                }
                 let inherited = tree.inherited_config_in_folder(*parent);
                 let scheme_names: Vec<String> =
                     vaultcrt_term::scheme::all_schemes(&tree.color_schemes)
@@ -1367,7 +1681,7 @@ fn show_session_dialog(
                 logon_actions_ui(ui, form, &inherited_logon);
                 if form.protocol == ProtocolKind::Ssh2 {
                     jump_hosts_ui(ui, form, tree, editing_id);
-                    forwards_ui(ui, &mut form.forwards);
+                    forwards_ui(ui, &mut form.forwards, &mut form.shorthand.forward);
                 }
                 ui.separator();
                 folder_picker(ui, tree, &mut parent_edit, "session_parent");
@@ -1388,7 +1702,16 @@ fn show_session_dialog(
         cancel = true;
     }
     if submit {
-        match form.to_overrides(&base) {
+        let inherited = tree.inherited_config_in_folder(parent_edit);
+        let checked = form.to_overrides(&base).and_then(|(n, o)| {
+            let cfg = o.apply_onto(inherited);
+            if o.ssh_algorithms.is_some() || o.allow_legacy_ssh_algorithms.is_some() {
+                cfg.ssh_algorithms
+                    .validate(cfg.allow_legacy_ssh_algorithms)?;
+            }
+            Ok((n, o))
+        });
+        match checked {
             Ok((name, overrides)) => match editing_id {
                 None => {
                     tree.insert_node(
@@ -1427,6 +1750,131 @@ fn show_session_dialog(
     }
 }
 
+fn show_shorthand_dialog(
+    ctx: &egui::Context,
+    dialog: &mut SessionDialog,
+    tree: &mut SessionTree,
+) -> DialogOutcome {
+    let mut outcome = DialogOutcome::None;
+    let mut next: Option<SessionDialog> = None;
+    let mut cancel = false;
+    let resp = egui::Modal::new(egui::Id::NULL.with("shorthand_dialog")).show(ctx, |ui| {
+        ui.set_width(520.0);
+        match dialog {
+            SessionDialog::FromSshCommand { parent, draft } => {
+                ui.heading("New session from ssh command");
+                ui.small("Paste an ssh command. It is only parsed, never run.");
+                folder_picker(ui, tree, parent, "ssh_cmd_parent");
+                if let Some(o) = sui::ssh_command_ui(ui, draft, tree, "Continue to New Session") {
+                    next = Some(SessionDialog::NewSession {
+                        parent: *parent,
+                        form: Box::new(SessionForm::from_ssh_command(&o)),
+                        error: None,
+                    });
+                }
+            }
+            SessionDialog::ApplyPreset { id, choice, error } => {
+                let path = tree.node_path(*id).unwrap_or_default();
+                let folder = matches!(tree.find_node(*id), Some(SessionNode::Folder { .. }));
+                ui.heading("Apply preset");
+                ui.label(if folder {
+                    format!("Sets the defaults of folder \"{path}\".")
+                } else {
+                    format!("Changes session \"{path}\".")
+                });
+                sui::preset_picker(ui, choice, "apply_preset");
+                if let Some(e) = error.as_deref() {
+                    sui::err_label(ui, e);
+                }
+                if ui
+                    .add_enabled(choice.is_some(), egui::Button::new("Apply"))
+                    .clicked()
+                    && let Some(p) = *choice
+                {
+                    match sh::apply_preset_to_node(tree, *id, p) {
+                        Ok(()) => {
+                            outcome = DialogOutcome::Changed(format!(
+                                "Applied preset {} to {path}",
+                                p.label()
+                            ));
+                        }
+                        Err(e) => *error = Some(e),
+                    }
+                }
+            }
+            SessionDialog::BulkCreate {
+                folder,
+                text,
+                error,
+            } => {
+                let path = tree.node_path(*folder).unwrap_or_default();
+                ui.heading("New sessions from list");
+                ui.label(format!(
+                    "New sessions go in \"{path}\" and inherit its defaults."
+                ));
+                ui.small("One per line: [user@]host[:port] or name,target. Lines starting with # are ignored.");
+                egui::ScrollArea::vertical()
+                    .id_salt("bulk_input")
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(text)
+                                .hint_text("core-sw1, admin@10.0.0.1\ncore-sw2, admin@10.0.0.2")
+                                .desired_rows(6)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                    });
+                let parsed = sh::parse_host_list(text);
+                if !text.trim().is_empty() {
+                    match &parsed {
+                        Ok(list) => {
+                            sui::ok_label(ui, format!("{} session(s):", list.len()));
+                            egui::ScrollArea::vertical()
+                                .id_salt("bulk_preview")
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    for e in list {
+                                        ui.small(format!("{} -> {}", e.name, e.target.to_spec()));
+                                    }
+                                });
+                        }
+                        Err(e) => sui::err_label(ui, e.as_str()),
+                    }
+                }
+                if let Some(e) = error.as_deref() {
+                    sui::err_label(ui, e);
+                }
+                if ui
+                    .add_enabled(parsed.is_ok(), egui::Button::new("Create sessions"))
+                    .clicked()
+                    && let Ok(list) = parsed
+                {
+                    match sh::bulk_create(tree, *folder, &list) {
+                        Ok(n) => {
+                            outcome =
+                                DialogOutcome::Changed(format!("Created {n} session(s) in {path}"));
+                        }
+                        Err(e) => *error = Some(e),
+                    }
+                }
+            }
+            _ => {}
+        }
+        if ui.button("Cancel").clicked() {
+            cancel = true;
+        }
+    });
+    if let Some(n) = next {
+        *dialog = n;
+        return DialogOutcome::None;
+    }
+    if outcome == DialogOutcome::None && (cancel || resp.should_close()) {
+        return DialogOutcome::Closed;
+    }
+    outcome
+}
+
 /// Logon Actions (expect/send) editor section.
 fn logon_actions_ui(
     ui: &mut egui::Ui,
@@ -1450,9 +1898,21 @@ fn logon_actions_ui(
             "Inherited: {} step(s). Uncheck to define steps for this session.",
             inherited.len()
         ));
+    } else {
+        ui.small("Runs in order after connect. Escapes in Send: \\r \\n \\t \\xHH. Empty Expect sends immediately.");
+    }
+    if let Some(step) = sui::logon_line(ui, &mut form.shorthand.logon) {
+        if form.logon_inherit {
+            form.logon_inherit = false;
+            if form.logon_actions.is_empty() {
+                form.logon_actions = inherited.to_vec();
+            }
+        }
+        form.logon_actions.push(step);
+    }
+    if form.logon_inherit {
         return;
     }
-    ui.small("Runs in order after connect. Escapes in Send: \\r \\n \\t \\xHH. Empty Expect sends immediately.");
     let mut op: Option<(usize, i32)> = None;
     for (i, step) in form.logon_actions.iter_mut().enumerate() {
         ui.push_id(("logon_step", i), |ui| {
@@ -1630,6 +2090,18 @@ fn jump_hosts_ui(
         }
     }
 
+    ui.horizontal(|ui| {
+        ui.label("Jump chain:");
+        if !form.jump_hosts.is_empty() && ui.small_button("Edit as text").clicked() {
+            form.shorthand.jump = sh::format_jump_chain(&form.jump_hosts, tree);
+        }
+    });
+    if let Some(hops) = sui::jump_chain_line(ui, &mut form.shorthand.jump, tree, editing_id) {
+        form.shorthand.clear_jumps = hops.is_empty();
+        form.jump_hosts = hops;
+        form.proxy_jump.clear();
+    }
+
     // Add raw OpenSSH spec row
     ui.horizontal(|ui| {
         let resp = ui.add(
@@ -1759,7 +2231,7 @@ fn jump_hosts_ui(
     }
 }
 
-fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
+fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>, draft: &mut String) {
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Port Forwarding").strong());
@@ -1783,6 +2255,9 @@ fn forwards_ui(ui: &mut egui::Ui, rows: &mut Vec<ForwardRow>) {
             });
         }
     });
+    if let Some(f) = sui::forward_line(ui, draft) {
+        rows.push(ForwardRow::from_forward(&f));
+    }
     if rows.is_empty() {
         ui.label(RichText::new("No port forwards. A SOCKS5 (-D) forward opens a local proxy through this SSH session.").small().weak());
         return;

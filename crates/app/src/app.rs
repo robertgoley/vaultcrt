@@ -1888,7 +1888,8 @@ impl VaultCRTApp {
     }
 
     fn handle_quick_connect(&mut self, req: ConnectRequest) {
-        let mut cfg = self.tree.default_session.clone();
+        let extras = req.extras.as_deref().cloned().unwrap_or_default();
+        let mut cfg = extras.apply_onto(self.tree.default_session.clone());
         cfg.protocol = req.protocol;
         cfg.host = req.host.clone();
         if req.port != 0 {
@@ -1930,7 +1931,7 @@ impl VaultCRTApp {
                 auth_method: Some(cfg.auth_method),
                 identity_file: cfg.identity_file.clone(),
                 credential_ref: cfg.credential_ref.clone(),
-                ..Default::default()
+                ..extras
             };
             self.tree.insert_node(
                 folder,
@@ -2032,6 +2033,9 @@ impl VaultCRTApp {
                         tab.reconnect.stopped = false;
                         tab.reconnect.intentional = false;
                         reconnected = generation > 0;
+                        if tab.ssh_client.is_some() && configured_forwards.is_empty() {
+                            self.forwarding_manager.register_tab(tab_id, &tab.title);
+                        }
                         if tab.ssh_client.is_some() && !configured_forwards.is_empty() {
                             let assigned = self.forwarding_manager.register_tab_forwards(
                                 tab_id,
@@ -3354,6 +3358,26 @@ impl VaultCRTApp {
             SessionManagerAction::ExportAll => self.export_dialog.open_for_all(),
             SessionManagerAction::ExportFolder(id) => self.export_dialog.open_for_folder(id),
             SessionManagerAction::ExportSession(id) => self.export_dialog.open_for_session(id),
+            SessionManagerAction::NewFromSshCommand { parent } => {
+                self.dialog = Some(SessionDialog::FromSshCommand {
+                    parent,
+                    draft: Default::default(),
+                });
+            }
+            SessionManagerAction::ApplyPreset(id) => {
+                self.dialog = Some(SessionDialog::ApplyPreset {
+                    id,
+                    choice: None,
+                    error: None,
+                });
+            }
+            SessionManagerAction::BulkCreate(folder) => {
+                self.dialog = Some(SessionDialog::BulkCreate {
+                    folder,
+                    text: String::new(),
+                    error: None,
+                });
+            }
             SessionManagerAction::Delete(id) => {
                 self.dialog = Some(SessionDialog::ConfirmDelete { id });
             }
@@ -3809,6 +3833,23 @@ impl VaultCRTApp {
                         .clicked()
                     {
                         self.quick_connect.open_dialog();
+                        ui.close();
+                    }
+                    if ui.button("New session from ssh command...").clicked() {
+                        let parent = match self
+                            .session_manager
+                            .selected
+                            .and_then(|id| self.tree.find_node(id))
+                        {
+                            Some(SessionNode::Folder { id, .. }) => Some(*id),
+                            Some(SessionNode::Session { id, .. }) => {
+                                self.tree.parent_of(*id).flatten()
+                            }
+                            None => None,
+                        };
+                        self.handle_session_manager_action(
+                            SessionManagerAction::NewFromSshCommand { parent },
+                        );
                         ui.close();
                     }
                     ui.separator();

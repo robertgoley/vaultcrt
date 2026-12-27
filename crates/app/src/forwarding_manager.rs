@@ -61,6 +61,12 @@ pub struct ForwardingManagerState {
     entries: Vec<ManagedForward>,
     /// Last "Add bind address" problem, shown under the table.
     notice: Option<String>,
+    /// Connected SSH2 tabs, including those without forwards.
+    tabs: Vec<(Uuid, String)>,
+    /// Tab the forward shorthand adds to.
+    pub add_target: Option<Uuid>,
+    /// Draft forward shorthand.
+    pub add_draft: String,
 }
 
 impl ForwardingManagerState {
@@ -72,6 +78,7 @@ impl ForwardingManagerState {
         rules: &[PortForward],
     ) -> Vec<(Uuid, PortForward)> {
         self.remove_tab(tab_id);
+        self.register_tab(tab_id, tab_title);
         let mut assigned = Vec::with_capacity(rules.len());
         // A comma-separated bind list (e.g. "127.0.0.1, ::1") becomes one managed
         // forward per bind address, so each can be started and stopped separately.
@@ -91,6 +98,84 @@ impl ForwardingManagerState {
             assigned.push((id, rule));
         }
         assigned
+    }
+
+    /// Records a connected SSH2 tab so forwards can be added to it.
+    pub fn register_tab(&mut self, tab_id: Uuid, tab_title: &str) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.0 == tab_id) {
+            t.1 = tab_title.to_string();
+        } else {
+            self.tabs.push((tab_id, tab_title.to_string()));
+        }
+    }
+
+    /// Adds a stopped forward to a live tab. A non-loopback opt-in is never carried in.
+    pub fn add_forward(&mut self, tab_id: Uuid, mut rule: PortForward) -> Result<Uuid, String> {
+        let Some((_, title)) = self.tabs.iter().find(|t| t.0 == tab_id) else {
+            return Err("choose a connected SSH session".into());
+        };
+        let title = title.clone();
+        let bind = vaultcrt_core::config::normalize_bind_host(rule.bind_host_or_loopback());
+        if self.entries.iter().any(|e| {
+            e.tab_id == tab_id
+                && e.rule.kind == rule.kind
+                && e.rule.bind_port == rule.bind_port
+                && vaultcrt_core::config::normalize_bind_host(e.rule.bind_host_or_loopback())
+                    == bind
+        }) {
+            return Err("that forward is already listed".into());
+        }
+        rule.allow_non_loopback = false;
+        let id = Uuid::new_v4();
+        self.entries.push(ManagedForward {
+            id,
+            tab_id,
+            tab_title: title,
+            rule,
+            state: ForwardState::Stopped,
+            add_bind_draft: String::new(),
+            socks_user_draft: String::new(),
+            socks_pass_draft: String::new(),
+            active_conns: None,
+        });
+        Ok(id)
+    }
+
+    fn add_forward_ui(&mut self, ui: &mut Ui) -> Option<ForwardAction> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        if !self.tabs.iter().any(|t| Some(t.0) == self.add_target) {
+            self.add_target = self.tabs.first().map(|t| t.0);
+        }
+        let current = self
+            .tabs
+            .iter()
+            .find(|t| Some(t.0) == self.add_target)
+            .map(|t| t.1.clone())
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label("Add forward to:");
+            egui::ComboBox::from_id_salt("fwd_add_target")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (id, title) in &self.tabs {
+                        ui.selectable_value(&mut self.add_target, Some(*id), title);
+                    }
+                });
+        });
+        let rule = crate::shorthand_ui::forward_line(ui, &mut self.add_draft)?;
+        let tab_id = self.add_target?;
+        match self.add_forward(tab_id, rule) {
+            Ok(id) => {
+                self.notice = None;
+                Some(ForwardAction::Added { tab_id, id })
+            }
+            Err(e) => {
+                self.notice = Some(e);
+                None
+            }
+        }
     }
 
     pub fn set_state(&mut self, forward_id: Uuid, state: ForwardState) {
@@ -138,6 +223,7 @@ impl ForwardingManagerState {
     }
 
     pub fn remove_tab(&mut self, tab_id: Uuid) -> Vec<Uuid> {
+        self.tabs.retain(|t| t.0 != tab_id);
         let mut removed = Vec::new();
         self.entries.retain(|e| {
             if e.tab_id == tab_id {
@@ -292,7 +378,7 @@ impl ForwardingManagerState {
 
     /// Renders the dockable Forwarding Manager panel.
     pub fn show(&mut self, ui: &mut Ui) -> Option<ForwardAction> {
-        let mut action = None;
+        let mut action;
         ui.horizontal(|ui| {
             ui.heading("Forwarding Manager");
             ui.label(
@@ -306,6 +392,7 @@ impl ForwardingManagerState {
             );
         });
         ui.separator();
+        action = self.add_forward_ui(ui);
 
         if self.entries.is_empty() {
             ui.label(
@@ -315,7 +402,7 @@ impl ForwardingManagerState {
                 .small()
                 .weak(),
             );
-            return None;
+            return action;
         }
 
         let mut pending_add: Option<(Uuid, String)> = None;
@@ -743,5 +830,27 @@ mod f04_tests {
         let text = toml::to_string(&o).unwrap();
         let back: SessionOverride = toml::from_str(&text).unwrap();
         assert_eq!(back.forwards.as_deref(), Some(fw.as_slice()));
+    }
+}
+
+#[cfg(test)]
+mod shorthand_tests {
+    use super::*;
+
+    #[test]
+    fn live_tab_accepts_shorthand_forward_without_opt_in() {
+        let mut mgr = ForwardingManagerState::default();
+        let tab = Uuid::new_v4();
+        let mut rule = vaultcrt_core::shorthand::parse_forward("D 0.0.0.0:1080").unwrap();
+        assert!(mgr.add_forward(tab, rule.clone()).is_err());
+        mgr.register_tab(tab, "live");
+        rule.allow_non_loopback = true;
+        let id = mgr.add_forward(tab, rule.clone()).unwrap();
+        let e = mgr.get(id).unwrap();
+        assert_eq!(e.state, ForwardState::Stopped);
+        assert!(e.rule.needs_non_loopback_opt_in());
+        assert!(mgr.add_forward(tab, rule.clone()).is_err());
+        mgr.remove_tab(tab);
+        assert!(mgr.add_forward(tab, rule).is_err());
     }
 }
