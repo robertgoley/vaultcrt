@@ -10,6 +10,7 @@ use vaultcrt_core::config::{
 };
 
 use crate::fonts::{BUILTIN_FONT_LABEL, DiscoveredFont};
+use crate::layout::modal_scroll_area;
 use vaultcrt_core::traits::{AuthMethod, Emulation, ProtocolKind};
 
 use crate::quick_connect::{AUTH_CHOICES, auth_label};
@@ -1666,63 +1667,57 @@ fn show_session_dialog(
             ui.selectable_value(&mut form.shorthand.effective_tab, true, "Effective values");
         });
         ui.separator();
-        egui::ScrollArea::vertical()
-            .max_height(540.0)
-            .show(ui, |ui| {
-                if form.shorthand.effective_tab {
-                    let own = match form.to_overrides(&base) {
-                        Ok((_, o)) => o,
-                        Err(e) => {
-                            sui::warn_label(
-                                ui,
-                                format!(
-                                    "Fix this to see unsaved changes: {e}. Showing saved values."
-                                ),
-                            );
-                            base.clone()
-                        }
-                    };
-                    let reset = sui::effective_values_ui(ui, tree, parent_edit, &own, |k| {
-                        form.can_reset(k)
-                    });
-                    if let Some(k) = reset {
-                        form.reset_field(k);
+        modal_scroll_area(ui, "session_dialog_body", 540.0).show(ui, |ui| {
+            if form.shorthand.effective_tab {
+                let own = match form.to_overrides(&base) {
+                    Ok((_, o)) => o,
+                    Err(e) => {
+                        sui::warn_label(
+                            ui,
+                            format!("Fix this to see unsaved changes: {e}. Showing saved values."),
+                        );
+                        base.clone()
                     }
-                    return;
+                };
+                let reset =
+                    sui::effective_values_ui(ui, tree, parent_edit, &own, |k| form.can_reset(k));
+                if let Some(k) = reset {
+                    form.reset_field(k);
                 }
-                if !editing {
-                    sui::preset_picker(ui, &mut form.shorthand.preset, "sf_preset");
-                    if let Some(p) = form.shorthand.preset
-                        && ui.button("Apply preset").clicked()
-                    {
-                        form.apply_preset(p);
-                        form.shorthand.preset = None;
-                    }
-                    ui.separator();
-                }
-                let inherited = tree.inherited_config_in_folder(*parent);
-                let scheme_names: Vec<String> =
-                    vaultcrt_term::scheme::all_schemes(&tree.color_schemes)
-                        .iter()
-                        .map(|s| s.name.to_string())
-                        .collect();
-                session_form_ui(
-                    ui,
-                    form,
-                    fonts,
-                    &inherited,
-                    &tree.highlight_sets,
-                    &scheme_names,
-                );
-                let inherited_logon = tree.inherited_config_in_folder(*parent).logon_actions;
-                logon_actions_ui(ui, form, &inherited_logon);
-                if form.protocol == ProtocolKind::Ssh2 {
-                    jump_hosts_ui(ui, form, tree, editing_id);
-                    forwards_ui(ui, &mut form.forwards, &mut form.shorthand.forward);
+                return;
+            }
+            if !editing {
+                sui::preset_picker(ui, &mut form.shorthand.preset, "sf_preset");
+                if let Some(p) = form.shorthand.preset
+                    && ui.button("Apply preset").clicked()
+                {
+                    form.apply_preset(p);
+                    form.shorthand.preset = None;
                 }
                 ui.separator();
-                folder_picker(ui, tree, &mut parent_edit, "session_parent");
-            });
+            }
+            let inherited = tree.inherited_config_in_folder(*parent);
+            let scheme_names: Vec<String> = vaultcrt_term::scheme::all_schemes(&tree.color_schemes)
+                .iter()
+                .map(|s| s.name.to_string())
+                .collect();
+            session_form_ui(
+                ui,
+                form,
+                fonts,
+                &inherited,
+                &tree.highlight_sets,
+                &scheme_names,
+            );
+            let inherited_logon = tree.inherited_config_in_folder(*parent).logon_actions;
+            logon_actions_ui(ui, form, &inherited_logon);
+            if form.protocol == ProtocolKind::Ssh2 {
+                jump_hosts_ui(ui, form, tree, editing_id);
+                forwards_ui(ui, &mut form.forwards, &mut form.shorthand.forward);
+            }
+            ui.separator();
+            folder_picker(ui, tree, &mut parent_edit, "session_parent");
+        });
         if let Some(e) = error.as_ref() {
             ui.colored_label(Color32::from_rgb(220, 80, 80), e);
         }

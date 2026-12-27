@@ -4,6 +4,7 @@
 //! a set to the root `Default` session. Changes apply live to open terminal tabs while the
 //! editor is open and are saved atomically when it closes.
 
+use crate::layout::ColumnDividers;
 use eframe::egui::{self, Color32, RichText};
 use vaultcrt_core::color::{format_html_color, parse_html_color};
 use vaultcrt_core::config::{
@@ -132,7 +133,7 @@ pub fn show_highlight_editor(
              programs (for example ls --color) keeps its own colors.",
         );
         ui.separator();
-        ui.horizontal_top(|ui| {
+        ColumnDividers::show(ui, |ui, cols| {
             // ----- sets list -------------------------------------------------------------
             ui.vertical(|ui| {
                 ui.set_width(190.0);
@@ -206,7 +207,7 @@ pub fn show_highlight_editor(
                 ui.small("Sessions and folders inherit this unless they assign their own set in Session Properties.");
             });
 
-            ui.separator();
+            cols.divider(ui);
 
             // ----- selected set rules ----------------------------------------------------
             ui.vertical(|ui| {

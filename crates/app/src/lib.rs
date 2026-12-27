@@ -15,6 +15,7 @@ pub mod highlight_editor;
 pub mod host_key_dialog;
 pub mod host_key_manager;
 pub mod import_dialog;
+pub mod layout;
 pub mod options_dialog;
 pub mod output_queue;
 pub mod quick_connect;

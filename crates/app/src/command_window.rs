@@ -2,6 +2,7 @@
 //!
 //! Broadcast-input pattern adapted from Cuty-SSH (`c554962`, MIT).
 
+use crate::layout::trailing_control_row;
 use eframe::egui::{self, Color32, Key, RichText, Ui};
 
 #[derive(Default)]
@@ -38,25 +39,30 @@ impl CommandWindowState {
             ui.checkbox(&mut self.send_cr, "Append CR");
         });
 
-        ui.horizontal(|ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.input)
-                    .hint_text("Type a command and press Enter...")
-                    .desired_width(ui.available_width() - 70.0),
-            );
-            let enter_pressed = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let send_clicked = ui.button("Send").clicked();
-
-            if (enter_pressed || send_clicked) && !self.input.is_empty() {
-                let mut bytes = self.input.as_bytes().to_vec();
-                if self.send_cr {
-                    bytes.push(b'\r');
-                }
-                submitted = Some((bytes, self.broadcast));
-                self.input.clear();
-                edit.request_focus();
+        let mut send_clicked = false;
+        let edit = trailing_control_row(
+            ui,
+            |ui| {
+                send_clicked = ui.button("Send").clicked();
+            },
+            |ui, width| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.input)
+                        .hint_text("Type a command and press Enter...")
+                        .desired_width(width),
+                )
+            },
+        );
+        let enter_pressed = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if (enter_pressed || send_clicked) && !self.input.is_empty() {
+            let mut bytes = self.input.as_bytes().to_vec();
+            if self.send_cr {
+                bytes.push(b'\r');
             }
-        });
+            submitted = Some((bytes, self.broadcast));
+            self.input.clear();
+            edit.request_focus();
+        }
 
         submitted
     }

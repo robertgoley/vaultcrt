@@ -24,6 +24,7 @@ use vaultcrt_core::schemes::{
 use vaultcrt_term::scheme::{SCHEMES, Scheme, all_schemes};
 
 use crate::fonts::{BUILTIN_FONT_LABEL, DiscoveredFont};
+use crate::layout::{ColumnDividers, body_with_footer};
 
 const ERROR_COLOR: Color32 = Color32::from_rgb(220, 90, 90);
 const WARN_COLOR: Color32 = Color32::from_rgb(220, 150, 60);
@@ -191,32 +192,38 @@ pub fn show_options_dialog(
                 }
             });
             ui.separator();
-            let footer = 36.0;
-            let height = (ui.available_height() - footer).max(120.0);
-            egui::ScrollArea::vertical()
-                .id_salt("global_options_body")
-                .max_height(height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| match state.section {
-                    OptionsSection::General => general_ui(ui, state, tree),
-                    OptionsSection::TerminalDefaults => {
-                        terminal_defaults_ui(ui, state, tree, fonts)
-                    }
-                    OptionsSection::ColorSchemes => color_schemes_ui(ui, state, tree),
-                    OptionsSection::Keyboard => keyboard_ui(ui, state, tree, ctx),
-                });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
-                    save_clicked = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel_clicked = true;
-                }
-                if let Some(n) = &state.notice {
-                    ui.label(RichText::new(n).weak());
-                }
-            });
+            let notice = state.notice.clone();
+            body_with_footer(
+                ui,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Save").clicked() {
+                            save_clicked = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_clicked = true;
+                        }
+                        if let Some(n) = &notice {
+                            ui.label(RichText::new(n).weak());
+                        }
+                    });
+                    ui.separator();
+                },
+                |ui, height| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("global_options_body")
+                        .max_height(height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match state.section {
+                            OptionsSection::General => general_ui(ui, state, tree),
+                            OptionsSection::TerminalDefaults => {
+                                terminal_defaults_ui(ui, state, tree, fonts)
+                            }
+                            OptionsSection::ColorSchemes => color_schemes_ui(ui, state, tree),
+                            OptionsSection::Keyboard => keyboard_ui(ui, state, tree, ctx),
+                        });
+                },
+            );
         });
 
     if cancel_clicked {
@@ -810,7 +817,7 @@ fn color_schemes_ui(ui: &mut egui::Ui, state: &mut OptionsDialogState, tree: &mu
     {
         state.selected_scheme = schemes[0].name.to_string();
     }
-    ui.horizontal_top(|ui| {
+    ColumnDividers::show(ui, |ui, cols| {
         ui.vertical(|ui| {
             ui.set_width(190.0);
             ui.label(RichText::new("Schemes").strong());
@@ -837,7 +844,7 @@ fn color_schemes_ui(ui: &mut egui::Ui, state: &mut OptionsDialogState, tree: &mu
                     }
                 });
         });
-        ui.separator();
+        cols.divider(ui);
         ui.vertical(|ui| {
             scheme_detail_ui(ui, state, tree);
         });

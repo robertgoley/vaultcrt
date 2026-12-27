@@ -1,5 +1,6 @@
 //! Button Bar editor: manage groups and buttons (label, action, escapes, color, tooltip).
 
+use crate::layout::ColumnDividers;
 use eframe::egui::{self, Color32, RichText};
 use vaultcrt_core::buttons::{ButtonAction, ButtonBarConfig, CommandButton, parse_send_escapes};
 use vaultcrt_core::color::{format_html_color, parse_html_color};
@@ -91,7 +92,7 @@ pub fn show_button_bar_editor(
         ui.set_width(700.0);
         ui.heading("Button Bar");
         ui.separator();
-        ui.horizontal_top(|ui| {
+        ColumnDividers::show(ui, |ui, cols| {
             // Groups
             ui.vertical(|ui| {
                 ui.set_width(170.0);
@@ -148,7 +149,7 @@ pub fn show_button_bar_editor(
                     });
                 }
             });
-            ui.separator();
+            cols.divider(ui);
             // Buttons in group
             ui.vertical(|ui| {
                 ui.set_width(200.0);
@@ -215,7 +216,7 @@ pub fn show_button_bar_editor(
                     }
                 });
             });
-            ui.separator();
+            cols.divider(ui);
             // Button details
             ui.vertical(|ui| {
                 ui.set_min_width(280.0);

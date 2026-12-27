@@ -2572,11 +2572,12 @@ impl VaultCRTApp {
                 ));
             }
             ui.add_space(6.0);
-            egui::ScrollArea::vertical()
-                .max_height(220.0)
-                .show(ui, |ui| {
+            crate::layout::modal_scroll_area(ui, "multiline_paste_preview", 220.0).show(
+                ui,
+                |ui| {
                     ui.label(egui::RichText::new(pending.preview.as_str()).monospace());
-                });
+                },
+            );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let send_label = if pending.controls.is_some() {
