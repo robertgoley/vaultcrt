@@ -66,7 +66,7 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 ## In Progress
 
 - **alpha.14 mouse copy & paste**: implemented, not tagged.
-  - **Behavior**: finishing a mouse selection fills PRIMARY (X11/Wayland cut buffer; an in-memory buffer on Windows). Copy fills PRIMARY and CLIPBOARD. Middle-click pastes per `preferences.middle_click_paste` (default `primary`). `preferences.copy_selection_to_clipboard` (default `false`) also sends selections to CLIPBOARD. Shift-click extends a selection; Shift bypasses remote mouse tracking. Edit and right-click menus have Copy, Paste and Paste Selection.
+  - **Behavior**: finishing a mouse selection fills PRIMARY (X11/Wayland cut buffer; an in-memory buffer on Windows) and, by default, CLIPBOARD. Copy fills PRIMARY and CLIPBOARD. Middle-click pastes per `preferences.middle_click_paste` (default `primary`). `preferences.copy_selection_to_clipboard` (default `true`) can be turned off so selections only fill PRIMARY. Shift-click extends a selection; Shift bypasses remote mouse tracking. Edit and right-click menus have Copy, Paste and Paste Selection.
   - **Keymap**: `copy` (Ctrl+Shift+C), `copy_alternate` (Ctrl+Insert), `paste` (Ctrl+Shift+V) and `paste_primary` (Shift+Insert; PRIMARY on Linux, CLIPBOARD on Windows) are dispatched by the keymap. egui 0.38 only turns plain Ctrl+C/Ctrl+V into clipboard events, so the default Ctrl+Shift+C/V bindings previously did nothing.
   - **Plumbing**: eframe's `clipboard` feature is enabled. `crates/app/src/clipboard.rs` runs `arboard` on one worker thread (X11, Windows) and uses egui's backend on Wayland. `crates/app/src/output_queue.rs` writes each tab's input from a background thread in 32 KiB chunks. `crates/term/src/selection_text.rs` extracts large selections efficiently.
   - **Security review**:
@@ -75,7 +75,7 @@ Every contributor and coding agent must adhere to these locked-in constraints:
     - Pre-connect input: user input waits in the bounded per-tab queue until the transport attaches. `SwitchableTransport` keeps its 64 KiB bound for logon actions and replies. Queued input is discarded on disconnect and reconnect.
     - Backpressure: the writer waits while SSH holds more than 1 MiB. `SwitchableTransport` no longer holds its lock during writes, and Telnet/Raw TCP close no longer waits on a blocked write.
     - Secrets: clipboard buffers and queued input are `Zeroizing`. Nothing is written to disk. Password fields in dialogs are not exported to PRIMARY by egui.
-    - Exposure: PRIMARY is readable by other Linux applications. Copying selections to CLIPBOARD is opt-in.
+    - Exposure: PRIMARY is readable by other Linux applications. Copying selections to CLIPBOARD is on by default at Robert's direction, so selected text also reaches clipboard managers and history; users can turn it off with `copy_selection_to_clipboard`.
     - OSC 52: approved writes use the same clipboard path and only reach CLIPBOARD. PRIMARY writes and all read requests are dropped.
     - Clipboard worker: at most 4 reads wait at once, queued writes are coalesced, panics in the backend are caught, and the worker is stopped on exit.
     - Known limits: on Wayland compositors without data-control, Shift+Insert and the Paste Selection menu may only see VaultCRT's own selection; middle-click still reads the system PRIMARY. The OS clipboard itself cannot be wiped by VaultCRT.

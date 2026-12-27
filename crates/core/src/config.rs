@@ -1208,9 +1208,10 @@ pub struct AppPreferences {
     /// (the X11/Wayland "cut buffer" filled by selecting text), like xterm.
     #[serde(default)]
     pub middle_click_paste: MiddleClickPaste,
-    /// When `true`, finishing a mouse selection in a terminal also copies it to CLIPBOARD.
-    /// Default `false`: selecting only fills PRIMARY, and explicit Copy fills both.
-    #[serde(default)]
+    /// When `true` (default), finishing a mouse selection in a terminal copies it to
+    /// CLIPBOARD as well as PRIMARY. When `false`, selecting only fills PRIMARY. Explicit
+    /// Copy always fills both.
+    #[serde(default = "default_true")]
     pub copy_selection_to_clipboard: bool,
     /// Largest copy or paste, in MiB, and the most input one tab may queue for its session.
     /// Larger copies and pastes are refused whole rather than truncated.
@@ -1307,7 +1308,7 @@ impl Default for AppPreferences {
             confirm_multiline_paste: true,
             bell_alerts: true,
             middle_click_paste: MiddleClickPaste::Primary,
-            copy_selection_to_clipboard: false,
+            copy_selection_to_clipboard: true,
             clipboard_max_mib: DEFAULT_CLIPBOARD_MAX_MIB,
             paste_control_chars: PasteControlChars::Warn,
         }
@@ -2543,7 +2544,7 @@ mod tests {
     fn mouse_clipboard_preferences_defaults_and_round_trip() {
         let d = AppPreferences::default();
         assert_eq!(d.middle_click_paste, MiddleClickPaste::Primary);
-        assert!(!d.copy_selection_to_clipboard);
+        assert!(d.copy_selection_to_clipboard);
         assert_eq!(d.clipboard_max_mib, 64);
         assert_eq!(d.paste_control_chars, PasteControlChars::Warn);
         assert_eq!(clipboard_limit_bytes(0), 1024 * 1024);
@@ -2555,7 +2556,7 @@ mod tests {
             legacy.preferences.middle_click_paste,
             MiddleClickPaste::Primary
         );
-        assert!(!legacy.preferences.copy_selection_to_clipboard);
+        assert!(legacy.preferences.copy_selection_to_clipboard);
         assert_eq!(
             legacy.preferences.paste_control_chars,
             PasteControlChars::Warn
@@ -2583,13 +2584,13 @@ mod tests {
         for value in MiddleClickPaste::ALL {
             let mut tree = SessionTree::sample();
             tree.preferences.middle_click_paste = value;
-            tree.preferences.copy_selection_to_clipboard = true;
+            tree.preferences.copy_selection_to_clipboard = false;
             tree.preferences.clipboard_max_mib = 128;
             tree.preferences.paste_control_chars = PasteControlChars::Strip;
             let text = tree.to_toml_string().unwrap();
             let back = SessionTree::from_toml_str(&text).unwrap();
             assert_eq!(back.preferences.middle_click_paste, value);
-            assert!(back.preferences.copy_selection_to_clipboard);
+            assert!(!back.preferences.copy_selection_to_clipboard);
             assert_eq!(back.preferences.clipboard_max_mib, 128);
             assert_eq!(
                 back.preferences.paste_control_chars,

@@ -2177,7 +2177,8 @@ mod mouse_clipboard_tests {
                 mock,
                 queue,
                 time: 0.0,
-                copy_on_select: true,
+                copy_on_select: vaultcrt_core::config::AppPreferences::default()
+                    .copy_selection_to_clipboard,
                 middle: vaultcrt_core::config::MiddleClickPaste::Primary,
                 rect: Rect::NOTHING,
             };

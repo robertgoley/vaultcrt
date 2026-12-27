@@ -268,8 +268,9 @@ pub fn mouse_clipboard_ui(
         "Copy selection to clipboard when selection finishes",
     )
     .on_hover_text(
-        "Off by default: selecting text only fills the primary selection. When on, every \
-         finished selection also replaces the clipboard. Copy always fills both.",
+        "On by default: finishing a mouse selection puts the text in both the primary \
+         selection and the clipboard. When off, selecting only fills the primary selection. \
+         Copy always fills both.",
     );
     ui.horizontal(|ui| {
         ui.label("Clipboard size limit:");
