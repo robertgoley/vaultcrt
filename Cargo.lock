@@ -5041,6 +5041,7 @@ dependencies = [
  "vaultcrt-net",
  "vaultcrt-term",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]

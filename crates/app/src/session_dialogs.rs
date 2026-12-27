@@ -1132,11 +1132,16 @@ fn logon_actions_ui(
                 });
                 ui.horizontal(|ui| {
                     ui.label("Send:");
+                    let has_stored_secret =
+                        step.hide_echo && step.send.is_empty() && step.send_secret_ref.is_some();
                     let mut edit = egui::TextEdit::singleline(&mut step.send)
                         .desired_width(150.0)
                         .font(egui::TextStyle::Monospace);
                     if step.hide_echo {
                         edit = edit.password(true);
+                        if has_stored_secret {
+                            edit = edit.hint_text("(stored in vault; blank to keep)");
+                        }
                     }
                     ui.add(edit);
                     ui.checkbox(&mut step.hide_echo, "Hide")

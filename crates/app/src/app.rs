@@ -1,6 +1,6 @@
 //! Main SecureCRT-style application shell built on eframe / egui 0.38 and egui_dock 0.23.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,9 +14,9 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 use vaultcrt_core::color::format_html_color;
 use vaultcrt_core::config::{
-    MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward, ResolvedJumpStep, SessionConfig, SessionLogConfig,
-    SessionNode, SessionOverride, SessionTree, clamp_font_size, color_setting_rgb,
-    expand_log_template,
+    CredentialBackend, LogonAction, MAX_FONT_SIZE, MIN_FONT_SIZE, PortForward, ResolvedJumpStep,
+    SessionConfig, SessionLogConfig, SessionNode, SessionOverride, SessionTree, clamp_font_size,
+    color_setting_rgb, expand_log_template,
 };
 
 /// Decides whether an `egui_dock` tab close request should actually close the tab.
@@ -33,8 +33,15 @@ use vaultcrt_core::config::{
 pub fn dock_tab_close_allowed(middle_click_close_tab: bool, closed_by_middle_click: bool) -> bool {
     !closed_by_middle_click || middle_click_close_tab
 }
-use vaultcrt_core::secrets::OsKeyringStore;
-use vaultcrt_core::traits::{CredentialStore, Emulation, ProtocolKind, Transport};
+use vaultcrt_core::secrets::{
+    MemoryCredentialStore, OsKeyringStore, actions_need_credential_store,
+    cleanup_removed_logon_secrets, collect_logon_secret_refs, externalize_logon_secrets,
+    resolve_logon_actions, tree_has_pending_logon_secrets,
+};
+use vaultcrt_core::traits::{
+    CredentialStore, Emulation, EncryptedFileCredentialStore, ProtocolKind, Transport,
+    default_vault_path,
+};
 use vaultcrt_mcp::{McpServerHandle, TabHandle, TerminalRegistry};
 use vaultcrt_net::local_pty::LocalPtyTransport;
 use vaultcrt_net::mock::MockTransport;
@@ -48,6 +55,7 @@ use vaultcrt_term::core::{
     CursorPref, Feeder, GridSize, QueryPalette, SharedTerm, new_terminal, term_config,
 };
 use vaultcrt_term::scheme::{Scheme, all_schemes};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::button_bar::{ButtonBarEvent, show_button_bar};
 use crate::command_window::CommandWindowState;
@@ -166,6 +174,32 @@ pub struct AppOptions {
     pub config_dir: PathBuf,
 }
 
+enum PendingVaultAction {
+    Persist(String),
+    StartLogon {
+        tab_id: Uuid,
+        actions: Vec<LogonAction>,
+    },
+}
+
+#[derive(Default)]
+struct VaultUnlockState {
+    open: bool,
+    is_new_vault: bool,
+    passphrase: String,
+    confirm_passphrase: String,
+    error: Option<String>,
+    pending: Option<PendingVaultAction>,
+}
+
+impl VaultUnlockState {
+    fn clear_secrets(&mut self) {
+        self.passphrase.zeroize();
+        self.confirm_passphrase.zeroize();
+        self.error = None;
+    }
+}
+
 pub struct VaultCRTApp {
     ctx: egui::Context,
     tree: SessionTree,
@@ -173,6 +207,13 @@ pub struct VaultCRTApp {
     config_dir: PathBuf,
     runtime: Arc<tokio::runtime::Runtime>,
     credentials: Arc<dyn CredentialStore>,
+    /// True when Local Encrypted Vault (`vault.enc`) is selected/fallback and not yet unlocked.
+    vault_locked: bool,
+    /// Tracks `CredentialBackend` so we detect changes in Global Options.
+    active_credential_pref: CredentialBackend,
+    /// Known `LogonAction.send_secret_ref` keys so removed refs are cleaned up on save/delete.
+    known_logon_refs: BTreeSet<String>,
+    vault_unlock: VaultUnlockState,
     session_manager: SessionManagerState,
     command_window: CommandWindowState,
     quick_connect: QuickConnectState,
@@ -281,6 +322,40 @@ impl VaultCRTApp {
             (None, None, None)
         };
 
+        let active_credential_pref = tree.preferences.credential_backend;
+        let known_logon_refs = collect_logon_secret_refs(&tree);
+        let (credentials, vault_locked, cred_notice): (
+            Arc<dyn CredentialStore>,
+            bool,
+            Option<String>,
+        ) = match active_credential_pref {
+            CredentialBackend::LocalVault => (Arc::new(MemoryCredentialStore::new()), true, None),
+            CredentialBackend::OsKeyring => {
+                let keyring = OsKeyringStore::default_service();
+                if keyring.probe_available() {
+                    (Arc::new(keyring), false, None)
+                } else {
+                    (
+                        Arc::new(MemoryCredentialStore::new()),
+                        false,
+                        Some(
+                            "OS Keyring unavailable; secrets will be kept in memory for this session only."
+                                .into(),
+                        ),
+                    )
+                }
+            }
+            CredentialBackend::Auto => {
+                let keyring = OsKeyringStore::default_service();
+                if keyring.probe_available() {
+                    (Arc::new(keyring), false, None)
+                } else {
+                    // Fall back to Local Encrypted Vault (unlocked lazily on first secret use).
+                    (Arc::new(MemoryCredentialStore::new()), true, None)
+                }
+            }
+        };
+
         let default_font_family = tree.default_session.font_family.clone();
         let default_font_size = clamp_font_size(tree.default_session.font_size);
         let mut app = Self {
@@ -289,7 +364,11 @@ impl VaultCRTApp {
             config_path,
             config_dir: opts.config_dir,
             runtime: opts.runtime,
-            credentials: Arc::new(OsKeyringStore::default_service()),
+            credentials,
+            vault_locked,
+            active_credential_pref,
+            known_logon_refs,
+            vault_unlock: VaultUnlockState::default(),
             session_manager: SessionManagerState::default(),
             command_window: CommandWindowState::new(),
             quick_connect: QuickConnectState::default(),
@@ -329,7 +408,7 @@ impl VaultCRTApp {
             options_dialog: crate::options_dialog::OptionsDialogState::default(),
             import_dialog: crate::import_dialog::ImportDialogState::default(),
             export_dialog: crate::export_dialog::ExportDialogState::default(),
-            status_notice: mcp_notice.or(load_notice),
+            status_notice: mcp_notice.or(load_notice).or(cred_notice),
             events_tx,
             events_rx,
             host_key_queue: VecDeque::new(),
@@ -639,18 +718,89 @@ impl VaultCRTApp {
         }
     }
 
-    /// Starts Logon Actions for a tab and sends any immediate-step output.
+    fn open_vault_unlock_modal(&mut self, pending: Option<PendingVaultAction>) {
+        let vault_path = default_vault_path(&self.config_dir);
+        self.vault_unlock.clear_secrets();
+        self.vault_unlock.is_new_vault = !vault_path.exists();
+        self.vault_unlock.pending = pending;
+        self.vault_unlock.open = true;
+    }
+
+    fn apply_credential_backend_preference(&mut self) {
+        let pref = self.tree.preferences.credential_backend;
+        if pref == self.active_credential_pref {
+            return;
+        }
+        self.active_credential_pref = pref;
+        match pref {
+            CredentialBackend::LocalVault => {
+                self.credentials = Arc::new(MemoryCredentialStore::new());
+                self.vault_locked = true;
+                self.open_vault_unlock_modal(None);
+            }
+            CredentialBackend::OsKeyring => {
+                let keyring = OsKeyringStore::default_service();
+                if keyring.probe_available() {
+                    self.credentials = Arc::new(keyring);
+                    self.vault_locked = false;
+                } else {
+                    self.credentials = Arc::new(MemoryCredentialStore::new());
+                    self.vault_locked = false;
+                    self.status_notice = Some(
+                        "OS Keyring unavailable; secrets will be kept in memory for this session."
+                            .into(),
+                    );
+                }
+            }
+            CredentialBackend::Auto => {
+                let keyring = OsKeyringStore::default_service();
+                if keyring.probe_available() {
+                    self.credentials = Arc::new(keyring);
+                    self.vault_locked = false;
+                } else {
+                    self.credentials = Arc::new(MemoryCredentialStore::new());
+                    self.vault_locked = true;
+                }
+            }
+        }
+    }
+
+    /// Starts Logon Actions for a tab and sends any immediate-step output, resolving any
+    /// hidden `send_secret_ref` payloads through `CredentialStore`.
     fn start_logon_actions(
         &mut self,
         tab_id: Uuid,
         actions: &[vaultcrt_core::config::LogonAction],
     ) {
-        let Some(tab) = self.tabs.get(&tab_id) else {
+        if self.vault_locked && actions_need_credential_store(actions) {
+            self.open_vault_unlock_modal(Some(PendingVaultAction::StartLogon {
+                tab_id,
+                actions: actions.to_vec(),
+            }));
             return;
-        };
-        tab.logon.start(actions, std::time::Instant::now());
-        for bytes in tab.logon.take_pending() {
-            let _ = tab.transport.send_bytes(&bytes);
+        }
+        self.start_logon_actions_now(tab_id, actions);
+    }
+
+    fn start_logon_actions_now(
+        &mut self,
+        tab_id: Uuid,
+        actions: &[vaultcrt_core::config::LogonAction],
+    ) {
+        let (mut resolved, warnings) = resolve_logon_actions(actions, self.credentials.as_ref());
+        if !warnings.is_empty() {
+            self.status_notice = Some(warnings.join("; "));
+        }
+        if let Some(tab) = self.tabs.get(&tab_id) {
+            tab.logon.start(&resolved, std::time::Instant::now());
+            for bytes in tab.logon.take_pending() {
+                let _ = tab.transport.send_bytes(&bytes);
+            }
+        }
+        for action in &mut resolved {
+            if action.hide_echo {
+                action.send.zeroize();
+            }
         }
     }
 
@@ -679,10 +829,47 @@ impl VaultCRTApp {
     }
 
     fn persist(&mut self, notice: String) {
+        if self.vault_locked && tree_has_pending_logon_secrets(&self.tree) {
+            self.open_vault_unlock_modal(Some(PendingVaultAction::Persist(notice)));
+            return;
+        }
+        self.persist_now(notice, false);
+    }
+
+    fn persist_now(&mut self, notice: String, fallback_memory_warning: bool) {
+        let mut extra_warn: Option<String> = if fallback_memory_warning {
+            Some(
+                "Local vault locked — secrets kept in memory for this session only (not written as plaintext to sessions.toml)."
+                    .into(),
+            )
+        } else {
+            None
+        };
+        if let Err(e) = externalize_logon_secrets(&mut self.tree, self.credentials.as_ref()) {
+            // Never allow plaintext hidden logon secrets to be written to sessions.toml;
+            // fall back to ephemeral in-memory storage and warn the user.
+            let mem = Arc::new(MemoryCredentialStore::new());
+            let _ = externalize_logon_secrets(&mut self.tree, mem.as_ref());
+            self.credentials = mem;
+            extra_warn = Some(format!(
+                "Credential store write failed ({e}); secrets kept in memory for this session only."
+            ));
+        }
+        let after_refs = collect_logon_secret_refs(&self.tree);
+        cleanup_removed_logon_secrets(
+            &self.known_logon_refs,
+            &after_refs,
+            self.credentials.as_ref(),
+        );
+        self.known_logon_refs = after_refs;
+
         match self.tree.save_to_toml_atomic(&self.config_path) {
             Ok(()) => {
-                self.status_notice =
-                    Some(format!("{notice} (saved {})", self.config_path.display()))
+                let saved_msg = format!("{notice} (saved {})", self.config_path.display());
+                self.status_notice = Some(match extra_warn {
+                    Some(w) => format!("{saved_msg} — {w}"),
+                    None => saved_msg,
+                });
             }
             Err(e) => self.status_notice = Some(format!("{notice}, but saving failed: {e:#}")),
         }
@@ -1291,6 +1478,7 @@ impl VaultCRTApp {
                     for tab in self.tabs.values_mut() {
                         tab.scheme_override = None;
                     }
+                    self.apply_credential_backend_preference();
                     self.persist("Saved global options".into());
                 }
                 OptionsOutcome::Reverted | OptionsOutcome::None => {}
@@ -1313,7 +1501,150 @@ impl VaultCRTApp {
         if self.show_global_settings {
             self.show_global_settings_dialog(ctx);
         }
+        self.show_vault_unlock_modal(ctx);
         self.show_app_close_confirm(ctx);
+    }
+
+    fn show_vault_unlock_modal(&mut self, ctx: &egui::Context) {
+        if !self.vault_unlock.open {
+            return;
+        }
+        let vault_path = default_vault_path(&self.config_dir);
+        let is_new = self.vault_unlock.is_new_vault;
+        let mut submit = false;
+        let mut cancel = false;
+
+        let resp = egui::Modal::new(egui::Id::NULL.with("vault_unlock_modal")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading(if is_new {
+                "Create Local Encrypted Vault"
+            } else {
+                "Unlock Local Encrypted Vault"
+            });
+            ui.label(
+                RichText::new(format!("Vault file: {}", vault_path.display()))
+                    .small()
+                    .weak(),
+            );
+            ui.label(if is_new {
+                "Choose a master passphrase to encrypt hidden Logon Action secrets in vault.enc                  (Argon2id + XChaCha20-Poly1305)."
+            } else {
+                "Enter your master passphrase to unlock saved secrets in vault.enc."
+            });
+            ui.add_space(6.0);
+
+            egui::Grid::new("vault_unlock_grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Master passphrase:");
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.vault_unlock.passphrase)
+                            .password(true)
+                            .desired_width(240.0),
+                    );
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !is_new {
+                        submit = true;
+                    }
+                    ui.end_row();
+
+                    if is_new {
+                        ui.label("Confirm passphrase:");
+                        let r2 = ui.add(
+                            egui::TextEdit::singleline(&mut self.vault_unlock.confirm_passphrase)
+                                .password(true)
+                                .desired_width(240.0),
+                        );
+                        if r2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                        ui.end_row();
+                    }
+                });
+
+            if let Some(ref err) = self.vault_unlock.error {
+                ui.add_space(4.0);
+                ui.colored_label(Color32::from_rgb(220, 80, 80), err);
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if is_new { "Create & Unlock" } else { "Unlock" })
+                    .clicked()
+                {
+                    submit = true;
+                }
+                if ui.button("Cancel (Session-Only Memory)").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+        if resp.should_close() {
+            cancel = true;
+        }
+
+        if submit {
+            let pass = Zeroizing::new(self.vault_unlock.passphrase.clone());
+            if pass.is_empty() {
+                self.vault_unlock.error = Some("Passphrase must not be empty.".into());
+                return;
+            }
+            if is_new && pass.as_str() != self.vault_unlock.confirm_passphrase.as_str() {
+                self.vault_unlock.error = Some("Passphrases do not match.".into());
+                return;
+            }
+            match EncryptedFileCredentialStore::open(&vault_path, pass.as_str()) {
+                Ok(store) => {
+                    if let Err(e) = store.ensure_created() {
+                        self.vault_unlock.error = Some(format!("Could not create vault: {e}"));
+                        return;
+                    }
+                    self.credentials = Arc::new(store);
+                    self.vault_locked = false;
+                    let pending = self.vault_unlock.pending.take();
+                    self.vault_unlock.clear_secrets();
+                    self.vault_unlock.open = false;
+                    self.status_notice = Some(format!(
+                        "Unlocked local encrypted vault ({})",
+                        vault_path.display()
+                    ));
+                    if let Some(action) = pending {
+                        match action {
+                            PendingVaultAction::Persist(msg) => self.persist_now(msg, false),
+                            PendingVaultAction::StartLogon { tab_id, actions } => {
+                                self.start_logon_actions_now(tab_id, &actions);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.vault_unlock.error = Some(format!("Unlock failed: {e}"));
+                }
+            }
+        } else if cancel {
+            let pending = self.vault_unlock.pending.take();
+            self.vault_unlock.clear_secrets();
+            self.vault_unlock.open = false;
+            if let Some(action) = pending {
+                match action {
+                    PendingVaultAction::Persist(msg) => self.persist_now(msg, true),
+                    PendingVaultAction::StartLogon { tab_id, actions } => {
+                        self.status_notice = Some(
+                            "Local vault locked — hidden Logon Action secrets could not be loaded."
+                                .into(),
+                        );
+                        self.start_logon_actions_now(tab_id, &actions);
+                    }
+                }
+            } else {
+                self.status_notice = Some(
+                    "Local vault remains locked; secrets are kept in memory for this session only."
+                        .into(),
+                );
+            }
+        }
     }
 
     /// `Options -> Global Settings...`: application-wide UI preferences, saved immediately.

@@ -10,8 +10,17 @@ use std::path::{Path, PathBuf};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::crypto::{self, EncryptedBlob};
+
+/// Default filename for the local encrypted credential vault inside the config directory.
+pub const VAULT_FILE_NAME: &str = "vault.enc";
+
+/// Returns the default path to the local encrypted vault (`<config_dir>/vault.enc`).
+pub fn default_vault_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(VAULT_FILE_NAME)
+}
 
 /// Standard errors returned by extension traits and stubs.
 #[derive(Debug, Error)]
@@ -333,9 +342,9 @@ impl CredentialStore for OpenBaoCredentialStoreStub {
 /// Local encrypted credential store backed by Argon2id + XChaCha20-Poly1305 (`crate::crypto`).
 pub struct EncryptedFileCredentialStore {
     path: PathBuf,
-    passphrase: String,
+    passphrase: Zeroizing<String>,
     kdf_params: Option<(u32, u32, u32)>,
-    cache: RwLock<BTreeMap<String, String>>,
+    cache: RwLock<BTreeMap<String, Zeroizing<String>>>,
 }
 
 impl EncryptedFileCredentialStore {
@@ -351,15 +360,26 @@ impl EncryptedFileCredentialStore {
         kdf_params: Option<(u32, u32, u32)>,
     ) -> CoreResult<Self> {
         let path = path.as_ref().to_path_buf();
-        let passphrase = passphrase.into();
-        let map = if path.exists() {
+        let passphrase = Zeroizing::new(passphrase.into());
+        if passphrase.is_empty() {
+            return Err(CoreError::Storage(
+                "The vault passphrase must not be empty.".into(),
+            ));
+        }
+        let map: BTreeMap<String, Zeroizing<String>> = if path.exists() {
             let raw = std::fs::read_to_string(&path)?;
             let blob: EncryptedBlob = serde_json::from_str(&raw)
                 .map_err(|e| CoreError::Storage(format!("parse vault blob: {e}")))?;
-            let plain = crypto::decrypt(&passphrase, &blob)
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
-            serde_json::from_slice(&plain)
-                .map_err(|e| CoreError::Storage(format!("parse vault map: {e}")))?
+            let plain = Zeroizing::new(
+                crypto::decrypt(&passphrase, &blob)
+                    .map_err(|e| CoreError::Storage(e.to_string()))?,
+            );
+            let parsed: BTreeMap<String, String> = serde_json::from_slice(&plain)
+                .map_err(|e| CoreError::Storage(format!("parse vault map: {e}")))?;
+            parsed
+                .into_iter()
+                .map(|(k, v)| (k, Zeroizing::new(v)))
+                .collect()
         } else {
             BTreeMap::new()
         };
@@ -371,22 +391,35 @@ impl EncryptedFileCredentialStore {
         })
     }
 
-    fn flush(&self, map: &BTreeMap<String, String>) -> CoreResult<()> {
-        let plain = serde_json::to_vec(map)
-            .map_err(|e| CoreError::Storage(format!("serialize vault map: {e}")))?;
+    /// Returns the filesystem path of this vault file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Ensures the encrypted vault file exists on disk (writing an empty encrypted map if new).
+    pub fn ensure_created(&self) -> CoreResult<()> {
+        if !self.path.exists() {
+            let guard = self.cache.read();
+            self.flush(&guard)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&self, map: &BTreeMap<String, Zeroizing<String>>) -> CoreResult<()> {
+        let serializable: BTreeMap<&str, &str> =
+            map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let plain = Zeroizing::new(
+            serde_json::to_vec(&serializable)
+                .map_err(|e| CoreError::Storage(format!("serialize vault map: {e}")))?,
+        );
         let blob = match self.kdf_params {
             Some(p) => crypto::encrypt_with(&self.passphrase, &plain, p),
             None => crypto::encrypt(&self.passphrase, &plain),
         }
         .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let raw = serde_json::to_string_pretty(&blob)
             .map_err(|e| CoreError::Storage(format!("serialize vault blob: {e}")))?;
-        std::fs::write(&self.path, raw)?;
+        crate::fs_secure::write_private_file_atomic(&self.path, raw.as_bytes())?;
         Ok(())
     }
 }
@@ -397,12 +430,12 @@ impl CredentialStore for EncryptedFileCredentialStore {
     }
 
     fn get(&self, key: &str) -> CoreResult<Option<String>> {
-        Ok(self.cache.read().get(key).cloned())
+        Ok(self.cache.read().get(key).map(|v| v.as_str().to_string()))
     }
 
     fn set(&self, key: &str, value: &str) -> CoreResult<()> {
         let mut guard = self.cache.write();
-        guard.insert(key.to_string(), value.to_string());
+        guard.insert(key.to_string(), Zeroizing::new(value.to_string()));
         self.flush(&guard)
     }
 

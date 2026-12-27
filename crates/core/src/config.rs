@@ -558,21 +558,46 @@ pub fn delete_highlight_set(tree: &mut SessionTree, name: &str) -> bool {
 pub const DEFAULT_LOGON_TIMEOUT_MS: u64 = 10_000;
 
 /// One SecureCRT-style Logon Action step: wait for `expect`, then send `send`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogonAction {
     /// Text (or regular expression when `is_regex`) to wait for in the session output.
     /// Empty means "send immediately" without waiting.
     pub expect: String,
     /// Text to send when the step matches; escape sequences (`\r` `\n` `\t` `\xHH` `\\`)
-    /// are decoded.
+    /// are decoded. For `hide_echo = true` steps persisted via `CredentialStore`, this
+    /// field is kept empty on disk and the secret is referenced by `send_secret_ref`.
     pub send: String,
+    /// Opaque key in `CredentialStore` (e.g. `<session-uuid>/logon_action/<action-uuid>`)
+    /// holding the secret `send` payload when `hide_echo = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_secret_ref: Option<String>,
     pub is_regex: bool,
-    /// Treat `send` as a secret: never log it, and mask it if the remote echoes it.
+    /// Treat `send` as a secret: never log it, store it in `CredentialStore`, and mask it
+    /// if the remote echoes it.
     pub hide_echo: bool,
     /// Milliseconds to wait for `expect` before aborting the remaining steps (0 = no timeout).
     pub timeout_ms: u64,
     pub enabled: bool,
+}
+
+impl std::fmt::Debug for LogonAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let send_display: &dyn std::fmt::Debug = if self.hide_echo {
+            &"[REDACTED]"
+        } else {
+            &self.send
+        };
+        f.debug_struct("LogonAction")
+            .field("expect", &self.expect)
+            .field("send", send_display)
+            .field("send_secret_ref", &self.send_secret_ref)
+            .field("is_regex", &self.is_regex)
+            .field("hide_echo", &self.hide_echo)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 impl Default for LogonAction {
@@ -580,6 +605,7 @@ impl Default for LogonAction {
         Self {
             expect: String::new(),
             send: String::new(),
+            send_secret_ref: None,
             is_regex: false,
             hide_echo: false,
             timeout_ms: DEFAULT_LOGON_TIMEOUT_MS,
@@ -835,6 +861,37 @@ impl SessionNode {
 
 pub use crate::buttons::{ButtonAction, ButtonBarConfig, CommandButton};
 
+/// Which credential backend VaultCRT uses to persist secrets (such as hidden Logon Actions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CredentialBackend {
+    /// Use the OS Keyring when available; automatically fall back to the local encrypted
+    /// vault (`vault.enc`) when no OS keyring daemon is available.
+    #[default]
+    Auto,
+    /// Always use the local encrypted vault (`vault.enc`, Argon2id + XChaCha20-Poly1305),
+    /// opting out of the OS keyring/keystore.
+    LocalVault,
+    /// Prefer the OS Keyring only (falls back to ephemeral in-memory storage if unavailable).
+    OsKeyring,
+}
+
+impl CredentialBackend {
+    pub const ALL: [CredentialBackend; 3] = [
+        CredentialBackend::Auto,
+        CredentialBackend::LocalVault,
+        CredentialBackend::OsKeyring,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            CredentialBackend::Auto => "Auto (OS Keyring, fallback to Local Encrypted Vault)",
+            CredentialBackend::LocalVault => "Local Encrypted Vault (vault.enc — no OS keyring)",
+            CredentialBackend::OsKeyring => "OS Keyring only",
+        }
+    }
+}
+
 /// Application-wide UI preferences persisted in `sessions.toml` under `[preferences]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -849,6 +906,9 @@ pub struct AppPreferences {
     /// `Options -> Global Settings...` to close immediately.
     #[serde(default = "default_true")]
     pub confirm_app_close: bool,
+    /// Credential storage backend preference (`auto`, `local-vault`, or `os-keyring`).
+    #[serde(default)]
+    pub credential_backend: CredentialBackend,
 }
 
 impl Default for AppPreferences {
@@ -856,6 +916,7 @@ impl Default for AppPreferences {
         Self {
             middle_click_close_tab: false,
             confirm_app_close: true,
+            credential_backend: CredentialBackend::Auto,
         }
     }
 }
@@ -991,13 +1052,9 @@ impl SessionTree {
     }
 
     pub fn save_to_toml(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let body = self.to_toml_string()?;
-        std::fs::write(path, body).with_context(|| format!("write {}", path.display()))
+        crate::fs_secure::write_private_file(path, body.as_bytes())
+            .with_context(|| format!("write {}", path.display()))
     }
 
     pub fn load_from_toml(path: &Path) -> Result<Self> {
@@ -1008,33 +1065,13 @@ impl SessionTree {
 }
 
 impl SessionTree {
-    /// Writes sessions.toml atomically: serialize to a sibling temp file, fsync it, then
-    /// rename it over the destination so a crash never leaves a half-written file.
+    /// Writes sessions.toml atomically with private permissions (0600 file / 0700 dir on Unix):
+    /// serialize to a sibling temp file, fsync it, then rename it over the destination so a
+    /// crash never leaves a half-written file.
     pub fn save_to_toml_atomic(&self, path: &Path) -> Result<()> {
-        use std::io::Write;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
-        }
         let body = self.to_toml_string()?;
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "sessions.toml".into());
-        let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-        {
-            let mut f =
-                std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-            f.write_all(body.as_bytes())?;
-            f.sync_all()?;
-        }
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("replace {}", path.display()));
-        }
-        Ok(())
+        crate::fs_secure::write_private_file_atomic(path, body.as_bytes())
+            .with_context(|| format!("write {}", path.display()))
     }
 
     /// Loads sessions.toml; returns the starter sample tree when the file does not exist yet.

@@ -14,6 +14,30 @@ struct Args {
     scale: Option<f64>,
 }
 
+/// Checks if the CLI invocation is the headless `vault` subcommand (supporting an optional
+/// leading `--config-dir <path>`), returning `Some((vault_args, config_dir))` when matched.
+fn extract_vault_subcommand(raw_args: &[String]) -> Option<(Vec<String>, Option<PathBuf>)> {
+    let mut i = 0;
+    let mut config_dir: Option<PathBuf> = None;
+    while i < raw_args.len() {
+        match raw_args[i].as_str() {
+            "vault" => {
+                return Some((raw_args[i + 1..].to_vec(), config_dir));
+            }
+            "--config-dir" if i + 1 < raw_args.len() => {
+                config_dir = Some(PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            }
+            other if other.starts_with("--config-dir=") => {
+                config_dir = Some(PathBuf::from(&other["--config-dir=".len()..]));
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn parse_args() -> Result<Args> {
     let mut out = Args {
         start_mock: false,
@@ -53,7 +77,8 @@ fn parse_args() -> Result<Args> {
             }
             "--help" | "-h" => {
                 println!(
-                    "vaultcrt [--mock] [--config-dir <path>] [--mcp-listen 127.0.0.1:<port>] [--scale <factor>]"
+                    "vaultcrt [--mock] [--config-dir <path>] [--mcp-listen 127.0.0.1:<port>] [--scale <factor>]\n\
+vaultcrt vault <list|get|set|delete> [--vault <path>] [--config-dir <dir>]"
                 );
                 std::process::exit(0);
             }
@@ -64,6 +89,13 @@ fn parse_args() -> Result<Args> {
 }
 
 fn main() -> Result<()> {
+    // Handle headless `vaultcrt vault ...` before GUI/winit initialization so it works
+    // completely offline without X11 or Wayland.
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some((vault_args, cfg_dir)) = extract_vault_subcommand(&raw_args) {
+        return vaultcrt_app::vault_cli::run_from_args(&vault_args, cfg_dir);
+    }
+
     // Must run before any thread starts and before winit reads WINIT_X11_SCALE_FACTOR.
     let cli_scale = parse_args().ok().and_then(|a| a.scale);
     let scale_decision = vaultcrt_app::scale::apply_scale_policy(cli_scale);

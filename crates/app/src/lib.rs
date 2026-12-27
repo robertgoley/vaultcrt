@@ -20,3 +20,4 @@ pub mod session_dialogs;
 pub mod session_manager;
 pub mod sftp_panel;
 pub mod terminal_widget;
+pub mod vault_cli;

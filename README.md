@@ -47,7 +47,45 @@ cargo run -p vaultcrt-app --bin vaultcrt
 
 ## Configuration
 
-Settings live in the platform config directory: `~/.config/vaultcrt` on Linux (or `$XDG_CONFIG_HOME/vaultcrt`) and `%APPDATA%\VaultCRT` on Windows. Use `--config-dir <path>` for portable installs or isolated test runs.
+Settings live in the platform config directory: `~/.config/vaultcrt` on Linux (or `$XDG_CONFIG_HOME/vaultcrt`) and `%APPDATA%\VaultCRT` on Windows. Use `--config-dir <path>` for portable installs or isolated test runs. On Unix, the config directory is created with `0700` permissions and `sessions.toml` / `vault.enc` are written atomically with `0600` permissions.
+
+## Offline Vault Access (CLI)
+
+Hidden Logon Action secrets (and other local credentials) are never written in plaintext to `sessions.toml`. Under **Options → Global Options → General → Credential Storage**, you can choose:
+
+- **Auto** *(default)*: uses the OS Keyring (Secret Service on Linux, Credential Manager on Windows) when available, and automatically falls back to the local encrypted vault (`vault.enc`) when no OS keyring daemon is running.
+- **Local Encrypted Vault**: explicitly opts out of the OS keyring/keystore and always stores secrets in `vault.enc`.
+- **OS Keyring only**: uses the OS Keyring only (falling back to session-only memory if unavailable).
+
+The local vault file lives at:
+
+- **Linux:** `~/.config/vaultcrt/vault.enc` (or `$XDG_CONFIG_HOME/vaultcrt/vault.enc`)
+- **Windows:** `%APPDATA%\VaultCRT\vault.enc`
+- **Custom config dir:** `<config-dir>/vault.enc` (via `--config-dir <dir>` or `--vault <path>`)
+
+It is encrypted with **Argon2id** (key derivation) + **XChaCha20-Poly1305** (authenticated encryption) and written atomically with `0600` permissions on Unix.
+
+You can inspect, back up, or recover secrets offline outside the GUI (no X11/Wayland display required) with the `vaultcrt vault` CLI subcommand:
+
+```sh
+# List all stored secret keys (prompts interactively for the master passphrase on a TTY)
+vaultcrt vault list
+
+# Read one secret value to stdout
+vaultcrt vault get <key>
+
+# Store or update a secret (reads value from stdin when piped, or prompts without echo on a TTY)
+printf '%s\n' 'my-secret-value' | vaultcrt vault set <key>
+
+# Delete a secret key
+vaultcrt vault delete <key>
+
+# Target a specific vault file (e.g., a backup copy)
+vaultcrt vault list --vault /path/to/backup/vault.enc
+
+# Non-interactive / script usage via environment variable (passphrases are never accepted as CLI flags)
+VAULTCRT_VAULT_PASSPHRASE='...' vaultcrt vault get <key>
+```
 
 ## MCP UI testing
 

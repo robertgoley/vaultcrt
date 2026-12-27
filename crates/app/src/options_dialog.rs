@@ -248,6 +248,25 @@ fn general_ui(ui: &mut egui::Ui, tree: &mut SessionTree) {
             .small()
             .weak(),
     );
+    ui.separator();
+    ui.heading("Credential Storage");
+    for backend in vaultcrt_core::config::CredentialBackend::ALL {
+        ui.radio_value(
+            &mut tree.preferences.credential_backend,
+            backend,
+            backend.label(),
+        );
+    }
+    ui.label(
+        RichText::new(
+            "Hidden Logon Action secrets are never written in plaintext to sessions.toml. \
+             When Local Encrypted Vault is active, secrets are stored in vault.enc (Argon2id + \
+             XChaCha20-Poly1305, 0600 on Unix) and can also be accessed offline via \
+             `vaultcrt vault list|get|set|delete`.",
+        )
+        .small()
+        .weak(),
+    );
 }
 
 fn terminal_defaults_ui(

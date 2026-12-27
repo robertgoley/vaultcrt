@@ -6,6 +6,7 @@ pub mod color;
 pub mod config;
 pub mod crypto;
 pub mod export;
+pub mod fs_secure;
 pub mod import;
 pub mod keymap;
 pub mod schemes;
