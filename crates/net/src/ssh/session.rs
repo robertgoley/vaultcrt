@@ -226,6 +226,56 @@ pub fn preferred_algorithms(allow_legacy: bool) -> russh::Preferred {
     }
 }
 
+fn is_kex_marker(name: &russh::kex::Name) -> bool {
+    matches!(
+        *name,
+        russh::kex::EXTENSION_SUPPORT_AS_CLIENT
+            | russh::kex::EXTENSION_SUPPORT_AS_SERVER
+            | russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT
+            | russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER
+    )
+}
+
+fn pick<T: Clone>(names: &[&str], pool: &[T], name_of: impl Fn(&T) -> String) -> Vec<T> {
+    names
+        .iter()
+        .filter_map(|n| pool.iter().find(|a| name_of(a) == *n).cloned())
+        .collect()
+}
+
+/// Applies custom algorithm lists on top of `preferred_algorithms(allow_legacy)`. Fails on
+/// unsupported names, on legacy names without `allow_legacy`, and on empty results. The
+/// key-exchange extension markers (including strict kex) are always kept.
+pub fn custom_algorithms(
+    allow_legacy: bool,
+    custom: &vaultcrt_core::shorthand::SshAlgorithms,
+) -> Result<russh::Preferred> {
+    use std::borrow::Cow;
+    use vaultcrt_core::shorthand::AlgKind;
+
+    let base = preferred_algorithms(allow_legacy);
+    if custom.is_empty() {
+        return Ok(base);
+    }
+    let list = |k: AlgKind| {
+        k.resolve(custom.get(k), allow_legacy)
+            .map_err(|e| anyhow!(e))
+    };
+    let mut kex = pick(&list(AlgKind::Kex)?, &base.kex, |n| n.as_ref().to_string());
+    kex.extend(base.kex.iter().filter(|n| is_kex_marker(n)).copied());
+    Ok(russh::Preferred {
+        kex: Cow::Owned(kex),
+        key: Cow::Owned(pick(&list(AlgKind::HostKey)?, &base.key, |a| a.to_string())),
+        cipher: Cow::Owned(pick(&list(AlgKind::Ciphers)?, &base.cipher, |n| {
+            n.as_ref().to_string()
+        })),
+        mac: Cow::Owned(pick(&list(AlgKind::Macs)?, &base.mac, |n| {
+            n.as_ref().to_string()
+        })),
+        ..base
+    })
+}
+
 /// Parameters for connecting an SSH2 session.
 #[derive(Clone)]
 pub struct SshConnectParams {
@@ -271,6 +321,8 @@ pub struct SshConnectParams {
     pub connect_timeout_secs: u64,
     /// Request SSH agent forwarding on the destination session (never on jump hops).
     pub forward_agent: bool,
+    /// Custom algorithm lists for the destination (and raw jump hops).
+    pub ssh_algorithms: vaultcrt_core::shorthand::SshAlgorithms,
 }
 
 impl SshConnectParams {
@@ -1477,13 +1529,22 @@ async fn authenticate_destination(
 ///
 /// Host certificate algorithms are advertised only when a matching `@cert-authority`
 /// entry exists for that host and port, decided independently for each hop.
+#[cfg(test)]
 fn client_config(
     params: &SshConnectParams,
     allow_legacy: bool,
     host: &str,
     port: u16,
 ) -> client::Config {
-    let mut preferred = preferred_algorithms(allow_legacy);
+    client_config_with(params, preferred_algorithms(allow_legacy), host, port)
+}
+
+fn client_config_with(
+    params: &SshConnectParams,
+    mut preferred: russh::Preferred,
+    host: &str,
+    port: u16,
+) -> client::Config {
     if known_hosts::has_cert_authority_for(
         &params.known_hosts_file(),
         params.user_known_hosts.as_deref(),
@@ -1530,9 +1591,9 @@ impl SshClient {
     }
 
     async fn connect_inner(params: &SshConnectParams, clock: PromptClock) -> Result<Self> {
-        let config = Arc::new(client_config(
+        let config = Arc::new(client_config_with(
             params,
-            params.allow_legacy_ssh_algorithms,
+            custom_algorithms(params.allow_legacy_ssh_algorithms, &params.ssh_algorithms)?,
             &params.host,
             params.port,
         ));
@@ -1543,7 +1604,16 @@ impl SshClient {
             let hop_legacy = hop
                 .allow_legacy_ssh_algorithms
                 .unwrap_or(params.allow_legacy_ssh_algorithms);
-            let hop_config = Arc::new(client_config(params, hop_legacy, &hop.host, hop.port));
+            let hop_algs = hop
+                .ssh_algorithms
+                .as_ref()
+                .unwrap_or(&params.ssh_algorithms);
+            let hop_config = Arc::new(client_config_with(
+                params,
+                custom_algorithms(hop_legacy, hop_algs)?,
+                &hop.host,
+                hop.port,
+            ));
             let hop_handler = ClientHandler {
                 host: hop.host.clone(),
                 port: hop.port,
@@ -1639,6 +1709,21 @@ impl SshClient {
         rows: u32,
         sink: OutputSink,
     ) -> Result<SshShellTransport> {
+        self.open_shell_with_env(term_env, cols, rows, sink, &Default::default())
+            .await
+    }
+
+    /// Like `open_shell`, sending `env` variables as SSH `env` requests before the shell
+    /// starts. Servers only accept names their `AcceptEnv` allows.
+    pub async fn open_shell_with_env(
+        &self,
+        term_env: &str,
+        cols: u32,
+        rows: u32,
+        sink: OutputSink,
+        env: &vaultcrt_core::shorthand::EnvironmentConfig,
+    ) -> Result<SshShellTransport> {
+        env.validate().map_err(|e| anyhow!(e))?;
         let mut channel = self
             .handle
             .channel_open_session()
@@ -1649,6 +1734,12 @@ impl SshClient {
             if let Err(e) = channel.agent_forward(true).await {
                 log::warn!("agent forwarding request failed: {e}");
             }
+        }
+        for (name, value) in &env.set {
+            channel
+                .set_env(false, name.as_str(), value.as_str())
+                .await
+                .with_context(|| format!("send environment variable {name}"))?;
         }
         channel
             .request_pty(false, term_env, cols, rows, 0, 0, &[])
@@ -2128,6 +2219,53 @@ mod security_tests {
     }
 
     #[test]
+    fn core_algorithm_catalog_matches_russh() {
+        use vaultcrt_core::shorthand::AlgKind;
+        for legacy in [false, true] {
+            let p = preferred_algorithms(legacy);
+            let kex: Vec<String> = p
+                .kex
+                .iter()
+                .filter(|k| !is_kex_marker(k))
+                .map(|k| k.as_ref().to_string())
+                .collect();
+            for (kind, actual) in [
+                (AlgKind::Ciphers, names(&p.cipher)),
+                (AlgKind::Macs, names(&p.mac)),
+                (AlgKind::Kex, kex),
+                (AlgKind::HostKey, key_names(&p)),
+            ] {
+                assert_eq!(kind.resolve("", legacy).unwrap(), actual, "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn custom_algorithms_apply_and_keep_kex_markers() {
+        let custom = vaultcrt_core::shorthand::SshAlgorithms {
+            ciphers: "aes128-ctr".into(),
+            kex: "curve25519-sha256".into(),
+            host_key: "ssh-ed25519".into(),
+            macs: "-hmac-sha2-512".into(),
+        };
+        let p = custom_algorithms(false, &custom).unwrap();
+        assert_eq!(names(&p.cipher), ["aes128-ctr"]);
+        assert_eq!(key_names(&p), ["ssh-ed25519"]);
+        assert_eq!(p.kex[0], russh::kex::CURVE25519);
+        assert!(
+            p.kex
+                .contains(&russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT)
+        );
+        assert_eq!(p.mac.len(), 3);
+        let legacy = vaultcrt_core::shorthand::SshAlgorithms {
+            ciphers: "aes128-cbc".into(),
+            ..Default::default()
+        };
+        assert!(custom_algorithms(false, &legacy).is_err());
+        assert!(custom_algorithms(true, &legacy).is_ok());
+    }
+
+    #[test]
     fn ssh_auth_debug_redacts_secrets() {
         let pw = SshAuth::Password("hunter2-secret".to_string().into());
         let dbg = format!("{pw:?}");
@@ -2217,6 +2355,7 @@ mod cert_advertisement_tests {
             kbd_interactive_prompt: None,
             connect_timeout_secs: 0,
             forward_agent: false,
+            ssh_algorithms: Default::default(),
         }
     }
 

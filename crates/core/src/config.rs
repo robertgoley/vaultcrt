@@ -797,6 +797,19 @@ pub struct SessionConfig {
     /// Stored in plain text in `sessions.toml`; it must not be a secret. Default empty.
     #[serde(default)]
     pub anti_idle_string: String,
+    /// Environment variables sent to the SSH destination with `env` channel requests.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::shorthand::EnvironmentConfig::is_empty"
+    )]
+    pub environment: crate::shorthand::EnvironmentConfig,
+    /// Custom SSH algorithm lists. Empty lists use the preset chosen by
+    /// `allow_legacy_ssh_algorithms`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::shorthand::SshAlgorithms::is_empty"
+    )]
+    pub ssh_algorithms: crate::shorthand::SshAlgorithms,
 }
 
 /// Default anti-idle interval in seconds.
@@ -854,6 +867,8 @@ impl Default for SessionConfig {
             anti_idle: false,
             anti_idle_interval_secs: DEFAULT_ANTI_IDLE_INTERVAL_SECS,
             anti_idle_string: String::new(),
+            environment: crate::shorthand::EnvironmentConfig::default(),
+            ssh_algorithms: crate::shorthand::SshAlgorithms::default(),
         }
     }
 }
@@ -944,6 +959,12 @@ pub struct SessionOverride {
     /// Anti-idle string override; None inherits.
     #[serde(default)]
     pub anti_idle_string: Option<String>,
+    /// Environment override (whole table); None inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<crate::shorthand::EnvironmentConfig>,
+    /// Custom SSH algorithm override (whole table); None inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_algorithms: Option<crate::shorthand::SshAlgorithms>,
 }
 
 impl SessionOverride {
@@ -1053,6 +1074,12 @@ impl SessionOverride {
         }
         if let Some(ref v) = self.anti_idle_string {
             base.anti_idle_string = v.clone();
+        }
+        if let Some(ref v) = self.environment {
+            base.environment = v.clone();
+        }
+        if let Some(ref v) = self.ssh_algorithms {
+            base.ssh_algorithms = v.clone();
         }
         base
     }

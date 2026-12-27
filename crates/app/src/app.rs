@@ -342,6 +342,7 @@ pub struct JumpSessionAuth {
     /// The jump session's own credentials, or None when it has none saved (prompt).
     pub auth: Option<SshAuth>,
     pub allow_legacy_ssh_algorithms: bool,
+    pub ssh_algorithms: vaultcrt_core::shorthand::SshAlgorithms,
 }
 
 enum ConnEvent {
@@ -4268,6 +4269,7 @@ fn resolve_jump_session_auth(
             JumpSessionAuth {
                 auth,
                 allow_legacy_ssh_algorithms: hop_cfg.allow_legacy_ssh_algorithms,
+                ssh_algorithms: hop_cfg.ssh_algorithms.clone(),
             },
         );
     }
@@ -4466,6 +4468,7 @@ async fn connect_in_background(
                                     _ => None,
                                 },
                                 ssh_config_certificate_file: None,
+                                ssh_algorithms: own.map(|o| o.ssh_algorithms.clone()),
                             });
                         }
                         ResolvedJumpStep::RawSpec(raw) => {
@@ -4512,10 +4515,11 @@ async fn connect_in_background(
                 kbd_interactive_prompt: Some(kbd_prompt),
                 connect_timeout_secs: cfg.ssh_connect_timeout_secs,
                 forward_agent: cfg.forward_agent,
+                ssh_algorithms: cfg.ssh_algorithms.clone(),
             };
             let client = SshClient::connect(&params).await?;
             let shell = client
-                .open_shell(cfg.emulation.term_env(), 80, 24, sink)
+                .open_shell_with_env(cfg.emulation.term_env(), 80, 24, sink, &cfg.environment)
                 .await?;
             // Keep the client handle alive as long as the shell transport lives.
             let transport: Arc<dyn Transport> = Arc::new(SshShellWithClient {

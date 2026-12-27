@@ -350,6 +350,20 @@ impl server::Handler for TestSshHandler {
         Ok(())
     }
 
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        variable_name: &str,
+        variable_value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.data(
+            channel,
+            format!("ENV:{variable_name}={variable_value}\r\n").into_bytes(),
+        )?;
+        Ok(())
+    }
+
     async fn shell_request(
         &mut self,
         channel: ChannelId,
@@ -559,6 +573,7 @@ fn base_params(
         kbd_interactive_prompt: None,
         connect_timeout_secs: 0,
         forward_agent: false,
+        ssh_algorithms: Default::default(),
     }
 }
 
@@ -2414,4 +2429,41 @@ async fn long_file_names_transfer_without_exceeding_name_limits() {
 
     let _ = client.disconnect().await;
     server_task.abort();
+}
+
+#[tokio::test]
+async fn environment_is_sent_before_the_shell_and_custom_algorithms_connect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (addr, _server_task) = start_test_ssh_server(tmp.path().to_path_buf()).await;
+    let mut params = base_params(addr, tmp.path().join("known_hosts"), None);
+    params.ssh_algorithms.ciphers = "aes256-ctr".into();
+    params.ssh_algorithms.kex = "curve25519-sha256".into();
+    let client = SshClient::connect(&params).await.expect("SSH connect");
+    let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let recv_clone = received.clone();
+    let env = vaultcrt_core::shorthand::parse_environment("LANG=C.UTF-8").unwrap();
+    let _shell = client
+        .open_shell_with_env(
+            "xterm",
+            80,
+            24,
+            Arc::new(move |bytes| recv_clone.lock().extend_from_slice(bytes)),
+            &env,
+        )
+        .await
+        .expect("open shell");
+    let mut got = String::new();
+    for _ in 0..80 {
+        got = String::from_utf8_lossy(&received.lock()).to_string();
+        if got.contains("WELCOME-VAULTCRT") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let at = got.find("ENV:LANG=C.UTF-8").expect("env request");
+    assert!(at < got.find("WELCOME-VAULTCRT").unwrap());
+    let _ = client.disconnect().await;
+
+    params.ssh_algorithms.ciphers = "aes128-cbc".into();
+    assert!(SshClient::connect(&params).await.is_err());
 }

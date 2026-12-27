@@ -390,6 +390,8 @@ pub struct JumpHop {
     pub certificate_file: Option<PathBuf>,
     /// `CertificateFile` from `~/.ssh/config` for this hop.
     pub ssh_config_certificate_file: Option<PathBuf>,
+    /// Custom algorithm lists of this hop's own session. None uses the destination's.
+    pub ssh_algorithms: Option<vaultcrt_core::shorthand::SshAlgorithms>,
 }
 
 impl std::fmt::Debug for JumpHop {
@@ -410,6 +412,7 @@ impl std::fmt::Debug for JumpHop {
                 "ssh_config_certificate_file",
                 &self.ssh_config_certificate_file,
             )
+            .field("ssh_algorithms", &self.ssh_algorithms)
             .finish()
     }
 }
@@ -432,6 +435,7 @@ impl JumpHop {
             allow_legacy_ssh_algorithms: None,
             certificate_file: None,
             ssh_config_certificate_file: None,
+            ssh_algorithms: None,
         }
     }
 }

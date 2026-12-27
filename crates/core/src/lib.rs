@@ -11,5 +11,6 @@ pub mod import;
 pub mod keymap;
 pub mod schemes;
 pub mod secrets;
+pub mod shorthand;
 pub mod traits;
 pub mod ui_state;
