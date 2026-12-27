@@ -130,6 +130,15 @@ pub enum SshAuth {
     KeyFile {
         path: PathBuf,
         passphrase: Option<Zeroizing<String>>,
+        /// Explicit OpenSSH user certificate. When None, `CertificateFile` from
+        /// `~/.ssh/config` (see `SshConnectParams::ssh_config_certificate_file`) or a
+        /// sibling `<path>-cert.pub` is used if present.
+        certificate: Option<PathBuf>,
+    },
+    /// Keyboard-interactive only (prompt-based login, MFA / one-time codes). An optional
+    /// saved password may answer a single non-echo password prompt once.
+    KeyboardInteractive {
+        password: Option<Zeroizing<String>>,
     },
     /// Keys held by the SSH agent (SSH_AUTH_SOCK on Unix, OpenSSH named pipe / Pageant on Windows).
     Agent,
@@ -140,10 +149,19 @@ impl std::fmt::Debug for SshAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SshAuth::Password(_) => f.debug_tuple("Password").field(&"<redacted>").finish(),
-            SshAuth::KeyFile { path, passphrase } => f
+            SshAuth::KeyFile {
+                path,
+                passphrase,
+                certificate,
+            } => f
                 .debug_struct("KeyFile")
                 .field("path", path)
                 .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                .field("certificate", certificate)
+                .finish(),
+            SshAuth::KeyboardInteractive { password } => f
+                .debug_struct("KeyboardInteractive")
+                .field("password", &password.as_ref().map(|_| "<redacted>"))
                 .finish(),
             SshAuth::Agent => f.write_str("Agent"),
             SshAuth::None => f.write_str("None"),
@@ -241,6 +259,18 @@ pub struct SshConnectParams {
     pub destination_auth_prompt: bool,
     /// Label of the destination session, shown in prompts.
     pub session_name: Option<String>,
+    /// Explicit OpenSSH user certificate for the destination key (session setting).
+    pub certificate_file: Option<PathBuf>,
+    /// `CertificateFile` from `~/.ssh/config` for the destination host.
+    pub ssh_config_certificate_file: Option<PathBuf>,
+    /// Keyboard-interactive prompt (server name, instructions, prompts). None disables
+    /// interactive keyboard-interactive login.
+    pub kbd_interactive_prompt: Option<KbdInteractivePrompt>,
+    /// Seconds allowed for TCP connect, handshake and authentication of each connection
+    /// (destination and each jump hop), excluding time spent in prompts. 0 = no timeout.
+    pub connect_timeout_secs: u64,
+    /// Request SSH agent forwarding on the destination session (never on jump hops).
+    pub forward_agent: bool,
 }
 
 impl SshConnectParams {
@@ -261,6 +291,11 @@ struct ClientHandler {
     prompt: Option<HostKeyPrompt>,
     /// Remote (-R) forwards: server listen port -> rules listening on that port.
     remote_targets: RemoteTargets,
+    /// Prompt wait accounting for the connect timeout.
+    clock: PromptClock,
+    /// Relay `auth-agent` channels to the local SSH agent. Only ever true for the
+    /// destination session when agent forwarding is enabled.
+    forward_agent: bool,
 }
 
 /// One active remote (-R) forward: the requested server bind address and the local
@@ -393,6 +428,33 @@ fn unregister_remote_target(map: &RemoteTargets, port: u16, bind_host: &str) {
 impl Handler for ClientHandler {
     type Error = anyhow::Error;
 
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.forward_agent {
+            // Agent forwarding disabled (the default): refuse the channel.
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        reply.accept().await;
+        tokio::spawn(async move {
+            match connect_local_agent().await {
+                Ok(agent) => {
+                    let mut agent_stream = agent.into_inner();
+                    let mut remote = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut remote, &mut agent_stream).await;
+                }
+                Err(e) => log::warn!("agent forwarding: {e}"),
+            }
+        });
+        Ok(())
+    }
+
     async fn check_server_key(
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
@@ -452,7 +514,7 @@ impl Handler for ClientHandler {
             else {
                 return Ok(false);
             };
-            let outcome = apply_host_key_decision(prompt(challenge).await);
+            let outcome = apply_host_key_decision(self.clock.during(prompt(challenge)).await);
             if outcome.accept && outcome.save {
                 known_hosts::learn(&path, &self.host, self.port, &pubkey)
                     .with_context(|| format!("save host key to {}", path.display()))?;
@@ -513,29 +575,43 @@ impl ClientHandler {
 }
 
 /// Authenticates with keys held by the running SSH agent.
+/// Connection to the local SSH agent (SSH_AUTH_SOCK on Unix; the OpenSSH named pipe or
+/// Pageant on Windows), shared by agent authentication and agent forwarding.
+async fn connect_local_agent() -> Result<
+    russh::keys::agent::client::AgentClient<
+        Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin>,
+    >,
+> {
+    use russh::keys::agent::client::AgentClient;
+    #[cfg(unix)]
+    {
+        let agent = AgentClient::connect_env()
+            .await
+            .map_err(|e| anyhow!("no SSH agent reachable via SSH_AUTH_SOCK: {e}"))?;
+        Ok(agent.dynamic())
+    }
+    #[cfg(windows)]
+    {
+        let pipe = std::env::var("SSH_AUTH_SOCK")
+            .unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".to_string());
+        match AgentClient::connect_named_pipe(&pipe).await {
+            Ok(a) => Ok(a.dynamic()),
+            Err(_) => AgentClient::connect_pageant()
+                .await
+                .map(|a| a.dynamic())
+                .map_err(|e| anyhow!("no SSH agent reachable (named pipe or Pageant): {e}")),
+        }
+    }
+}
+
+/// Authenticates with keys held by the running SSH agent.
 async fn authenticate_with_agent(
     handle: &mut Handle<ClientHandler>,
     username: &str,
 ) -> Result<bool> {
     use russh::keys::agent::AgentIdentity;
-    use russh::keys::agent::client::AgentClient;
 
-    #[cfg(unix)]
-    let mut agent = AgentClient::connect_env()
-        .await
-        .map_err(|e| anyhow!("no SSH agent reachable via SSH_AUTH_SOCK: {e}"))?;
-    #[cfg(windows)]
-    let mut agent = {
-        let pipe = std::env::var("SSH_AUTH_SOCK")
-            .unwrap_or_else(|_| r"\\.\pipe\openssh-ssh-agent".to_string());
-        match AgentClient::connect_named_pipe(&pipe).await {
-            Ok(a) => a.dynamic(),
-            Err(_) => AgentClient::connect_pageant()
-                .await
-                .map(|a| a.dynamic())
-                .map_err(|e| anyhow!("no SSH agent reachable (named pipe or Pageant): {e}"))?,
-        }
-    };
+    let mut agent = connect_local_agent().await?;
 
     let identities = agent
         .request_identities()
@@ -581,44 +657,511 @@ pub struct SshClient {
     handle: Arc<Handle<ClientHandler>>,
     _jump_handles: Vec<Arc<Handle<ClientHandler>>>,
     remote_targets: RemoteTargets,
+    forward_agent: bool,
+}
+
+/// Result of one authentication attempt.
+#[derive(Clone, Copy, Debug, Default)]
+struct AuthAttempt {
+    success: bool,
+    partial_success: bool,
+    offers_kbd_interactive: bool,
+}
+
+impl AuthAttempt {
+    fn from_result(r: russh::client::AuthResult) -> Self {
+        match r {
+            russh::client::AuthResult::Success => Self {
+                success: true,
+                ..Default::default()
+            },
+            russh::client::AuthResult::Failure {
+                remaining_methods,
+                partial_success,
+            } => Self {
+                success: false,
+                partial_success,
+                offers_kbd_interactive: remaining_methods
+                    .contains(&russh::MethodKind::KeyboardInteractive),
+            },
+        }
+    }
+
+    /// Keyboard-interactive should be tried next: the server offers it, or an earlier
+    /// factor was accepted and more authentication is required.
+    fn wants_kbd_interactive(&self) -> bool {
+        !self.success && (self.offers_kbd_interactive || self.partial_success)
+    }
+}
+
+/// Resolves the OpenSSH user certificate to try with `key_path`:
+/// explicit session path, then `CertificateFile` from `~/.ssh/config`, then a sibling
+/// `<key>-cert.pub`. Only existing files are returned.
+pub fn resolve_client_certificate(
+    key_path: &std::path::Path,
+    explicit: Option<&std::path::Path>,
+    ssh_config: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit
+        && p.is_file()
+    {
+        return Some(p.to_path_buf());
+    }
+    if let Some(p) = ssh_config
+        && p.is_file()
+    {
+        return Some(p.to_path_buf());
+    }
+    let mut sibling = key_path.as_os_str().to_os_string();
+    sibling.push("-cert.pub");
+    let sibling = PathBuf::from(sibling);
+    sibling.is_file().then_some(sibling)
+}
+
+/// Loads a user certificate if it is a user certificate for `key`.
+fn load_user_certificate(
+    path: &std::path::Path,
+    key: &russh::keys::PrivateKey,
+) -> Option<russh::keys::Certificate> {
+    let cert = russh::keys::load_openssh_certificate(path).ok()?;
+    if cert.cert_type() != russh::keys::ssh_key::certificate::CertType::User {
+        log::warn!("{} is not a user certificate; ignoring it", path.display());
+        return None;
+    }
+    if cert.public_key() != key.public_key().key_data() {
+        log::warn!(
+            "certificate {} does not belong to the configured key; ignoring it",
+            path.display()
+        );
+        return None;
+    }
+    Some(cert)
+}
+
+/// Context for authenticating one hop.
+struct HopCtx<'a> {
+    username: &'a str,
+    host: &'a str,
+    port: u16,
+    index: usize,
+    total: usize,
+    is_destination: bool,
+    allow_legacy: bool,
+    explicit_cert: Option<PathBuf>,
+    ssh_config_cert: Option<PathBuf>,
+    clock: &'a PromptClock,
+}
+
+/// RSA hash to use: never SHA-1 unless legacy algorithms are enabled.
+async fn rsa_hash_for(
+    handle: &mut Handle<ClientHandler>,
+    allow_legacy: bool,
+) -> Option<russh::keys::HashAlg> {
+    let best = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    match best {
+        None if !allow_legacy => Some(russh::keys::HashAlg::Sha256),
+        other => other,
+    }
+}
+
+/// Tries key authentication: the certificate first when one is available, then the plain key.
+async fn try_key_auth(
+    handle: &mut Handle<ClientHandler>,
+    ctx: &HopCtx<'_>,
+    path: &std::path::Path,
+    passphrase: Option<&str>,
+) -> Result<AuthAttempt> {
+    let raw = keys::read_key_file(path).map_err(|e| anyhow!("read key {}: {e}", path.display()))?;
+    let key = keys::decode_key(&raw, passphrase)
+        .map_err(|e| anyhow!("decode key {}: {e}", path.display()))?;
+    let is_dsa = matches!(key.algorithm(), russh::keys::Algorithm::Dsa);
+    let hash_alg = if key.algorithm().is_rsa() {
+        rsa_hash_for(handle, ctx.allow_legacy).await
+    } else {
+        None
+    };
+    let mut last = AuthAttempt::default();
+    // Legacy certificate algorithms (ssh-dss certificates) are only offered when legacy
+    // algorithms are enabled.
+    if !(is_dsa && !ctx.allow_legacy)
+        && let Some(cert_path) = resolve_client_certificate(
+            path,
+            ctx.explicit_cert.as_deref(),
+            ctx.ssh_config_cert.as_deref(),
+        )
+        && let Some(cert) = load_user_certificate(&cert_path, &key)
+    {
+        let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key.clone()), hash_alg);
+        match handle
+            .authenticate_openssh_cert(ctx.username, key_with_alg, cert)
+            .await
+        {
+            Ok(r) => {
+                last = AuthAttempt::from_result(r);
+                if last.success || last.partial_success {
+                    return Ok(last);
+                }
+                log::info!(
+                    "certificate {} rejected by {}:{}; falling back to the plain key",
+                    cert_path.display(),
+                    ctx.host,
+                    ctx.port
+                );
+            }
+            Err(e) => {
+                log::info!("certificate authentication error: {e}; falling back to the plain key")
+            }
+        }
+    }
+    let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
+    let r = handle
+        .authenticate_publickey(ctx.username, key_with_alg)
+        .await
+        .context("SSH publickey auth")?;
+    let attempt = AuthAttempt::from_result(r);
+    if !attempt.success && !attempt.partial_success && last.partial_success {
+        return Ok(last);
+    }
+    Ok(attempt)
+}
+
+/// Attempts `auth` once and reports the server's answer.
+async fn attempt_auth(
+    handle: &mut Handle<ClientHandler>,
+    ctx: &HopCtx<'_>,
+    auth: &SshAuth,
+) -> AuthAttempt {
+    match auth {
+        SshAuth::Password(pw) => handle
+            .authenticate_password(ctx.username, pw.as_str())
+            .await
+            .map(AuthAttempt::from_result)
+            .unwrap_or_default(),
+        SshAuth::KeyFile {
+            path, passphrase, ..
+        } => try_key_auth(handle, ctx, path, passphrase.as_deref().map(|p| p.as_str()))
+            .await
+            .unwrap_or_default(),
+        SshAuth::Agent => {
+            if authenticate_with_agent(handle, ctx.username)
+                .await
+                .unwrap_or(false)
+            {
+                AuthAttempt {
+                    success: true,
+                    ..Default::default()
+                }
+            } else {
+                // The agent API does not report remaining methods; probe with `none`.
+                probe_methods(handle, ctx.username).await
+            }
+        }
+        SshAuth::None | SshAuth::KeyboardInteractive { .. } => {
+            probe_methods(handle, ctx.username).await
+        }
+    }
+}
+
+/// Sends `none` authentication to learn which methods the server offers.
+async fn probe_methods(handle: &mut Handle<ClientHandler>, username: &str) -> AuthAttempt {
+    handle
+        .authenticate_none(username)
+        .await
+        .map(AuthAttempt::from_result)
+        .unwrap_or_default()
+}
+
+/// Password already entered for this hop, if any, for a single password prompt.
+fn known_password(auth: &SshAuth) -> Option<Zeroizing<String>> {
+    match auth {
+        SshAuth::Password(pw) => Some(pw.clone()),
+        SshAuth::KeyboardInteractive { password } => password.clone(),
+        _ => None,
+    }
+}
+
+/// Runs keyboard-interactive authentication, prompting the user for each round.
+/// Returns Ok(true) on success. Errors only on cancel or protocol failure.
+async fn keyboard_interactive(
+    handle: &mut Handle<ClientHandler>,
+    params: &SshConnectParams,
+    ctx: &HopCtx<'_>,
+    mut password: Option<Zeroizing<String>>,
+) -> Result<bool> {
+    use russh::client::KeyboardInteractiveAuthResponse as Resp;
+    let mut resp = handle
+        .authenticate_keyboard_interactive_start(ctx.username, None::<String>)
+        .await
+        .context("SSH keyboard-interactive auth")?;
+    let mut round = 0;
+    loop {
+        match resp {
+            Resp::Success => return Ok(true),
+            Resp::Failure { .. } => return Ok(false),
+            Resp::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                round += 1;
+                if round > MAX_KBD_INTERACTIVE_ROUNDS {
+                    bail!(
+                        "SSH authentication failed for {}@{}: too many keyboard-interactive rounds",
+                        ctx.username,
+                        ctx.host
+                    );
+                }
+                let items: Vec<KbdInteractivePromptItem> = prompts
+                    .iter()
+                    .map(|p| KbdInteractivePromptItem {
+                        prompt: p.prompt.clone(),
+                        echo: p.echo,
+                    })
+                    .collect();
+                let answers: Vec<Zeroizing<String>> = if items.is_empty() {
+                    Vec::new()
+                } else if is_single_password_prompt(&items) && password.is_some() {
+                    vec![password.take().unwrap_or_default()]
+                } else {
+                    let Some(prompt) = &params.kbd_interactive_prompt else {
+                        bail!(
+                            "SSH authentication failed for {}@{}: keyboard-interactive login required but no prompt is available",
+                            ctx.username,
+                            ctx.host
+                        );
+                    };
+                    let challenge = KbdInteractiveChallenge {
+                        index: ctx.index,
+                        total: ctx.total,
+                        is_destination: ctx.is_destination,
+                        username: ctx.username.to_string(),
+                        host: ctx.host.to_string(),
+                        port: ctx.port,
+                        name,
+                        instructions,
+                        prompts: items.clone(),
+                        round,
+                    };
+                    match ctx.clock.during(prompt(challenge)).await {
+                        Some(a) => a,
+                        None => bail!("cancelled by user"),
+                    }
+                };
+                if answers.len() != items.len() {
+                    bail!("cancelled by user");
+                }
+                // russh takes ownership of plain Strings; zeroize them right after sending.
+                let mut plain: Vec<String> = answers.iter().map(|a| a.to_string()).collect();
+                let sent = handle
+                    .authenticate_keyboard_interactive_respond(plain.clone())
+                    .await;
+                for s in &mut plain {
+                    zeroize::Zeroize::zeroize(s);
+                }
+                drop(answers);
+                resp = sent.context("SSH keyboard-interactive response")?;
+            }
+        }
+    }
+}
+
+/// After a failed attempt, falls back to keyboard-interactive when appropriate.
+async fn maybe_kbd_interactive(
+    handle: &mut Handle<ClientHandler>,
+    params: &SshConnectParams,
+    ctx: &HopCtx<'_>,
+    attempt: AuthAttempt,
+    password: Option<Zeroizing<String>>,
+    force: bool,
+) -> Result<bool> {
+    if attempt.success {
+        return Ok(true);
+    }
+    if force || attempt.wants_kbd_interactive() {
+        return keyboard_interactive(handle, params, ctx, password).await;
+    }
+    Ok(false)
 }
 
 async fn authenticate_handle(
     handle: &mut Handle<ClientHandler>,
-    username: &str,
-    host: &str,
+    params: &SshConnectParams,
+    ctx: &HopCtx<'_>,
     auth: &SshAuth,
 ) -> Result<()> {
-    let authed = match auth {
-        SshAuth::Password(pw) => handle
-            .authenticate_password(username, pw.as_str())
-            .await
-            .context("SSH password auth")?
-            .success(),
-        SshAuth::KeyFile { path, passphrase } => {
-            let raw = keys::read_key_file(path)
-                .map_err(|e| anyhow!("read key {}: {e}", path.display()))?;
-            let key = keys::decode_key(&raw, passphrase.as_deref().map(|p| p.as_str()))
-                .map_err(|e| anyhow!("decode key {}: {e}", path.display()))?;
-            let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
-            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
-            handle
-                .authenticate_publickey(username, key_with_alg)
-                .await
-                .context("SSH publickey auth")?
-                .success()
-        }
-        SshAuth::Agent => authenticate_with_agent(handle, username).await?,
-        SshAuth::None => handle
-            .authenticate_none(username)
-            .await
-            .context("SSH none auth")?
-            .success(),
-    };
-    if !authed {
-        bail!("SSH authentication failed for {username}@{host}");
+    let attempt = attempt_auth(handle, ctx, auth).await;
+    let force = matches!(auth, SshAuth::KeyboardInteractive { .. });
+    if maybe_kbd_interactive(handle, params, ctx, attempt, known_password(auth), force).await? {
+        return Ok(());
     }
-    Ok(())
+    bail!(
+        "SSH authentication failed for {}@{}",
+        ctx.username,
+        ctx.host
+    )
+}
+
+/// One prompt of a keyboard-interactive challenge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KbdInteractivePromptItem {
+    pub prompt: String,
+    /// When false the response must be masked in the UI.
+    pub echo: bool,
+}
+
+/// A keyboard-interactive challenge from one hop, raised in connection order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KbdInteractiveChallenge {
+    /// 1-based position of this hop in connection order (the destination is last).
+    pub index: usize,
+    pub total: usize,
+    pub is_destination: bool,
+    pub username: String,
+    pub host: String,
+    pub port: u16,
+    /// Server-supplied name.
+    pub name: String,
+    /// Server-supplied instructions.
+    pub instructions: String,
+    pub prompts: Vec<KbdInteractivePromptItem>,
+    /// 1-based round number of this challenge for this hop.
+    pub round: usize,
+}
+
+impl KbdInteractiveChallenge {
+    /// Short label such as "Jump hop 1/3" or "Destination 3/3".
+    pub fn label(&self) -> String {
+        if self.is_destination {
+            format!("Destination {}/{}", self.index, self.total)
+        } else {
+            format!("Jump hop {}/{}", self.index, self.total)
+        }
+    }
+}
+
+pub type KbdInteractiveFuture =
+    Pin<Box<dyn Future<Output = Option<Vec<Zeroizing<String>>>> + Send>>;
+/// Async callback showing a keyboard-interactive challenge. Returning None cancels.
+pub type KbdInteractivePrompt =
+    Arc<dyn Fn(KbdInteractiveChallenge) -> KbdInteractiveFuture + Send + Sync>;
+
+/// Most keyboard-interactive rounds accepted from one server before giving up.
+pub const MAX_KBD_INTERACTIVE_ROUNDS: usize = 10;
+
+/// Whether an info request is a single hidden "password" prompt that may be answered
+/// once with an already-entered password.
+pub fn is_single_password_prompt(prompts: &[KbdInteractivePromptItem]) -> bool {
+    prompts.len() == 1
+        && !prompts[0].echo
+        && prompts[0].prompt.to_ascii_lowercase().contains("password")
+}
+
+/// Tracks time the user spends answering prompts so the connect timeout excludes it.
+#[derive(Clone, Default)]
+pub struct PromptClock {
+    inner: Arc<Mutex<PromptClockInner>>,
+}
+
+#[derive(Default)]
+struct PromptClockInner {
+    paused_total: Duration,
+    paused_since: Option<std::time::Instant>,
+    depth: usize,
+}
+
+impl PromptClock {
+    fn pause(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            if g.depth == 0 {
+                g.paused_since = Some(std::time::Instant::now());
+            }
+            g.depth += 1;
+        }
+    }
+
+    fn resume(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.depth = g.depth.saturating_sub(1);
+            if g.depth == 0
+                && let Some(since) = g.paused_since.take()
+            {
+                g.paused_total += since.elapsed();
+            }
+        }
+    }
+
+    /// Total time spent paused in prompts, including a pause in progress.
+    pub fn paused(&self) -> Duration {
+        let Ok(g) = self.inner.lock() else {
+            return Duration::ZERO;
+        };
+        g.paused_total
+            + g.paused_since
+                .map(|s| s.elapsed())
+                .unwrap_or(Duration::ZERO)
+    }
+
+    async fn during<T>(&self, fut: impl Future<Output = T>) -> T {
+        self.pause();
+        let out = fut.await;
+        self.resume();
+        out
+    }
+}
+
+/// Why an SSH connection attempt failed, so callers can decide whether to reconnect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectFailure {
+    /// Authentication failed or was refused.
+    Authentication,
+    /// The host key was rejected (by the user or by policy) or a certificate failed.
+    HostKey,
+    /// The user cancelled a prompt.
+    Cancelled,
+    /// The connect timeout elapsed.
+    Timeout,
+    /// Network or protocol error.
+    Other,
+}
+
+impl std::fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ConnectFailure::Authentication => "authentication failed",
+            ConnectFailure::HostKey => "host key rejected",
+            ConnectFailure::Cancelled => "cancelled by user",
+            ConnectFailure::Timeout => "connection timed out",
+            ConnectFailure::Other => "connection error",
+        })
+    }
+}
+
+impl std::error::Error for ConnectFailure {}
+
+/// Classifies a connection error produced by [`SshClient::connect`].
+pub fn classify_connect_error(err: &anyhow::Error) -> ConnectFailure {
+    for cause in err.chain() {
+        if let Some(k) = cause.downcast_ref::<ConnectFailure>() {
+            return *k;
+        }
+    }
+    let text = format!("{err:#}").to_ascii_lowercase();
+    if text.contains("cancelled by user") {
+        ConnectFailure::Cancelled
+    } else if text.contains("authentication failed") || text.contains("auth") {
+        ConnectFailure::Authentication
+    } else if text.contains("host key") || text.contains("host certificate") {
+        ConnectFailure::HostKey
+    } else if text.contains("timed out") {
+        ConnectFailure::Timeout
+    } else {
+        ConnectFailure::Other
+    }
 }
 
 /// What secret a hop credential prompt asks for.
@@ -688,6 +1231,7 @@ pub fn hop_auth_source(
         return HopAuthSource::Own(SshAuth::KeyFile {
             path: path.clone(),
             passphrase: None,
+            certificate: hop.certificate_file.clone(),
         });
     }
     if reuse_destination {
@@ -702,73 +1246,75 @@ fn key_needs_passphrase(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-async fn try_auth(handle: &mut Handle<ClientHandler>, username: &str, auth: &SshAuth) -> bool {
-    match auth {
-        SshAuth::Password(pw) => handle
-            .authenticate_password(username, pw.as_str())
-            .await
-            .map(|r| r.success())
-            .unwrap_or(false),
-        SshAuth::KeyFile { path, passphrase } => {
-            let Ok(raw) = keys::read_key_file(path) else {
-                return false;
-            };
-            let Ok(key) = keys::decode_key(&raw, passphrase.as_deref().map(|p| p.as_str())) else {
-                return false;
-            };
-            let hash_alg = handle
-                .best_supported_rsa_hash()
-                .await
-                .ok()
-                .flatten()
-                .flatten();
-            let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg);
-            handle
-                .authenticate_publickey(username, key_with_alg)
-                .await
-                .map(|r| r.success())
-                .unwrap_or(false)
-        }
-        SshAuth::Agent => authenticate_with_agent(handle, username)
-            .await
-            .unwrap_or(false),
-        SshAuth::None => handle
-            .authenticate_none(username)
-            .await
-            .map(|r| r.success())
-            .unwrap_or(false),
-    }
-}
-
 /// Authenticates one jump hop with its own credentials, prompting in place when needed.
+/// Keyboard-interactive challenges for this hop are asked before moving to the next hop.
 async fn authenticate_jump_hop(
     handle: &mut Handle<ClientHandler>,
     params: &SshConnectParams,
     hop: &crate::ssh_config::JumpHop,
     index: usize,
     total: usize,
+    clock: &PromptClock,
 ) -> Result<()> {
     let username = hop.username.as_deref().unwrap_or(&params.username);
     let source = hop_auth_source(hop, &params.auth, params.reuse_auth_on_jump_hosts);
+    // Certificates: the hop's own explicit certificate (or the one carried by its own key),
+    // and its ~/.ssh/config CertificateFile. A hop reusing the destination credentials
+    // (opt-in only) also reuses the destination's certificate.
+    let (explicit_cert, ssh_config_cert) = match &source {
+        HopAuthSource::Destination(_) => (
+            params.certificate_file.clone(),
+            params.ssh_config_certificate_file.clone(),
+        ),
+        _ => (
+            hop.certificate_file.clone(),
+            hop.ssh_config_certificate_file.clone(),
+        ),
+    };
+    let ctx = HopCtx {
+        username,
+        host: &hop.host,
+        port: hop.port,
+        index,
+        total,
+        is_destination: false,
+
+        allow_legacy: hop
+            .allow_legacy_ssh_algorithms
+            .unwrap_or(params.allow_legacy_ssh_algorithms),
+        explicit_cert,
+        ssh_config_cert,
+        clock,
+    };
     let mut attempted: Option<SshAuth> = None;
-    let mut ok = false;
+    let mut attempt = AuthAttempt::default();
+    let mut used_password: Option<Zeroizing<String>> = None;
     match &source {
         HopAuthSource::Own(auth) | HopAuthSource::Destination(auth) => {
             // A key that needs a passphrase we don't have goes straight to the prompt.
             let missing_passphrase = matches!(
                 auth,
-                SshAuth::KeyFile { path, passphrase: None } if key_needs_passphrase(path)
+                SshAuth::KeyFile { path, passphrase: None, .. } if key_needs_passphrase(path)
             );
             if !missing_passphrase {
-                ok = try_auth(handle, username, auth).await;
+                attempt = attempt_auth(handle, &ctx, auth).await;
             }
+            used_password = known_password(auth);
             attempted = Some(auth.clone());
         }
         HopAuthSource::AgentOrPrompt => {
-            ok = try_auth(handle, username, &SshAuth::Agent).await;
+            attempt = attempt_auth(handle, &ctx, &SshAuth::Agent).await;
         }
     }
-    if ok {
+    if attempt.success {
+        return Ok(());
+    }
+    let force_kbd = matches!(attempted, Some(SshAuth::KeyboardInteractive { .. }));
+    // Partial success (for example a key accepted, then keyboard-interactive required) or a
+    // server offering keyboard-interactive: continue with keyboard-interactive for this hop.
+    if (force_kbd || attempt.wants_kbd_interactive())
+        && keyboard_interactive(handle, params, &ctx, used_password.clone()).await?
+    {
         return Ok(());
     }
     let Some(prompt) = &params.hop_auth_prompt else {
@@ -786,20 +1332,21 @@ async fn authenticate_jump_hop(
         Some(path) if key_needs_passphrase(path) => HopAuthKind::Passphrase,
         _ => HopAuthKind::Password,
     };
-    for attempt in 0..3 {
-        let answer = prompt(HopAuthChallenge {
-            index,
-            total,
-            is_destination: false,
-            username: username.to_string(),
-            host: hop.host.clone(),
-            port: hop.port,
-            session_name: hop.session_name.clone(),
-            kind,
-            retry: attempt > 0
-                || attempted.is_some() && !matches!(source, HopAuthSource::AgentOrPrompt),
-        })
-        .await;
+    for retry in 0..3 {
+        let answer = clock
+            .during(prompt(HopAuthChallenge {
+                index,
+                total,
+                is_destination: false,
+                username: username.to_string(),
+                host: hop.host.clone(),
+                port: hop.port,
+                session_name: hop.session_name.clone(),
+                kind,
+                retry: retry > 0
+                    || attempted.is_some() && !matches!(source, HopAuthSource::AgentOrPrompt),
+            }))
+            .await;
         let Some(secret) = answer else {
             bail!("cancelled by user");
         };
@@ -807,10 +1354,17 @@ async fn authenticate_jump_hop(
             (HopAuthKind::Passphrase, Some(path)) => SshAuth::KeyFile {
                 path: path.clone(),
                 passphrase: Some(secret),
+                certificate: ctx.explicit_cert.clone(),
             },
             _ => SshAuth::Password(secret),
         };
-        if try_auth(handle, username, &auth).await {
+        let attempt = attempt_auth(handle, &ctx, &auth).await;
+        if attempt.success {
+            return Ok(());
+        }
+        if attempt.wants_kbd_interactive()
+            && keyboard_interactive(handle, params, &ctx, known_password(&auth)).await?
+        {
             return Ok(());
         }
     }
@@ -826,11 +1380,45 @@ async fn authenticate_jump_hop(
 async fn authenticate_destination(
     handle: &mut Handle<ClientHandler>,
     params: &SshConnectParams,
+    clock: &PromptClock,
 ) -> Result<()> {
-    if !params.destination_auth_prompt {
-        return authenticate_handle(handle, &params.username, &params.host, &params.auth).await;
-    }
     let total = params.jump_hops.len() + 1;
+    let ctx = HopCtx {
+        username: &params.username,
+        host: &params.host,
+        port: params.port,
+        index: total,
+        total,
+        is_destination: true,
+
+        allow_legacy: params.allow_legacy_ssh_algorithms,
+        explicit_cert: params.certificate_file.clone(),
+        ssh_config_cert: params.ssh_config_certificate_file.clone(),
+        clock,
+    };
+    if !params.destination_auth_prompt {
+        return authenticate_handle(handle, params, &ctx, &params.auth).await;
+    }
+    // Keyboard-interactive destinations with no saved password go straight to the
+    // server's prompts.
+    if matches!(
+        params.auth,
+        SshAuth::KeyboardInteractive { .. } | SshAuth::None
+    ) && matches!(params.auth, SshAuth::KeyboardInteractive { .. })
+    {
+        let attempt = probe_methods(handle, &params.username).await;
+        if attempt.success {
+            return Ok(());
+        }
+        if keyboard_interactive(handle, params, &ctx, None).await? {
+            return Ok(());
+        }
+        bail!(
+            "SSH authentication failed for {}@{}",
+            params.username,
+            params.host
+        );
+    }
     let Some(prompt) = &params.hop_auth_prompt else {
         bail!("cancelled by user");
     };
@@ -843,19 +1431,20 @@ async fn authenticate_destination(
     } else {
         HopAuthKind::Password
     };
-    for attempt in 0..3 {
-        let answer = prompt(HopAuthChallenge {
-            index: total,
-            total,
-            is_destination: true,
-            username: params.username.clone(),
-            host: params.host.clone(),
-            port: params.port,
-            session_name: params.session_name.clone(),
-            kind,
-            retry: attempt > 0,
-        })
-        .await;
+    for attempt_no in 0..3 {
+        let answer = clock
+            .during(prompt(HopAuthChallenge {
+                index: total,
+                total,
+                is_destination: true,
+                username: params.username.clone(),
+                host: params.host.clone(),
+                port: params.port,
+                session_name: params.session_name.clone(),
+                kind,
+                retry: attempt_no > 0,
+            }))
+            .await;
         let Some(secret) = answer else {
             bail!("cancelled by user");
         };
@@ -863,10 +1452,17 @@ async fn authenticate_destination(
             Some(path) => SshAuth::KeyFile {
                 path: path.clone(),
                 passphrase: Some(secret),
+                certificate: params.certificate_file.clone(),
             },
             None => SshAuth::Password(secret),
         };
-        if try_auth(handle, &params.username, &auth).await {
+        let attempt = attempt_auth(handle, &ctx, &auth).await;
+        if attempt.success {
+            return Ok(());
+        }
+        if attempt.wants_kbd_interactive()
+            && keyboard_interactive(handle, params, &ctx, known_password(&auth)).await?
+        {
             return Ok(());
         }
     }
@@ -909,6 +1505,31 @@ fn client_config(
 
 impl SshClient {
     pub async fn connect(params: &SshConnectParams) -> Result<Self> {
+        let clock = PromptClock::default();
+        let timeout = Duration::from_secs(params.connect_timeout_secs);
+        if timeout.is_zero() {
+            return Self::connect_inner(params, clock).await;
+        }
+        let started = std::time::Instant::now();
+        let fut = Self::connect_inner(params, clock.clone());
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                r = &mut fut => return r,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    let active = started.elapsed().saturating_sub(clock.paused());
+                    if active >= timeout {
+                        return Err(anyhow!(ConnectFailure::Timeout).context(format!(
+                            "SSH connection to {}:{} timed out after {} seconds",
+                            params.host, params.port, params.connect_timeout_secs
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn connect_inner(params: &SshConnectParams, clock: PromptClock) -> Result<Self> {
         let config = Arc::new(client_config(
             params,
             params.allow_legacy_ssh_algorithms,
@@ -931,6 +1552,9 @@ impl SshClient {
                 user_known_hosts: params.user_known_hosts.clone(),
                 prompt: params.host_key_prompt.clone(),
                 remote_targets: Arc::new(Mutex::new(HashMap::new())),
+                clock: clock.clone(),
+                // Never forward the agent to intermediate jump hops.
+                forward_agent: false,
             };
             let mut hop_handle = if let Some(prev) = jump_handles.last() {
                 let ch = prev
@@ -956,7 +1580,8 @@ impl SshClient {
                 .await
                 .with_context(|| format!("ProxyJump connect to {}:{}", hop.host, hop.port))?
             };
-            authenticate_jump_hop(&mut hop_handle, params, hop, hop_idx + 1, hop_total).await?;
+            authenticate_jump_hop(&mut hop_handle, params, hop, hop_idx + 1, hop_total, &clock)
+                .await?;
             jump_handles.push(Arc::new(hop_handle));
         }
 
@@ -968,6 +1593,8 @@ impl SshClient {
             user_known_hosts: params.user_known_hosts.clone(),
             prompt: params.host_key_prompt.clone(),
             remote_targets: Arc::new(Mutex::new(HashMap::new())),
+            clock: clock.clone(),
+            forward_agent: params.forward_agent,
         };
         let remote_targets = handler.remote_targets.clone();
         let mut handle = if let Some(prev) = jump_handles.last() {
@@ -994,12 +1621,13 @@ impl SshClient {
                 .with_context(|| format!("SSH connect to {}:{}", params.host, params.port))?
         };
 
-        authenticate_destination(&mut handle, params).await?;
+        authenticate_destination(&mut handle, params, &clock).await?;
 
         Ok(Self {
             handle: Arc::new(handle),
             _jump_handles: jump_handles,
             remote_targets,
+            forward_agent: params.forward_agent,
         })
     }
 
@@ -1016,6 +1644,12 @@ impl SshClient {
             .channel_open_session()
             .await
             .context("open SSH session channel")?;
+        if self.forward_agent {
+            // Ask the server to accept forwarded agent channels (auth-agent-req).
+            if let Err(e) = channel.agent_forward(true).await {
+                log::warn!("agent forwarding request failed: {e}");
+            }
+        }
         channel
             .request_pty(false, term_env, cols, rows, 0, 0, &[])
             .await
@@ -1482,6 +2116,7 @@ mod security_tests {
         let key = SshAuth::KeyFile {
             path: PathBuf::from("/home/u/.ssh/id_ed25519"),
             passphrase: Some("phrase-secret".to_string().into()),
+            certificate: None,
         };
         let dbg = format!("{key:?}");
         assert!(!dbg.contains("phrase-secret"), "{dbg}");
@@ -1521,7 +2156,8 @@ mod security_tests {
             hop_auth_source(&keyed, &dest, false),
             HopAuthSource::Own(SshAuth::KeyFile {
                 path: PathBuf::from("/k"),
-                passphrase: None
+                passphrase: None,
+                certificate: None,
             })
         );
     }
@@ -1556,6 +2192,11 @@ mod cert_advertisement_tests {
             hop_auth_prompt: None,
             destination_auth_prompt: false,
             session_name: None,
+            certificate_file: None,
+            ssh_config_certificate_file: None,
+            kbd_interactive_prompt: None,
+            connect_timeout_secs: 0,
+            forward_agent: false,
         }
     }
 
@@ -1663,5 +2304,69 @@ mod cert_advertisement_tests {
                 .host_key_certificates
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod alpha13_tests {
+    use super::*;
+
+    #[test]
+    fn single_password_prompt_detection() {
+        let p = |prompt: &str, echo: bool| KbdInteractivePromptItem {
+            prompt: prompt.into(),
+            echo,
+        };
+        assert!(is_single_password_prompt(&[p("Password: ", false)]));
+        assert!(!is_single_password_prompt(&[p("Password: ", true)]));
+        assert!(!is_single_password_prompt(&[p(
+            "Verification code: ",
+            false
+        )]));
+        assert!(!is_single_password_prompt(&[
+            p("Password: ", false),
+            p("Password: ", false)
+        ]));
+    }
+
+    #[test]
+    fn sibling_certificate_is_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("id_x");
+        std::fs::write(&key, "k").unwrap();
+        assert!(resolve_client_certificate(&key, None, None).is_none());
+        let cert = dir.path().join("id_x-cert.pub");
+        std::fs::write(&cert, "c").unwrap();
+        assert_eq!(
+            resolve_client_certificate(&key, None, None),
+            Some(cert.clone())
+        );
+        let explicit = dir.path().join("explicit-cert.pub");
+        std::fs::write(&explicit, "c").unwrap();
+        assert_eq!(
+            resolve_client_certificate(&key, Some(&explicit), None),
+            Some(explicit)
+        );
+    }
+
+    #[test]
+    fn prompt_clock_accumulates_pause() {
+        let clock = PromptClock::default();
+        clock.pause();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(clock.paused() >= Duration::from_millis(15));
+        clock.resume();
+        let p = clock.paused();
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(clock.paused(), p);
+    }
+
+    #[test]
+    fn keyboard_interactive_auth_debug_is_redacted() {
+        let a = SshAuth::KeyboardInteractive {
+            password: Some("topsecret".to_string().into()),
+        };
+        let d = format!("{a:?}");
+        assert!(!d.contains("topsecret"));
     }
 }

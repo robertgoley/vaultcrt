@@ -22,6 +22,8 @@ pub struct SshConfigHost {
     pub proxy_jump: Vec<String>,
     /// `IdentityAgent`: the agent's socket, empty for `SSH_AUTH_SOCK`.
     pub identity_agent: Option<String>,
+    /// `CertificateFile`: OpenSSH user certificate for this host.
+    pub certificate_file: Option<String>,
     /// `LocalForward`, `RemoteForward` and `DynamicForward` (all of them apply, as in ssh).
     pub forwards: Vec<Forward>,
 }
@@ -255,6 +257,7 @@ fn resolve(blocks: &[Block]) -> Vec<SshConfigHost> {
             let mut jump_seen = false;
             let mut agent_seen = false;
             let mut identity_seen = false;
+            let mut certificate_seen = false;
             for block in blocks.iter().filter(|b| block_matches(b, &alias)) {
                 for (key, args) in &block.options {
                     let value = &args[0];
@@ -272,6 +275,14 @@ fn resolve(blocks: &[Block]) -> Vec<SshConfigHost> {
                                 let home = home_dir();
                                 let v = value.replace("%d", &home.to_string_lossy());
                                 h.identity_file = Some(v);
+                            }
+                        }
+                        "certificatefile" if !certificate_seen => {
+                            certificate_seen = true;
+                            if !value.eq_ignore_ascii_case("none") {
+                                let home = home_dir();
+                                h.certificate_file =
+                                    Some(value.replace("%d", &home.to_string_lossy()));
                             }
                         }
                         "proxyjump" if !jump_seen => {
@@ -375,6 +386,10 @@ pub struct JumpHop {
     /// Legacy SSH algorithm setting of this hop's own session. None uses the
     /// destination session's setting.
     pub allow_legacy_ssh_algorithms: Option<bool>,
+    /// Explicit client certificate for this hop (its own session's `certificate_file`).
+    pub certificate_file: Option<PathBuf>,
+    /// `CertificateFile` from `~/.ssh/config` for this hop.
+    pub ssh_config_certificate_file: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for JumpHop {
@@ -389,6 +404,11 @@ impl std::fmt::Debug for JumpHop {
             .field(
                 "allow_legacy_ssh_algorithms",
                 &self.allow_legacy_ssh_algorithms,
+            )
+            .field("certificate_file", &self.certificate_file)
+            .field(
+                "ssh_config_certificate_file",
+                &self.ssh_config_certificate_file,
             )
             .finish()
     }
@@ -410,6 +430,8 @@ impl JumpHop {
             auth: None,
             session_name: None,
             allow_legacy_ssh_algorithms: None,
+            certificate_file: None,
+            ssh_config_certificate_file: None,
         }
     }
 }
@@ -495,12 +517,14 @@ fn expand_jump_token(
         for nested in &cfg.proxy_jump {
             expand_jump_token(nested, config_hosts, visited, out, depth + 1);
         }
-        out.push(JumpHop::new(
+        let mut hop = JumpHop::new(
             cfg.hostname.clone().unwrap_or_else(|| host.clone()),
             port.or(cfg.port).unwrap_or(22),
             user.or_else(|| cfg.user.clone()),
             cfg.identity_file.as_deref().map(expand_tilde),
-        ));
+        );
+        hop.ssh_config_certificate_file = cfg.certificate_file.as_deref().map(expand_tilde);
+        out.push(hop);
     } else {
         out.push(JumpHop::new(host, port.unwrap_or(22), user, None));
     }

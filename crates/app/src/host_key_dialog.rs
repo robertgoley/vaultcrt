@@ -151,3 +151,70 @@ pub fn show_hop_auth_modal(
     }
     result
 }
+
+/// A keyboard-interactive challenge paused until the user answers or cancels.
+pub struct PendingKbdInteractive {
+    pub tab_id: uuid::Uuid,
+    pub challenge: vaultcrt_net::ssh::session::KbdInteractiveChallenge,
+    pub inputs: Vec<String>,
+    pub reply: tokio::sync::oneshot::Sender<Option<Vec<String>>>,
+}
+
+/// Draws the keyboard-interactive prompt. Returns Some(Some(responses)) on OK,
+/// Some(None) on cancel. Responses are moved out; the input buffers are zeroized.
+pub fn show_kbd_interactive_modal(
+    ctx: &egui::Context,
+    pending: &mut PendingKbdInteractive,
+) -> Option<Option<Vec<String>>> {
+    use zeroize::Zeroize;
+    let c = &pending.challenge;
+    let mut result = None;
+    let resp = egui::Modal::new(egui::Id::NULL.with("kbd_interactive_prompt")).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.heading(format!("Keyboard-Interactive: {}", c.label()));
+        ui.label(format!("{}@{}:{}", c.username, c.host, c.port));
+        if !c.name.trim().is_empty() {
+            ui.label(RichText::new(&c.name).strong());
+        }
+        if !c.instructions.trim().is_empty() {
+            ui.label(&c.instructions);
+        }
+        if c.prompts.is_empty() {
+            ui.label("The server sent a notice with no prompts.");
+        }
+        let mut enter = false;
+        for (i, prompt) in c.prompts.iter().enumerate() {
+            ui.label(&prompt.prompt);
+            if let Some(input) = pending.inputs.get_mut(i) {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(input)
+                        .password(!prompt.echo)
+                        .desired_width(f32::INFINITY),
+                );
+                if i == 0 {
+                    edit.request_focus();
+                }
+                if edit.lost_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Enter)) {
+                    enter = true;
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("OK").clicked() || enter {
+                result = Some(Some(pending.inputs.clone()));
+            }
+            if ui.button("Cancel").clicked() {
+                result = Some(None);
+            }
+        });
+    });
+    if resp.should_close() && result.is_none() {
+        result = Some(None);
+    }
+    if result.is_some() {
+        for input in &mut pending.inputs {
+            input.zeroize();
+        }
+    }
+    result
+}

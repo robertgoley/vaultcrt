@@ -135,6 +135,44 @@ struct SessionTab {
     logon: Arc<vaultcrt_net::logon_actions::LogonSlot>,
     /// Set once the tab has been observed connected (to abort logon actions on disconnect).
     was_connected: bool,
+    /// Connection parameters, kept for reconnecting this tab.
+    connect_spec: Option<ConnectSpec>,
+    /// Output sink feeding this tab's terminal, reused when reconnecting.
+    sink: Option<vaultcrt_net::OutputSink>,
+    /// Reconnect bookkeeping.
+    reconnect: ReconnectState,
+}
+
+/// Per-tab reconnect state.
+#[derive(Default)]
+struct ReconnectState {
+    /// The user disconnected intentionally (Disconnect menu) or closed the tab.
+    intentional: bool,
+    /// Automatic reconnect attempts started since the last successful connection.
+    attempts: u32,
+    /// When the next automatic attempt is due.
+    next_at: Option<std::time::Instant>,
+    /// A reconnect attempt is running.
+    in_progress: bool,
+    /// The user cancelled automatic reconnect for this drop.
+    cancelled: bool,
+    /// Automatic reconnect stopped (gave up or non-retryable failure).
+    stopped: bool,
+    /// Generation counter; results from older attempts are ignored.
+    generation: u64,
+}
+
+/// Exponential backoff before automatic reconnect attempt `attempt` (1-based):
+/// 1 s, 2 s, 4 s, ... capped at 30 s.
+pub fn reconnect_backoff(attempt: u32) -> std::time::Duration {
+    let secs = 1u64 << attempt.saturating_sub(1).min(5);
+    std::time::Duration::from_secs(secs.min(30))
+}
+
+/// Whether a failed connection attempt may be retried automatically.
+pub fn reconnect_allowed_after(kind: vaultcrt_net::ssh::session::ConnectFailure) -> bool {
+    use vaultcrt_net::ssh::session::ConnectFailure as F;
+    matches!(kind, F::Timeout | F::Other)
 }
 
 /// Parameters for a background connection attempt.
@@ -168,11 +206,17 @@ enum ConnEvent {
         challenge: vaultcrt_net::ssh::session::HopAuthChallenge,
         reply: oneshot::Sender<Option<String>>,
     },
+    KbdInteractive {
+        tab_id: Uuid,
+        challenge: vaultcrt_net::ssh::session::KbdInteractiveChallenge,
+        reply: oneshot::Sender<Option<Vec<String>>>,
+    },
     Connected {
         tab_id: Uuid,
         transport: Arc<dyn Transport>,
         ssh_client: Option<SshClient>,
         configured_forwards: Vec<PortForward>,
+        generation: u64,
     },
     ForwardStarted {
         forward_id: Uuid,
@@ -200,6 +244,8 @@ enum ConnEvent {
     Failed {
         tab_id: Uuid,
         message: String,
+        kind: vaultcrt_net::ssh::session::ConnectFailure,
+        generation: u64,
     },
     Status {
         tab_id: Uuid,
@@ -320,6 +366,9 @@ pub struct VaultCRTApp {
     /// Remote OSC 52 clipboard writes awaiting user confirmation (Prompt policy).
     osc52_queue: VecDeque<PendingOsc52>,
     hop_auth_queue: VecDeque<PendingHopAuth>,
+    /// Keyboard-interactive challenges awaiting the user's responses.
+    kbd_queue: VecDeque<crate::host_key_dialog::PendingKbdInteractive>,
+    host_key_manager: crate::host_key_manager::HostKeyManagerState,
     close_confirm: crate::close_confirm::CloseConfirmState,
 }
 
@@ -501,6 +550,8 @@ impl VaultCRTApp {
             host_key_queue: VecDeque::new(),
             osc52_queue: VecDeque::new(),
             hop_auth_queue: VecDeque::new(),
+            kbd_queue: VecDeque::new(),
+            host_key_manager: crate::host_key_manager::HostKeyManagerState::default(),
             close_confirm: crate::close_confirm::CloseConfirmState::default(),
         };
 
@@ -1238,6 +1289,9 @@ impl VaultCRTApp {
                 highlight_set: self.tree.default_session.highlight_set.clone(),
                 logon,
                 was_connected: false,
+                connect_spec: None,
+                sink: None,
+                reconnect: ReconnectState::default(),
             },
         );
         self.dock_state.push_to_focused_leaf(id);
@@ -1301,6 +1355,8 @@ impl VaultCRTApp {
         // (e.g. a login banner) are not missed; sends are buffered until attached.
         self.start_logon_actions(id, &spec.cfg.logon_actions);
         if let Some(tab) = self.tabs.get_mut(&id) {
+            tab.connect_spec = Some(spec.clone());
+            tab.sink = Some(sink.clone());
             tab.font_family = spec.cfg.font_family.clone();
             tab.font_size = clamp_font_size(spec.cfg.font_size);
             tab.foreground_color = spec.cfg.foreground_color.clone();
@@ -1337,14 +1393,251 @@ impl VaultCRTApp {
                     transport,
                     ssh_client,
                     configured_forwards,
+                    generation: 0,
                 }),
                 Err(e) => send(ConnEvent::Failed {
                     tab_id: id,
                     message: format!("{e:#}"),
+                    kind: vaultcrt_net::ssh::session::classify_connect_error(&e),
+                    generation: 0,
                 }),
             }
         });
         Some(id)
+    }
+
+    /// Starts a reconnect attempt for `tab_id` (manual Enter or automatic).
+    fn reconnect_tab(&mut self, tab_id: Uuid, automatic: bool) {
+        let Some(tab) = self.tabs.get_mut(&tab_id) else {
+            return;
+        };
+        if tab.reconnect.in_progress || tab.transport.is_connected() {
+            return;
+        }
+        let (Some(spec), Some(sink)) = (tab.connect_spec.clone(), tab.sink.clone()) else {
+            return;
+        };
+        tab.reconnect.in_progress = true;
+        tab.reconnect.next_at = None;
+        tab.reconnect.generation += 1;
+        if !automatic {
+            // A manual reconnect re-enables automatic reconnect afterwards.
+            tab.reconnect.cancelled = false;
+            tab.reconnect.stopped = false;
+            tab.reconnect.intentional = false;
+        }
+        let generation = tab.reconnect.generation;
+        let attempt = tab.reconnect.attempts;
+        let msg = if automatic {
+            format!("Reconnecting (attempt {attempt})...")
+        } else {
+            "Reconnecting...".to_string()
+        };
+        tab.status = msg.clone();
+        write_tab_status(&self.tabs, tab_id, &format!("\r\n{msg}\r\n"));
+
+        let tx = self.events_tx.clone();
+        let ctx = self.ctx.clone();
+        let config_dir = self.config_dir.clone();
+        let credentials = self.credentials.clone();
+        self.runtime.spawn(async move {
+            let send = |ev: ConnEvent| {
+                let _ = tx.send(ev);
+                ctx.request_repaint();
+            };
+            let result =
+                connect_in_background(tab_id, spec, sink, &tx, &ctx, &config_dir, credentials)
+                    .await;
+            match result {
+                Ok((transport, ssh_client, configured_forwards)) => send(ConnEvent::Connected {
+                    tab_id,
+                    transport,
+                    ssh_client,
+                    configured_forwards,
+                    generation,
+                }),
+                Err(e) => send(ConnEvent::Failed {
+                    tab_id,
+                    message: format!("{e:#}"),
+                    kind: vaultcrt_net::ssh::session::classify_connect_error(&e),
+                    generation,
+                }),
+            }
+        });
+    }
+
+    /// Handles a failed reconnect attempt: schedules the next automatic attempt with
+    /// exponential backoff unless the failure is non-retryable or attempts are exhausted.
+    fn on_reconnect_failed(
+        &mut self,
+        tab_id: Uuid,
+        generation: u64,
+        kind: vaultcrt_net::ssh::session::ConnectFailure,
+        message: &str,
+    ) {
+        let Some(tab) = self.tabs.get_mut(&tab_id) else {
+            return;
+        };
+        if generation != tab.reconnect.generation {
+            return;
+        }
+        tab.reconnect.in_progress = false;
+        let auto = tab
+            .connect_spec
+            .as_ref()
+            .is_some_and(|s| s.cfg.auto_reconnect);
+        let max = tab
+            .connect_spec
+            .as_ref()
+            .map(|s| s.cfg.auto_reconnect_max_attempts)
+            .unwrap_or(0);
+        let retry = auto
+            && !tab.reconnect.cancelled
+            && reconnect_allowed_after(kind)
+            && tab.reconnect.attempts < max;
+        let text = if retry {
+            let delay = reconnect_backoff(tab.reconnect.attempts + 1);
+            tab.reconnect.next_at = Some(std::time::Instant::now() + delay);
+            format!(
+                "Reconnect failed: {message}. Retrying in {} s (attempt {}/{max}). Press Cancel to stop.",
+                delay.as_secs(),
+                tab.reconnect.attempts + 1
+            )
+        } else {
+            tab.reconnect.stopped = true;
+            tab.reconnect.next_at = None;
+            format!("Reconnect failed: {message}. Press Enter to reconnect.")
+        };
+        tab.status = text.clone();
+        write_tab_status(
+            &self.tabs,
+            tab_id,
+            &format!("\r\n\x1b[31m{text}\x1b[0m\r\n"),
+        );
+    }
+
+    /// Detects dropped SSH sessions and drives automatic reconnect timers.
+    fn poll_reconnects(&mut self) {
+        let now = std::time::Instant::now();
+        let mut start = Vec::new();
+        let mut dropped = Vec::new();
+        for (id, tab) in self.tabs.iter_mut() {
+            if tab.protocol != ProtocolKind::Ssh2 {
+                continue;
+            }
+            let connected = tab.transport.is_connected();
+            if tab.was_connected
+                && !connected
+                && !tab.reconnect.in_progress
+                && tab.reconnect.next_at.is_none()
+                && !tab.status.starts_with("Disconnected")
+                && !tab.status.starts_with("Reconnecting")
+                && !tab.status.starts_with("Reconnect")
+            {
+                dropped.push(*id);
+            }
+            if let Some(at) = tab.reconnect.next_at
+                && now >= at
+                && !tab.reconnect.in_progress
+                && !tab.reconnect.cancelled
+            {
+                start.push(*id);
+            }
+            if tab.reconnect.next_at.is_some() {
+                self.ctx
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        for id in dropped {
+            let Some(tab) = self.tabs.get_mut(&id) else {
+                continue;
+            };
+            let auto = tab
+                .connect_spec
+                .as_ref()
+                .is_some_and(|s| s.cfg.auto_reconnect);
+            let intentional = tab.reconnect.intentional;
+            tab.was_connected = false;
+            if auto && !intentional {
+                tab.reconnect.attempts = 0;
+                tab.reconnect.cancelled = false;
+                tab.reconnect.stopped = false;
+                let delay = reconnect_backoff(1);
+                tab.reconnect.next_at = Some(now + delay);
+                let text = format!(
+                    "Disconnected. Reconnecting in {} s (attempt 1).",
+                    delay.as_secs()
+                );
+                tab.status = format!("Disconnected: {text}");
+                write_tab_status(
+                    &self.tabs,
+                    id,
+                    &format!("\r\n\x1b[33m{text}\x1b[0m Press Enter to reconnect now.\r\n"),
+                );
+            } else {
+                let text = "Disconnected.";
+                tab.status = format!("Disconnected: {text}");
+                write_tab_status(
+                    &self.tabs,
+                    id,
+                    &format!("\r\n\x1b[33m{text}\x1b[0m Press Enter to reconnect.\r\n"),
+                );
+            }
+        }
+        for id in start {
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                tab.reconnect.attempts += 1;
+            }
+            self.reconnect_tab(id, true);
+        }
+    }
+
+    /// Cancels pending automatic reconnects for a tab.
+    fn cancel_reconnect(&mut self, tab_id: Uuid) {
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.reconnect.cancelled = true;
+            tab.reconnect.next_at = None;
+            tab.reconnect.generation += 1;
+            tab.reconnect.in_progress = false;
+            tab.status = "Disconnected: reconnect cancelled".into();
+        }
+        write_tab_status(
+            &self.tabs,
+            tab_id,
+            "\r\nReconnect cancelled. Press Enter to reconnect.\r\n",
+        );
+    }
+
+    /// Shows a small Cancel button while automatic reconnect is pending or running.
+    fn show_reconnect_cancel(&mut self, ctx: &egui::Context) {
+        let pending: Vec<(Uuid, String)> = self
+            .tabs
+            .iter()
+            .filter(|(_, t)| {
+                t.protocol == ProtocolKind::Ssh2
+                    && !t.reconnect.cancelled
+                    && (t.reconnect.next_at.is_some()
+                        || (t.reconnect.in_progress && t.reconnect.attempts > 0))
+            })
+            .map(|(id, t)| (*id, format!("{}: {}", t.title, t.status)))
+            .collect();
+        let mut cancel = None;
+        for (i, (id, text)) in pending.into_iter().enumerate() {
+            egui::Window::new(format!("Reconnect##{id}"))
+                .id(egui::Id::NULL.with(("reconnect_status", id)))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -40.0 - 60.0 * i as f32])
+                .show(ctx, |ui| {
+                    ui.label(text);
+                    if ui.button("Cancel reconnect").clicked() {
+                        cancel = Some(id);
+                    }
+                });
+        }
+        if let Some(id) = cancel {
+            self.cancel_reconnect(id);
+        }
     }
 
     fn open_configured_session(&mut self, session_id: Uuid) -> Option<Uuid> {
@@ -1484,12 +1777,37 @@ impl VaultCRTApp {
                         reply,
                     });
                 }
+                ConnEvent::KbdInteractive {
+                    tab_id,
+                    challenge,
+                    reply,
+                } => {
+                    let inputs = vec![String::new(); challenge.prompts.len()];
+                    self.kbd_queue
+                        .push_back(crate::host_key_dialog::PendingKbdInteractive {
+                            tab_id,
+                            challenge,
+                            inputs,
+                            reply,
+                        });
+                }
                 ConnEvent::Connected {
                     tab_id,
                     transport,
                     ssh_client,
                     configured_forwards,
+                    generation,
                 } => {
+                    let mut reconnected = false;
+                    let stale = self.tabs.get(&tab_id).is_none_or(|t| {
+                        generation != t.reconnect.generation
+                            || (t.reconnect.cancelled && generation > 0)
+                    });
+                    if stale {
+                        // Tab closed, or a cancelled/superseded reconnect finished late.
+                        let _ = transport.close();
+                        continue;
+                    }
                     let mut to_start = Vec::new();
                     if let Some(tab) = self.tabs.get_mut(&tab_id) {
                         if let Some(sw) = &tab.switchable {
@@ -1497,6 +1815,13 @@ impl VaultCRTApp {
                         }
                         tab.ssh_client = ssh_client;
                         tab.status = "Connected".into();
+                        tab.reconnect.attempts = 0;
+                        tab.reconnect.next_at = None;
+                        tab.reconnect.in_progress = false;
+                        tab.reconnect.cancelled = false;
+                        tab.reconnect.stopped = false;
+                        tab.reconnect.intentional = false;
+                        reconnected = generation > 0;
                         if tab.ssh_client.is_some() && !configured_forwards.is_empty() {
                             let assigned = self.forwarding_manager.register_tab_forwards(
                                 tab_id,
@@ -1528,6 +1853,15 @@ impl VaultCRTApp {
                         }
                         self.open_sftp_for_tab(tab_id);
                     }
+                    if reconnected {
+                        write_tab_status(
+                            &self.tabs,
+                            tab_id,
+                            "
+[32mReconnected.[0m
+",
+                        );
+                    }
                 }
                 ConnEvent::ForwardStarted {
                     forward_id,
@@ -1557,7 +1891,16 @@ impl VaultCRTApp {
                         tab.status = format!("Forward failed: {error}");
                     }
                 }
-                ConnEvent::Failed { tab_id, message } => {
+                ConnEvent::Failed {
+                    tab_id,
+                    message,
+                    kind,
+                    generation,
+                } => {
+                    if generation > 0 {
+                        self.on_reconnect_failed(tab_id, generation, kind, &message);
+                        continue;
+                    }
                     if let Some(tab) = self.tabs.get_mut(&tab_id) {
                         tab.status = format!("Failed: {message}");
                     }
@@ -1693,8 +2036,18 @@ impl VaultCRTApp {
         {
             let _ = p.reply.send(answer);
         }
+        crate::host_key_manager::show_host_key_manager(ctx, &mut self.host_key_manager);
         if self.host_key_queue.is_empty()
             && self.hop_auth_queue.is_empty()
+            && let Some(pending) = self.kbd_queue.front_mut()
+            && let Some(answer) = crate::host_key_dialog::show_kbd_interactive_modal(ctx, pending)
+            && let Some(p) = self.kbd_queue.pop_front()
+        {
+            let _ = p.reply.send(answer);
+        }
+        if self.host_key_queue.is_empty()
+            && self.hop_auth_queue.is_empty()
+            && self.kbd_queue.is_empty()
             && let Some(req) = self.quick_connect.show(ctx, &self.tree, self.allow_mock)
         {
             self.handle_quick_connect(req);
@@ -3051,6 +3404,12 @@ impl VaultCRTApp {
                         self.lock_local_vault("Locked the local encrypted vault");
                         ui.close();
                     }
+                    if ui.button("Host Key Manager...").clicked() {
+                        let own = known_hosts_path(&self.config_dir);
+                        let user = vaultcrt_net::ssh::home_dir_pub().join(".ssh/known_hosts");
+                        self.host_key_manager.open_manager(own, user);
+                        ui.close();
+                    }
                     if ui.button("Global Options...").clicked() {
                         self.options_dialog.open_section(
                             &self.tree,
@@ -3107,8 +3466,10 @@ impl VaultCRTApp {
                     ui.checkbox(&mut self.command_window.broadcast, "Broadcast to All Tabs");
                     if ui.button("Disconnect Active").clicked() {
                         if let Some(id) = self.active_tab
-                            && let Some(tab) = self.tabs.get(&id)
+                            && let Some(tab) = self.tabs.get_mut(&id)
                         {
+                            tab.reconnect.intentional = true;
+                            tab.reconnect.next_at = None;
                             let _ = tab.transport.close();
                         }
                         ui.close();
@@ -3261,9 +3622,18 @@ fn resolve_jump_session_auth(
                 .map(|p| SshAuth::KeyFile {
                     path: vaultcrt_net::ssh::expand_tilde_pub(p),
                     passphrase: None,
+                    certificate: hop_cfg
+                        .certificate_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .map(vaultcrt_net::ssh::expand_tilde_pub),
                 }),
             AuthMethod::Agent => Some(SshAuth::Agent),
-            AuthMethod::Password | AuthMethod::Auto | AuthMethod::KeyboardInteractive => {
+            AuthMethod::KeyboardInteractive => Some(SshAuth::KeyboardInteractive {
+                password: stored.map(Zeroizing::new),
+            }),
+            AuthMethod::Password | AuthMethod::Auto => {
                 stored.map(|pw| SshAuth::Password(Zeroizing::new(pw)))
             }
             AuthMethod::KerberosGssapi | AuthMethod::Pkcs11 => None,
@@ -3277,6 +3647,18 @@ fn resolve_jump_session_auth(
         );
     }
     out
+}
+
+/// `CertificateFile` from `~/.ssh/config` for `host` (matched by alias or HostName).
+fn ssh_config_certificate_for(
+    hosts: &[vaultcrt_net::ssh_config::SshConfigHost],
+    host: &str,
+) -> Option<PathBuf> {
+    hosts
+        .iter()
+        .find(|h| h.alias == host || h.hostname.as_deref() == Some(host))
+        .and_then(|h| h.certificate_file.as_deref())
+        .map(vaultcrt_net::ssh::expand_tilde_pub)
 }
 
 async fn connect_in_background(
@@ -3327,18 +3709,25 @@ async fn connect_in_background(
                     SshAuth::KeyFile {
                         path,
                         passphrase: passphrase.map(Zeroizing::new),
+                        certificate: cfg
+                            .certificate_file
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|c| !c.is_empty())
+                            .map(vaultcrt_net::ssh::expand_tilde_pub),
                     }
                 }
                 AuthMethod::Agent => SshAuth::Agent,
-                AuthMethod::Password | AuthMethod::Auto | AuthMethod::KeyboardInteractive => {
-                    match spec.password.clone() {
-                        Some(p) => SshAuth::Password(Zeroizing::new(p)),
-                        None => {
-                            destination_auth_prompt = true;
-                            SshAuth::None
-                        }
+                AuthMethod::KeyboardInteractive => SshAuth::KeyboardInteractive {
+                    password: spec.password.clone().map(Zeroizing::new),
+                },
+                AuthMethod::Password | AuthMethod::Auto => match spec.password.clone() {
+                    Some(p) => SshAuth::Password(Zeroizing::new(p)),
+                    None => {
+                        destination_auth_prompt = true;
+                        SshAuth::None
                     }
-                }
+                },
                 AuthMethod::KerberosGssapi | AuthMethod::Pkcs11 => {
                     anyhow::bail!(
                         "{:?} authentication is stubbed and not implemented yet",
@@ -3387,6 +3776,28 @@ async fn connect_in_background(
                 },
             );
 
+            let kbd_tx = tx.clone();
+            let kbd_ctx = ctx.clone();
+            let kbd_prompt: vaultcrt_net::ssh::session::KbdInteractivePrompt = Arc::new(
+                move |challenge: vaultcrt_net::ssh::session::KbdInteractiveChallenge| {
+                    let kbd_tx = kbd_tx.clone();
+                    let kbd_ctx = kbd_ctx.clone();
+                    Box::pin(async move {
+                        let (reply, rx) = oneshot::channel();
+                        let _ = kbd_tx.send(ConnEvent::KbdInteractive {
+                            tab_id,
+                            challenge,
+                            reply,
+                        });
+                        kbd_ctx.request_repaint();
+                        rx.await
+                            .ok()
+                            .flatten()
+                            .map(|v| v.into_iter().map(Zeroizing::new).collect())
+                    })
+                },
+            );
+
             let home = vaultcrt_net::ssh::home_dir_pub();
             let user_known_hosts = home.join(".ssh/known_hosts");
             let ssh_cfg_hosts =
@@ -3423,6 +3834,13 @@ async fn connect_in_background(
                                 session_name: Some(label.clone()),
                                 allow_legacy_ssh_algorithms: own
                                     .map(|o| o.allow_legacy_ssh_algorithms),
+                                certificate_file: match own.and_then(|o| o.auth.as_ref()) {
+                                    Some(SshAuth::KeyFile { certificate, .. }) => {
+                                        certificate.clone()
+                                    }
+                                    _ => None,
+                                },
+                                ssh_config_certificate_file: None,
                             });
                         }
                         ResolvedJumpStep::RawSpec(raw) => {
@@ -3459,6 +3877,16 @@ async fn connect_in_background(
                 hop_auth_prompt: Some(hop_prompt),
                 destination_auth_prompt,
                 session_name: Some(spec.title.clone()),
+                certificate_file: cfg
+                    .certificate_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .map(vaultcrt_net::ssh::expand_tilde_pub),
+                ssh_config_certificate_file: ssh_config_certificate_for(&ssh_cfg_hosts, &cfg.host),
+                kbd_interactive_prompt: Some(kbd_prompt),
+                connect_timeout_secs: cfg.ssh_connect_timeout_secs,
+                forward_agent: cfg.forward_agent,
             };
             let client = SshClient::connect(&params).await?;
             let shell = client
@@ -3506,6 +3934,7 @@ struct TermTabViewer<'a> {
     schemes: &'a [Scheme],
     font_manager: &'a mut FontManager,
     pending_close: Vec<Uuid>,
+    reconnect_requested: Vec<Uuid>,
     pending_split: Option<(Uuid, SplitDir)>,
     pending_new_tab: bool,
     find_bar: &'a FindBarState,
@@ -3602,6 +4031,9 @@ impl TabViewer for TermTabViewer<'_> {
         }
         if !resp.input.is_empty() {
             let _ = tab.transport.send_bytes(&resp.input);
+        }
+        if resp.reconnect {
+            self.reconnect_requested.push(*tab_id);
         }
         if let Some((grid, _cw, _ch)) = resp.resized {
             let _ = tab.transport.resize(grid.cols as u16, grid.rows as u16);
@@ -3940,6 +4372,7 @@ impl eframe::App for VaultCRTApp {
         }
 
         let mut pending_close = Vec::new();
+        let mut reconnect_requested: Vec<Uuid> = Vec::new();
         let mut pending_new_tab = false;
         let mut pending_split = None;
 
@@ -3954,6 +4387,7 @@ impl eframe::App for VaultCRTApp {
                     schemes: &frame_schemes,
                     font_manager: &mut self.font_manager,
                     pending_close: Vec::new(),
+                    reconnect_requested: Vec::new(),
                     pending_split: None,
                     pending_new_tab: false,
                     find_bar: &self.find_bar,
@@ -3966,9 +4400,16 @@ impl eframe::App for VaultCRTApp {
                     .show_add_buttons(true)
                     .show_inside(ui, &mut viewer);
                 pending_close = viewer.pending_close;
+                reconnect_requested = viewer.reconnect_requested;
                 pending_new_tab = viewer.pending_new_tab;
                 pending_split = viewer.pending_split;
             });
+
+        for id in reconnect_requested {
+            self.reconnect_tab(id, false);
+        }
+        self.poll_reconnects();
+        self.show_reconnect_cancel(ui.ctx());
 
         for id in pending_close {
             self.sftp_panel.disconnect_if_tab(id);
@@ -4036,6 +4477,7 @@ mod middle_click_close_tests {
             schemes: vaultcrt_term::scheme::SCHEMES,
             font_manager: &mut font_manager,
             pending_close: Vec::new(),
+            reconnect_requested: Vec::new(),
             pending_split: None,
             pending_new_tab: false,
             find_bar: &find_bar,
@@ -4142,6 +4584,7 @@ mod middle_click_close_tests {
                     schemes: vaultcrt_term::scheme::SCHEMES,
                     font_manager: fonts,
                     pending_close: Vec::new(),
+                    reconnect_requested: Vec::new(),
                     pending_split: None,
                     pending_new_tab: false,
                     find_bar: find,
@@ -4261,5 +4704,29 @@ mod osc52_preview_tests {
         assert_eq!(osc52_decision(P::default()), D::Ignore);
         assert_eq!(osc52_decision(P::Prompt), D::Ask);
         assert_eq!(osc52_decision(P::Allow), D::Write);
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use vaultcrt_net::ssh::session::ConnectFailure;
+
+    #[test]
+    fn backoff_is_exponential_and_capped() {
+        assert_eq!(reconnect_backoff(1).as_secs(), 1);
+        assert_eq!(reconnect_backoff(2).as_secs(), 2);
+        assert_eq!(reconnect_backoff(3).as_secs(), 4);
+        assert_eq!(reconnect_backoff(6).as_secs(), 30);
+        assert_eq!(reconnect_backoff(50).as_secs(), 30);
+    }
+
+    #[test]
+    fn no_auto_reconnect_after_auth_hostkey_or_cancel() {
+        assert!(!reconnect_allowed_after(ConnectFailure::Authentication));
+        assert!(!reconnect_allowed_after(ConnectFailure::HostKey));
+        assert!(!reconnect_allowed_after(ConnectFailure::Cancelled));
+        assert!(reconnect_allowed_after(ConnectFailure::Timeout));
+        assert!(reconnect_allowed_after(ConnectFailure::Other));
     }
 }

@@ -866,3 +866,206 @@ pub fn has_cert_authority_for(own: &Path, user: Option<&Path>, host: &str, port:
     }
     false
 }
+
+/// One displayable known_hosts entry for the Host Key Manager.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownHostEntry {
+    /// 0-based index of the line in the file (used to remove exactly this entry).
+    pub line_index: usize,
+    /// `@cert-authority`, `@revoked`, or empty.
+    pub marker: String,
+    /// Host patterns as written (may be hashed `|1|...`).
+    pub hosts: String,
+    pub algorithm: String,
+    /// SHA-256 fingerprint, or `?` if the key blob does not parse.
+    pub fingerprint: String,
+    /// The original line.
+    pub raw: String,
+}
+
+/// Lists the entries of a known_hosts file (comments and blank lines skipped).
+/// A missing file yields an empty list.
+pub fn list_entries(path: &Path) -> io::Result<Vec<KnownHostEntry>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let Some(line) = parse_line(raw) else {
+            continue;
+        };
+        out.push(KnownHostEntry {
+            line_index: idx,
+            marker: line.marker.unwrap_or_default().to_string(),
+            hosts: line.hosts.to_string(),
+            algorithm: line.algorithm.to_string(),
+            fingerprint: display_key(line.algorithm, line.key).fingerprint,
+            raw: raw.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Removes the entry at `line_index` from the app's own known_hosts, but only if that
+/// line still equals `expected_raw` (so a concurrent change cannot remove the wrong
+/// entry). Atomic write, `0600` on Unix. Returns false when the line changed.
+pub fn remove_entry(own: &Path, line_index: usize, expected_raw: &str) -> io::Result<bool> {
+    let _guard = WRITE_LOCK.lock();
+    let text = std::fs::read_to_string(own)?;
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.get(line_index).map(|l| l.trim_end()) != Some(expected_raw.trim_end()) {
+        return Ok(false);
+    }
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        if i != line_index {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    write_private(own, out.as_bytes())?;
+    Ok(true)
+}
+
+/// Validates a host pattern list for an `@cert-authority` entry.
+pub fn validate_host_patterns(patterns: &str) -> Result<(), String> {
+    let p = patterns.trim();
+    if p.is_empty() {
+        return Err("enter a host pattern".into());
+    }
+    if p.starts_with('@')
+        || p.split_whitespace().count() != 1
+        || p.contains(',') && p.split(',').any(str::is_empty)
+    {
+        return Err("host patterns must be a single comma-separated list without spaces".into());
+    }
+    Ok(())
+}
+
+/// Parses a CA public key given as an OpenSSH public key line
+/// (`ssh-ed25519 AAAA... comment`) and returns `(algorithm, base64)`.
+pub fn parse_ca_public_key(text: &str) -> Result<(String, String), String> {
+    let mut parts = text.split_whitespace();
+    let first = parts.next().ok_or("paste the CA public key")?;
+    let (algorithm, blob) =
+        if first.starts_with("ssh-") || first.starts_with("ecdsa-") || first.starts_with("sk-") {
+            (first, parts.next().ok_or("missing key data")?)
+        } else {
+            return Err("expected an OpenSSH public key such as 'ssh-ed25519 AAAA...'".into());
+        };
+    let key = russh::keys::parse_public_key_base64(blob)
+        .map_err(|e| format!("invalid public key: {e}"))?;
+    let (actual, blob) = key_parts(&key);
+    if actual != algorithm {
+        return Err(format!(
+            "key type {algorithm} does not match the key data ({actual})"
+        ));
+    }
+    Ok((algorithm.to_string(), blob))
+}
+
+/// Appends `@cert-authority <patterns> <algorithm> <key>` to the app's own known_hosts.
+/// Atomic write, `0600` on Unix. Duplicate entries are not added twice.
+pub fn add_cert_authority(own: &Path, patterns: &str, ca_public_key: &str) -> io::Result<()> {
+    validate_host_patterns(patterns).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let (algorithm, blob) = parse_ca_public_key(ca_public_key)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let _guard = WRITE_LOCK.lock();
+    let mut text = match std::fs::read_to_string(own) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let patterns = patterns.trim();
+    let duplicate = text
+        .lines()
+        .filter_map(parse_line)
+        .any(|l| l.marker == Some("@cert-authority") && l.hosts == patterns && l.key == blob);
+    if duplicate {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("@cert-authority {patterns} {algorithm} {blob}\n"));
+    write_private(own, text.as_bytes())
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+
+    #[test]
+    fn list_remove_and_add_cert_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = keygen(dir.path(), "ca", "ed25519");
+        let host = keygen(dir.path(), "host", "ed25519");
+        let own = dir.path().join("known_hosts");
+        learn(&own, "a.example", 22, &host).unwrap();
+        std::fs::write(
+            &own,
+            format!(
+                "{}@revoked * {}\n# comment\n",
+                std::fs::read_to_string(&own).unwrap(),
+                openssh(&host)
+            ),
+        )
+        .unwrap();
+        let entries = list_entries(&own).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].hosts, "a.example");
+        assert_eq!(entries[0].marker, "");
+        assert!(entries[0].fingerprint.starts_with("SHA256:"));
+        assert_eq!(entries[1].marker, "@revoked");
+
+        // Stale content is not removed.
+        assert!(!remove_entry(&own, 0, "something else").unwrap());
+        assert_eq!(list_entries(&own).unwrap().len(), 2);
+        assert!(remove_entry(&own, entries[0].line_index, &entries[0].raw).unwrap());
+        let left = list_entries(&own).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].marker, "@revoked");
+
+        let ca_text = ca.to_openssh().unwrap();
+        add_cert_authority(&own, "*.example.com", &ca_text).unwrap();
+        add_cert_authority(&own, "*.example.com", &ca_text).unwrap();
+        let all = list_entries(&own).unwrap();
+        assert_eq!(
+            all.iter().filter(|e| e.marker == "@cert-authority").count(),
+            1
+        );
+        assert!(has_cert_authority_for(&own, None, "x.example.com", 22));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&own).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(add_cert_authority(&own, "bad pattern", &ca_text).is_err());
+        assert!(add_cert_authority(&own, "*", "not a key").is_err());
+        assert!(parse_ca_public_key("ssh-rsa AAAA").is_err());
+    }
+
+    fn keygen(dir: &Path, name: &str, kind: &str) -> PublicKey {
+        let path = dir.join(name);
+        assert!(
+            std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", kind, "-N", "", "-f"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let text = std::fs::read_to_string(path.with_extension("pub")).unwrap();
+        russh::keys::parse_public_key_base64(text.split_whitespace().nth(1).unwrap()).unwrap()
+    }
+
+    fn openssh(key: &PublicKey) -> String {
+        let (a, b) = key_parts(key);
+        format!("{a} {b}")
+    }
+}

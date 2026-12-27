@@ -765,6 +765,39 @@ pub struct SessionConfig {
     /// credentials or prompts individually.
     #[serde(default)]
     pub reuse_auth_on_jump_hosts: bool,
+    /// Optional explicit OpenSSH user certificate (`*-cert.pub`) used with `identity_file`.
+    /// `None` or empty: use `CertificateFile` from `~/.ssh/config`, else a sibling
+    /// `<identity_file>-cert.pub` when present.
+    #[serde(default)]
+    pub certificate_file: Option<String>,
+    /// Seconds allowed for the TCP connect and SSH handshake (and authentication network
+    /// time) of each SSH connection, including each ProxyJump hop. Time spent waiting in
+    /// host-key or credential prompts is not counted. 0 disables the timeout. Default 15.
+    #[serde(default = "default_ssh_connect_timeout_secs")]
+    pub ssh_connect_timeout_secs: u64,
+    /// Automatically reconnect an SSH session that drops unexpectedly. Default false.
+    #[serde(default)]
+    pub auto_reconnect: bool,
+    /// Maximum automatic reconnect attempts before giving up. Default 5.
+    #[serde(default = "default_auto_reconnect_max_attempts")]
+    pub auto_reconnect_max_attempts: u32,
+    /// Forward the local SSH agent to the destination host (never to jump hops).
+    /// Default false.
+    #[serde(default)]
+    pub forward_agent: bool,
+}
+
+/// Default SSH connect timeout in seconds.
+pub const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 15;
+/// Default maximum number of automatic reconnect attempts.
+pub const DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS: u32 = 5;
+
+fn default_ssh_connect_timeout_secs() -> u64 {
+    DEFAULT_SSH_CONNECT_TIMEOUT_SECS
+}
+
+fn default_auto_reconnect_max_attempts() -> u32 {
+    DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS
 }
 
 impl Default for SessionConfig {
@@ -794,6 +827,11 @@ impl Default for SessionConfig {
             logon_actions: Vec::new(),
             allow_legacy_ssh_algorithms: false,
             reuse_auth_on_jump_hosts: false,
+            certificate_file: None,
+            ssh_connect_timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+            auto_reconnect: false,
+            auto_reconnect_max_attempts: DEFAULT_AUTO_RECONNECT_MAX_ATTEMPTS,
+            forward_agent: false,
         }
     }
 }
@@ -860,6 +898,21 @@ pub struct SessionOverride {
     /// Reuse destination credentials on jump hosts override; None inherits.
     #[serde(default)]
     pub reuse_auth_on_jump_hosts: Option<bool>,
+    /// Explicit client certificate path override. `Some("")` clears; None inherits.
+    #[serde(default)]
+    pub certificate_file: Option<String>,
+    /// SSH connect timeout override (seconds); None inherits.
+    #[serde(default)]
+    pub ssh_connect_timeout_secs: Option<u64>,
+    /// Auto-reconnect override; None inherits.
+    #[serde(default)]
+    pub auto_reconnect: Option<bool>,
+    /// Auto-reconnect attempt limit override; None inherits.
+    #[serde(default)]
+    pub auto_reconnect_max_attempts: Option<u32>,
+    /// Agent forwarding override; None inherits.
+    #[serde(default)]
+    pub forward_agent: Option<bool>,
 }
 
 impl SessionOverride {
@@ -944,6 +997,22 @@ impl SessionOverride {
         }
         if let Some(v) = self.reuse_auth_on_jump_hosts {
             base.reuse_auth_on_jump_hosts = v;
+        }
+        if let Some(ref v) = self.certificate_file {
+            let trimmed = v.trim();
+            base.certificate_file = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(v) = self.ssh_connect_timeout_secs {
+            base.ssh_connect_timeout_secs = v;
+        }
+        if let Some(v) = self.auto_reconnect {
+            base.auto_reconnect = v;
+        }
+        if let Some(v) = self.auto_reconnect_max_attempts {
+            base.auto_reconnect_max_attempts = v;
+        }
+        if let Some(v) = self.forward_agent {
+            base.forward_agent = v;
         }
         base
     }
@@ -3210,5 +3279,53 @@ mod vault_auto_lock_tests {
             vault_auto_lock_remaining(1, Duration::from_secs(90)),
             Some(Duration::ZERO)
         );
+    }
+
+    #[test]
+    fn alpha13_session_fields_default_inherit_and_round_trip() {
+        let d = SessionConfig::default();
+        assert_eq!(d.ssh_connect_timeout_secs, 15);
+        assert!(!d.auto_reconnect);
+        assert_eq!(d.auto_reconnect_max_attempts, 5);
+        assert!(!d.forward_agent);
+        assert!(d.certificate_file.is_none());
+
+        // Older files without the new keys load the defaults.
+        let legacy: SessionConfig = toml::from_str("host = \"h\"").unwrap();
+        assert_eq!(legacy.ssh_connect_timeout_secs, 15);
+        assert_eq!(legacy.auto_reconnect_max_attempts, 5);
+
+        let folder = SessionOverride {
+            ssh_connect_timeout_secs: Some(40),
+            auto_reconnect: Some(true),
+            auto_reconnect_max_attempts: Some(3),
+            forward_agent: Some(true),
+            certificate_file: Some("/keys/user-cert.pub".into()),
+            ..Default::default()
+        };
+        let merged = folder.apply_onto(d.clone());
+        assert_eq!(merged.ssh_connect_timeout_secs, 40);
+        assert!(merged.auto_reconnect && merged.forward_agent);
+        assert_eq!(merged.auto_reconnect_max_attempts, 3);
+        assert_eq!(
+            merged.certificate_file.as_deref(),
+            Some("/keys/user-cert.pub")
+        );
+
+        let session = SessionOverride {
+            auto_reconnect: Some(false),
+            certificate_file: Some(String::new()),
+            ..Default::default()
+        };
+        let merged = session.apply_onto(merged);
+        assert!(!merged.auto_reconnect);
+        assert!(merged.forward_agent, "None inherits");
+        assert_eq!(merged.ssh_connect_timeout_secs, 40, "None inherits");
+        assert!(merged.certificate_file.is_none(), "empty clears");
+
+        let text = toml::to_string(&merged).unwrap();
+        assert!(text.contains("ssh_connect_timeout_secs = 40"), "{text}");
+        let back: SessionConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, merged);
     }
 }

@@ -70,6 +70,16 @@ pub struct SessionForm {
     pub allow_legacy_ssh_algorithms: Option<bool>,
     /// Reuse destination credentials on jump hosts (None = inherit).
     pub reuse_auth_on_jump_hosts: Option<bool>,
+    /// Explicit OpenSSH user certificate path (empty = inherit / automatic).
+    pub certificate_file: String,
+    /// SSH connect timeout seconds (empty = inherit).
+    pub ssh_connect_timeout_secs: String,
+    /// Auto-reconnect dropped SSH sessions (None = inherit).
+    pub auto_reconnect: Option<bool>,
+    /// Auto-reconnect attempt limit (empty = inherit).
+    pub auto_reconnect_max_attempts: String,
+    /// Forward the local SSH agent to the destination (None = inherit).
+    pub forward_agent: Option<bool>,
 }
 
 /// Editable row of the session dialog's Port Forwarding list (ports kept as text while typing).
@@ -343,6 +353,11 @@ impl Default for SessionForm {
             logon_actions: Vec::new(),
             allow_legacy_ssh_algorithms: None,
             reuse_auth_on_jump_hosts: None,
+            certificate_file: String::new(),
+            ssh_connect_timeout_secs: String::new(),
+            auto_reconnect: None,
+            auto_reconnect_max_attempts: String::new(),
+            forward_agent: None,
         }
     }
 }
@@ -410,6 +425,17 @@ impl SessionForm {
             logon_actions: o.logon_actions.clone().unwrap_or_default(),
             allow_legacy_ssh_algorithms: o.allow_legacy_ssh_algorithms,
             reuse_auth_on_jump_hosts: o.reuse_auth_on_jump_hosts,
+            certificate_file: o.certificate_file.clone().unwrap_or_default(),
+            ssh_connect_timeout_secs: o
+                .ssh_connect_timeout_secs
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            auto_reconnect: o.auto_reconnect,
+            auto_reconnect_max_attempts: o
+                .auto_reconnect_max_attempts
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            forward_agent: o.forward_agent,
         }
     }
 
@@ -505,6 +531,11 @@ impl SessionForm {
         };
         o.allow_legacy_ssh_algorithms = self.allow_legacy_ssh_algorithms;
         o.reuse_auth_on_jump_hosts = self.reuse_auth_on_jump_hosts;
+        o.certificate_file = opt(&self.certificate_file);
+        o.ssh_connect_timeout_secs = self.ssh_connect_timeout_secs.trim().parse::<u64>().ok();
+        o.auto_reconnect = self.auto_reconnect;
+        o.auto_reconnect_max_attempts = self.auto_reconnect_max_attempts.trim().parse::<u32>().ok();
+        o.forward_agent = self.forward_agent;
         Ok((name, o))
     }
 }
@@ -923,6 +954,62 @@ fn session_form_ui(
                     )
                     .small()
                     .weak(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Certificate file:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.certificate_file)
+                            .hint_text("inherit / automatic (<key>-cert.pub or CertificateFile)")
+                            .desired_width(260.0),
+                    )
+                    .on_hover_text(
+                        "Optional OpenSSH user certificate used with the key file. Empty uses CertificateFile from ~/.ssh/config, or <key>-cert.pub next to the key if present. The certificate is tried first; if rejected, the plain key is tried.",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("SSH connect timeout (s):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.ssh_connect_timeout_secs)
+                            .hint_text("inherit (15)")
+                            .desired_width(80.0),
+                    )
+                    .on_hover_text(
+                        "Seconds allowed for each SSH connection (including each jump hop). Time spent in host-key or credential prompts is not counted. 0 disables the timeout.",
+                    );
+                });
+                tristate_bool(
+                    ui,
+                    "sf_auto_reconnect",
+                    "Auto-reconnect dropped sessions",
+                    &mut form.auto_reconnect,
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Auto-reconnect max attempts:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.auto_reconnect_max_attempts)
+                            .hint_text("inherit (5)")
+                            .desired_width(80.0),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Auto-reconnect is off by default and uses exponential backoff. It never retries after an authentication failure, host-key rejection, cancel, or intentional disconnect.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                tristate_bool(
+                    ui,
+                    "sf_forward_agent",
+                    "Forward SSH agent to remote host",
+                    &mut form.forward_agent,
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Warning: with agent forwarding, the remote host (and anyone with root there) can use your local SSH agent to authenticate as you to other hosts while the session is open. Never forwarded to jump hosts.",
+                    )
+                    .small()
+                    .color(egui::Color32::from_rgb(220, 160, 60)),
                 );
             });
             ui.end_row();

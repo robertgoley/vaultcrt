@@ -535,6 +535,11 @@ fn base_params(
         hop_auth_prompt: None,
         destination_auth_prompt: false,
         session_name: None,
+        certificate_file: None,
+        ssh_config_certificate_file: None,
+        kbd_interactive_prompt: None,
+        connect_timeout_secs: 0,
+        forward_agent: false,
     }
 }
 
@@ -1130,4 +1135,649 @@ async fn host_cert_server_with_other_ca_trusted_rejects_untrusted_certificate() 
         .expect("certificate from an untrusted CA must be refused");
     let msg = format!("{err:#}");
     assert!(msg.contains("host certificate"), "{msg}");
+}
+
+// ---------------------------------------------------------------------------
+// alpha.13 wave 1: keyboard-interactive, client certificates, timeout, agent forwarding
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum KbdMode {
+    /// Password auth rejected; keyboard-interactive asks password then OTP (two rounds).
+    PasswordThenOtp,
+    /// Public key accepted partially, then keyboard-interactive OTP required.
+    KeyPartialThenOtp,
+}
+
+#[derive(Clone)]
+struct KbdHandler {
+    mode: KbdMode,
+    round: u8,
+}
+
+fn kbd_partial(name: &'static str, prompts: &'static [(&'static str, bool)]) -> Auth {
+    Auth::Partial {
+        name: name.into(),
+        instructions: "Enter your credentials".into(),
+        prompts: std::borrow::Cow::Owned(
+            prompts
+                .iter()
+                .map(|(p, e)| (std::borrow::Cow::Borrowed(*p), *e))
+                .collect(),
+        ),
+    }
+}
+
+impl server::Handler for KbdHandler {
+    type Error = anyhow::Error;
+
+    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::reject())
+    }
+
+    async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::reject())
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if self.mode == KbdMode::KeyPartialThenOtp {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: true,
+            })
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _user: &str,
+        _submethods: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let answers: Vec<String> = response
+            .map(|r| r.map(|b| String::from_utf8_lossy(&b).to_string()).collect())
+            .unwrap_or_default();
+        match (self.mode, self.round) {
+            (KbdMode::PasswordThenOtp, 0) => {
+                self.round = 1;
+                Ok(kbd_partial("Login", &[("Password: ", false)]))
+            }
+            (KbdMode::PasswordThenOtp, 1) => {
+                if answers.first().map(String::as_str) != Some(TEST_PASS) {
+                    return Ok(Auth::reject());
+                }
+                self.round = 2;
+                Ok(kbd_partial("OTP", &[("Verification code: ", false)]))
+            }
+            (KbdMode::PasswordThenOtp, _) => {
+                if answers.first().map(String::as_str) == Some("123456") {
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+            (KbdMode::KeyPartialThenOtp, 0) => {
+                self.round = 1;
+                Ok(kbd_partial("OTP", &[("Verification code: ", true)]))
+            }
+            (KbdMode::KeyPartialThenOtp, _) => {
+                if answers.first().map(String::as_str) == Some("123456") {
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+        }
+    }
+}
+
+struct KbdServer {
+    mode: KbdMode,
+}
+
+impl server::Server for KbdServer {
+    type Handler = KbdHandler;
+    fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+        KbdHandler {
+            mode: self.mode,
+            round: 0,
+        }
+    }
+}
+
+async fn start_kbd_server(mode: KbdMode) -> SocketAddr {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    let mut cfg = server::Config::default();
+    cfg.keys.push(key);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut srv = KbdServer { mode };
+    tokio::spawn(async move {
+        let _ = srv.run_on_socket(Arc::new(cfg), &listener).await;
+    });
+    addr
+}
+
+type KbdLog = Arc<Mutex<Vec<(String, Vec<(String, bool)>)>>>;
+
+fn kbd_prompt<F>(f: F) -> vaultcrt_net::ssh::session::KbdInteractivePrompt
+where
+    F: Fn(&vaultcrt_net::ssh::session::KbdInteractiveChallenge) -> Option<Vec<String>>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(move |c| {
+        let answer = f(&c);
+        Box::pin(
+            async move { answer.map(|v| v.into_iter().map(zeroize::Zeroizing::new).collect()) },
+        )
+    })
+}
+
+#[tokio::test]
+async fn keyboard_interactive_falls_back_after_password_rejection_and_handles_rounds() {
+    let addr = start_kbd_server(KbdMode::PasswordThenOtp).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = base_params(addr, dir.path().join("known_hosts"), None);
+    let log: KbdLog = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    params.kbd_interactive_prompt = Some(kbd_prompt(move |c| {
+        log2.lock().push((
+            c.name.clone(),
+            c.prompts
+                .iter()
+                .map(|p| (p.prompt.clone(), p.echo))
+                .collect(),
+        ));
+        // The password prompt is answered automatically with the entered password;
+        // only the OTP round reaches the user.
+        Some(vec!["123456".to_string()])
+    }));
+    SshClient::connect(&params)
+        .await
+        .expect("keyboard-interactive fallback should authenticate");
+    let seen = log.lock().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, "OTP");
+    assert_eq!(seen[0].1, vec![("Verification code: ".to_string(), false)]);
+}
+
+#[tokio::test]
+async fn keyboard_interactive_cancel_aborts() {
+    let addr = start_kbd_server(KbdMode::PasswordThenOtp).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = base_params(addr, dir.path().join("known_hosts"), None);
+    params.kbd_interactive_prompt = Some(kbd_prompt(|_| None));
+    let err = SshClient::connect(&params)
+        .await
+        .err()
+        .expect("cancel fails");
+    assert!(format!("{err:#}").contains("cancelled by user"), "{err:#}");
+    assert_eq!(
+        vaultcrt_net::ssh::session::classify_connect_error(&err),
+        vaultcrt_net::ssh::session::ConnectFailure::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn keyboard_interactive_required_after_partial_key_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("id_ed25519");
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let addr = start_kbd_server(KbdMode::KeyPartialThenOtp).await;
+    let mut params = base_params(addr, dir.path().join("known_hosts"), None);
+    params.auth = SshAuth::KeyFile {
+        path: key_path,
+        passphrase: None,
+        certificate: None,
+    };
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asked2 = asked.clone();
+    params.kbd_interactive_prompt = Some(kbd_prompt(move |c| {
+        asked2.fetch_add(1, Ordering::SeqCst);
+        assert!(c.is_destination);
+        assert!(c.prompts[0].echo);
+        Some(vec!["123456".to_string()])
+    }));
+    SshClient::connect(&params)
+        .await
+        .expect("partial success should continue with keyboard-interactive");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// Server accepting only a user certificate signed by `ca` (plain keys rejected).
+#[derive(Clone)]
+struct UserCertHandler {
+    ca: russh::keys::PublicKey,
+    plain_attempts: Arc<AtomicUsize>,
+}
+
+impl server::Handler for UserCertHandler {
+    type Error = anyhow::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        self.plain_attempts.fetch_add(1, Ordering::SeqCst);
+        Ok(Auth::reject())
+    }
+
+    async fn auth_openssh_certificate(
+        &mut self,
+        _user: &str,
+        certificate: &russh::keys::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        if certificate.signature_key() == self.ca.key_data() {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+}
+
+struct UserCertServer {
+    ca: russh::keys::PublicKey,
+    plain_attempts: Arc<AtomicUsize>,
+}
+
+impl server::Server for UserCertServer {
+    type Handler = UserCertHandler;
+    fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+        UserCertHandler {
+            ca: self.ca.clone(),
+            plain_attempts: self.plain_attempts.clone(),
+        }
+    }
+}
+
+async fn start_user_cert_server(ca: russh::keys::PublicKey) -> (SocketAddr, Arc<AtomicUsize>) {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    let mut cfg = server::Config::default();
+    cfg.keys.push(key);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let plain_attempts = Arc::new(AtomicUsize::new(0));
+    let mut srv = UserCertServer {
+        ca,
+        plain_attempts: plain_attempts.clone(),
+    };
+    tokio::spawn(async move {
+        let _ = srv.run_on_socket(Arc::new(cfg), &listener).await;
+    });
+    (addr, plain_attempts)
+}
+
+fn run_keygen(args: &[&str], path: &std::path::Path) {
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(args)
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn read_pub(path: &std::path::Path) -> russh::keys::PublicKey {
+    let text = std::fs::read_to_string(path).unwrap();
+    russh::keys::parse_public_key_base64(text.split_whitespace().nth(1).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn client_certificate_sibling_authenticates_and_plain_key_fallback_still_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca");
+    run_keygen(&["-q", "-t", "ed25519", "-N", "", "-f"], &ca);
+    let key = dir.path().join("id_user");
+    run_keygen(&["-q", "-t", "ed25519", "-N", "", "-f"], &key);
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(["-q", "-s"])
+            .arg(&ca)
+            .args(["-I", "test", "-n", TEST_USER])
+            .arg(key.with_extension("pub"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(dir.path().join("id_user-cert.pub").is_file());
+    let ca_pub = read_pub(&ca.with_extension("pub"));
+
+    // Certificate-only server: sibling certificate is used automatically.
+    let (addr, _) = start_user_cert_server(ca_pub).await;
+    let mut params = base_params(addr, dir.path().join("known_hosts"), None);
+    params.auth = SshAuth::KeyFile {
+        path: key.clone(),
+        passphrase: None,
+        certificate: None,
+    };
+    SshClient::connect(&params)
+        .await
+        .expect("sibling certificate should authenticate");
+
+    // Password server that rejects certificates/keys: certificate rejected, plain key
+    // rejected, so authentication fails, but the plain key was attempted as fallback.
+    let (pw_addr, _) = start_pw_server(TEST_PASS).await;
+    let mut params = base_params(pw_addr, dir.path().join("known_hosts2"), None);
+    params.auth = SshAuth::KeyFile {
+        path: key,
+        passphrase: None,
+        certificate: None,
+    };
+    assert!(SshClient::connect(&params).await.is_err());
+}
+
+#[tokio::test]
+async fn client_certificate_rejected_falls_back_to_plain_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca");
+    run_keygen(&["-q", "-t", "ed25519", "-N", "", "-f"], &ca);
+    let key = dir.path().join("id_user");
+    run_keygen(&["-q", "-t", "ed25519", "-N", "", "-f"], &key);
+    assert!(
+        std::process::Command::new("ssh-keygen")
+            .args(["-q", "-s"])
+            .arg(&ca)
+            .args(["-I", "test", "-n", TEST_USER])
+            .arg(key.with_extension("pub"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Server that accepts the plain public key only.
+    let user_pub = read_pub(&key.with_extension("pub"));
+    let addr = start_plain_key_server(user_pub).await;
+    let mut params = base_params(addr, dir.path().join("known_hosts"), None);
+    params.auth = SshAuth::KeyFile {
+        path: key,
+        passphrase: None,
+        certificate: None,
+    };
+    SshClient::connect(&params)
+        .await
+        .expect("plain key fallback should authenticate after certificate rejection");
+}
+
+#[derive(Clone)]
+struct PlainKeyHandler {
+    key: russh::keys::PublicKey,
+}
+
+impl server::Handler for PlainKeyHandler {
+    type Error = anyhow::Error;
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if key.public_key == &self.key {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+}
+
+struct PlainKeyServer {
+    key: russh::keys::PublicKey,
+}
+
+impl server::Server for PlainKeyServer {
+    type Handler = PlainKeyHandler;
+    fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+        PlainKeyHandler {
+            key: self.key.clone(),
+        }
+    }
+}
+
+async fn start_plain_key_server(key: russh::keys::PublicKey) -> SocketAddr {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let host = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    let mut cfg = server::Config::default();
+    cfg.keys.push(host);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut srv = PlainKeyServer { key };
+    tokio::spawn(async move {
+        let _ = srv.run_on_socket(Arc::new(cfg), &listener).await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn connect_timeout_fails_when_server_never_answers() {
+    // A listener that accepts but never sends an SSH banner.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = listener.accept().await {
+            held.push(s);
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut params = base_params(addr, dir.path().join("known_hosts"), None);
+    params.connect_timeout_secs = 1;
+    let started = std::time::Instant::now();
+    let err = SshClient::connect(&params)
+        .await
+        .err()
+        .expect("must time out");
+    assert_eq!(
+        vaultcrt_net::ssh::session::classify_connect_error(&err),
+        vaultcrt_net::ssh::session::ConnectFailure::Timeout,
+        "{err:#}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn connect_timeout_excludes_host_key_prompt_time() {
+    let (addr, _) = start_pw_server(TEST_PASS).await;
+    let dir = tempfile::tempdir().unwrap();
+    let prompt: HostKeyPrompt = Arc::new(|_c: HostKeyChallenge| {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            HostKeyDecision::AcceptOnce
+        })
+    });
+    let mut params = base_params(addr, dir.path().join("known_hosts"), Some(prompt));
+    params.host_key_policy = HostKeyPolicy::Strict;
+    params.connect_timeout_secs = 1;
+    SshClient::connect(&params)
+        .await
+        .expect("time spent in the host-key prompt must not count toward the timeout");
+}
+
+// Agent forwarding ------------------------------------------------------------
+
+static AGENT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Clone)]
+struct AgentFwdHandler {
+    handle: Arc<Mutex<Option<server::Handle>>>,
+    opened: Arc<Mutex<Option<bool>>>,
+}
+
+impl server::Handler for AgentFwdHandler {
+    type Error = anyhow::Error;
+
+    async fn auth_password(&mut self, _user: &str, password: &str) -> Result<Auth, Self::Error> {
+        Ok(if password == TEST_PASS {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn agent_request(
+        &mut self,
+        _channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        *self.handle.lock() = Some(session.handle());
+        Ok(true)
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let _ = session.channel_success(channel);
+        let handle = self.handle.lock().clone();
+        let opened = self.opened.clone();
+        tokio::spawn(async move {
+            let Some(handle) = handle else {
+                *opened.lock() = Some(false);
+                return;
+            };
+            match handle.channel_open_agent().await {
+                Ok(mut ch) => {
+                    // Ask the forwarded agent for its identities.
+                    let _ = ch.data(&[0, 0, 0, 1, 11][..]).await;
+                    let ok = matches!(
+                        tokio::time::timeout(Duration::from_secs(5), ch.wait()).await,
+                        Ok(Some(russh::ChannelMsg::Data { .. }))
+                    );
+                    *opened.lock() = Some(ok);
+                }
+                Err(_) => *opened.lock() = Some(false),
+            }
+        });
+        Ok(())
+    }
+}
+
+struct AgentFwdServer {
+    opened: Arc<Mutex<Option<bool>>>,
+}
+
+impl server::Server for AgentFwdServer {
+    type Handler = AgentFwdHandler;
+    fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+        AgentFwdHandler {
+            handle: Arc::new(Mutex::new(None)),
+            opened: self.opened.clone(),
+        }
+    }
+}
+
+async fn start_agent_fwd_server() -> (SocketAddr, Arc<Mutex<Option<bool>>>) {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    let mut cfg = server::Config::default();
+    cfg.keys.push(key);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let opened = Arc::new(Mutex::new(None));
+    let mut srv = AgentFwdServer {
+        opened: opened.clone(),
+    };
+    tokio::spawn(async move {
+        let _ = srv.run_on_socket(Arc::new(cfg), &listener).await;
+    });
+    (addr, opened)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_forwarding_relays_when_enabled_and_rejects_when_disabled() {
+    let _guard = AGENT_ENV_LOCK.lock().await;
+    let enabled = with_agent_env(true).await;
+    let disabled = with_agent_env(false).await;
+    assert_eq!(enabled, Some(true), "forwarded agent should answer");
+    assert_eq!(
+        disabled,
+        Some(false),
+        "agent channel must be rejected when disabled"
+    );
+}
+
+#[cfg(unix)]
+async fn with_agent_env(forward: bool) -> Option<bool> {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("agent.sock");
+    let mut agent = std::process::Command::new("ssh-agent")
+        .arg("-a")
+        .arg(&sock)
+        .arg("-D")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let key = dir.path().join("id");
+    run_keygen(&["-q", "-t", "ed25519", "-N", "", "-f"], &key);
+    let _ = std::process::Command::new("ssh-add")
+        .arg(&key)
+        .env("SSH_AUTH_SOCK", &sock)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let prev = std::env::var_os("SSH_AUTH_SOCK");
+    unsafe {
+        std::env::set_var("SSH_AUTH_SOCK", &sock);
+    }
+    let (addr, opened) = start_agent_fwd_server().await;
+    let mut params = base_params(addr, dir.path().join("known_hosts"), None);
+    params.forward_agent = forward;
+    let client = SshClient::connect(&params).await.unwrap();
+    let sink: vaultcrt_net::OutputSink = Arc::new(|_| {});
+    let _shell = client.open_shell("xterm", 80, 24, sink).await.unwrap();
+    let mut result = None;
+    for _ in 0..100 {
+        result = *opened.lock();
+        if result.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    unsafe {
+        match prev {
+            Some(p) => std::env::set_var("SSH_AUTH_SOCK", p),
+            None => std::env::remove_var("SSH_AUTH_SOCK"),
+        }
+    }
+    let _ = agent.kill();
+    let _ = agent.wait();
+    result
 }
