@@ -278,6 +278,7 @@ impl QuickConnectState {
                     },
                     wants_forward_agent: false,
                     ignored: Vec::new(),
+                    warnings: Vec::new(),
                 };
                 ui.small("From the ssh command:");
                 for line in cmd.preview(tree) {

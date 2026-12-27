@@ -737,7 +737,7 @@ impl EnvironmentConfig {
     }
 }
 
-fn validate_env(name: &str, value: &str) -> R<()> {
+pub(crate) fn validate_env(name: &str, value: &str) -> R<()> {
     let mut chars = name.chars();
     let ok = chars
         .next()
@@ -749,6 +749,16 @@ fn validate_env(name: &str, value: &str) -> R<()> {
             "variable names use letters, digits and '_' and don't start with a digit".into(),
         );
     }
+    check_line(value, "variable value")?;
+    if value.len() > 1024 || value.contains('"') {
+        return Err(format!("{name}: value is too long or contains '\"'"));
+    }
+    Ok(())
+}
+
+/// A non-blocking warning when an environment variable name looks like it holds a secret.
+/// Such variables are still accepted: they are stored in plain text and sent to the server.
+pub fn secretish_env_warning(name: &str) -> Option<String> {
     let upper = name.to_ascii_uppercase();
     const SECRETISH: [&str; 9] = [
         "PASSWORD",
@@ -761,16 +771,17 @@ fn validate_env(name: &str, value: &str) -> R<()> {
         "PRIVATE_KEY",
         "CREDENTIAL",
     ];
-    if SECRETISH.iter().any(|s| upper.contains(s)) {
-        return Err(format!(
-            "{name} looks like a secret; environment variables are stored in plain text"
-        ));
-    }
-    check_line(value, "variable value")?;
-    if value.len() > 1024 || value.contains('"') {
-        return Err(format!("{name}: value is too long or contains '\"'"));
-    }
-    Ok(())
+    SECRETISH.iter().any(|s| upper.contains(s)).then(|| {
+        format!("{name} looks like a secret; environment variables are stored in plain text and sent to the server")
+    })
+}
+
+/// Secret-name warnings for every variable in the environment.
+pub fn secretish_env_warnings(env: &EnvironmentConfig) -> Vec<String> {
+    env.set
+        .keys()
+        .filter_map(|k| secretish_env_warning(k))
+        .collect()
 }
 
 /// Parses space-separated `NAME=VALUE` pairs. Quote a value that contains spaces.
@@ -1054,6 +1065,8 @@ pub struct SshCommand {
     pub wants_forward_agent: bool,
     /// Options that were not applied.
     pub ignored: Vec<String>,
+    /// Non-blocking warnings, such as environment variable names that look like secrets.
+    pub warnings: Vec<String>,
 }
 
 impl SshCommand {
@@ -1178,6 +1191,7 @@ pub fn parse_ssh_command(input: &str, tree: &SessionTree) -> R<SshCommand> {
         ..SessionOverride::default()
     };
     let mut ignored = Vec::new();
+    let mut warnings = Vec::new();
     let mut forwards: Vec<PortForward> = Vec::new();
     let mut agent: Option<bool> = None;
     let mut env = EnvironmentConfig::default();
@@ -1391,6 +1405,7 @@ pub fn parse_ssh_command(input: &str, tree: &SessionTree) -> R<SshCommand> {
     }
     if !env.is_empty() {
         env.validate()?;
+        warnings.extend(secretish_env_warnings(&env));
         o.environment = Some(env);
     }
     if !algs.is_empty() {
@@ -1404,6 +1419,7 @@ pub fn parse_ssh_command(input: &str, tree: &SessionTree) -> R<SshCommand> {
         overrides: o,
         wants_forward_agent: agent == Some(true),
         ignored,
+        warnings,
     })
 }
 

@@ -1322,6 +1322,9 @@ fn environment_ui(ui: &mut egui::Ui, form: &mut SessionForm, inherited: &Environ
     {
         sui::err_label(ui, e);
     }
+    for w in sh::secretish_env_warnings(&current) {
+        sui::warn_label(ui, w);
+    }
     if form.environment.is_some() && ui.small_button("Inherit environment").clicked() {
         form.environment = None;
     }

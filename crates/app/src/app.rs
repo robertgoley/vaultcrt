@@ -334,6 +334,9 @@ pub struct ConnectSpec {
     pub passphrase: Option<String>,
     /// Saved credentials of session-referenced jump hosts, keyed by jump session id.
     pub jump_session_auth: std::collections::HashMap<Uuid, JumpSessionAuth>,
+    /// Resolve inline jump hops and the destination's `~/.ssh/config` ProxyJump through
+    /// `~/.ssh/config` (preference `resolve_inline_jumps_via_ssh_config`, off by default).
+    pub resolve_inline_jumps_via_ssh_config: bool,
 }
 
 /// What a session-referenced jump host authenticates with: its own saved settings.
@@ -1877,6 +1880,10 @@ impl VaultCRTApp {
             password,
             passphrase: None,
             jump_session_auth,
+            resolve_inline_jumps_via_ssh_config: self
+                .tree
+                .preferences
+                .resolve_inline_jumps_via_ssh_config,
         });
         if let Some(id) = tab_id
             && let Some(tab) = self.tabs.get_mut(&id)
@@ -1954,6 +1961,10 @@ impl VaultCRTApp {
             password,
             passphrase: req.passphrase,
             jump_session_auth,
+            resolve_inline_jumps_via_ssh_config: self
+                .tree
+                .preferences
+                .resolve_inline_jumps_via_ssh_config,
         });
     }
 
@@ -4494,11 +4505,17 @@ async fn connect_in_background(
             let user_known_hosts = home.join(".ssh/known_hosts");
             let ssh_cfg_hosts =
                 vaultcrt_net::ssh_config::parse_file(&home.join(".ssh/config")).unwrap_or_default();
+            let lookup_hosts: &[vaultcrt_net::ssh_config::SshConfigHost] =
+                if spec.resolve_inline_jumps_via_ssh_config {
+                    &ssh_cfg_hosts
+                } else {
+                    &[]
+                };
             let jump_hops = if spec.resolved_jumps.is_empty() {
                 vaultcrt_net::ssh_config::resolve_proxy_jumps(
                     &cfg.host,
                     cfg.proxy_jump.as_deref(),
-                    &ssh_cfg_hosts,
+                    lookup_hosts,
                 )
             } else {
                 let mut hops = Vec::new();
@@ -4540,7 +4557,7 @@ async fn connect_in_background(
                             hops.extend(vaultcrt_net::ssh_config::resolve_proxy_jumps(
                                 &cfg.host,
                                 Some(raw.as_str()),
-                                &ssh_cfg_hosts,
+                                lookup_hosts,
                             ));
                         }
                     }

@@ -18,6 +18,7 @@
 | 2026-12-27 | 0.1.3 | Added the `paste_control_chars` preference. |
 | 2026-12-27 | 0.1.4 | `copy_selection_to_clipboard` now defaults to `true`. |
 | 2026-12-27 | 0.2 | Implemented all 11 shorthand UI elements and recorded their locations. Added the `environment` and `ssh_algorithms` fields. |
+| 2026-12-27 | 0.4 | Alpha.15: importers and exporter map `environment` and `ssh_algorithms`; unmatched inline jump hops become sessions in `Imported jump hosts`; secret-looking environment names warn instead of being refused; added `preferences.resolve_inline_jumps_via_ssh_config`. |
 | 2026-12-27 | 0.3 | Alpha.15 importer fixes: updated the mapping columns and gap list for keepalive, certificate, agent forwarding, connect timeout, color scheme, auth method, jump hosts and forwards. |
 
 ## Contents
@@ -218,7 +219,7 @@ Import/export mapping (the SecureCRT forward parser has suspected layout bugs; s
 
 ### 3.9 Environment and custom algorithms
 
-Both are optional tables, omitted from `sessions.toml` when empty, and replaced as a whole by an override. Neither importer nor the exporter maps them yet.
+Both are optional tables, omitted from `sessions.toml` when empty, and replaced as a whole by an override. Since alpha.15 both importers fill them when the source specifies them, and the ssh_config exporter writes them back (see §19 of each import definition). A name that looks like a secret (`PASSWORD`, `TOKEN`, `API_KEY`, …) is accepted with a non-blocking warning, because the value is stored in plain text and sent to the server.
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
@@ -241,7 +242,7 @@ These are not per-session profile fields, but they are stored in the same file a
 | `highlight_sets` | `name` + `rules` (`pattern`, `is_regex`, `case_sensitive`, `bold`, `foreground`, `background`, `enabled`); referenced by `highlight_set` |
 | `color_schemes` | Custom schemes; referenced by `color_scheme` |
 | `keymap` | Shortcut overrides |
-| `preferences` | `middle_click_close_tab` (false), `confirm_app_close` (true), `credential_backend` (`auto`/`local-vault`/`os-keyring`), `osc52_clipboard_policy` (`disabled`/`prompt`/`allow`), `vault_auto_lock_minutes` (0), `confirm_multiline_paste` (true), `bell_alerts` (true), `middle_click_paste` (`primary`/`clipboard`/`disabled`, default `primary`), `copy_selection_to_clipboard` (true), `clipboard_max_mib` (64), `paste_control_chars` (`exact`/`warn`/`strip`, default `warn`) |
+| `preferences` | `middle_click_close_tab` (false), `confirm_app_close` (true), `credential_backend` (`auto`/`local-vault`/`os-keyring`), `osc52_clipboard_policy` (`disabled`/`prompt`/`allow`), `vault_auto_lock_minutes` (0), `confirm_multiline_paste` (true), `bell_alerts` (true), `middle_click_paste` (`primary`/`clipboard`/`disabled`, default `primary`), `copy_selection_to_clipboard` (true), `clipboard_max_mib` (64), `paste_control_chars` (`exact`/`warn`/`strip`, default `warn`), `resolve_inline_jumps_via_ssh_config` (false) |
 
 ## 5. Gaps and recommended schema additions
 
@@ -263,9 +264,9 @@ These are not per-session profile fields, but they are stored in the same file a
 | `ClearAllForwardings`, `GatewayPorts`, `ExitOnForwardFailure` | ssh_config | Ignored |
 | `ProxyCommand` | ssh_config | Ignored |
 | `Match` blocks | ssh_config | Ignored (no warning) |
-| Environment | ssh_config `SetEnv`, `SendEnv` | `environment.set` exists; importer does not map it; no `SendEnv` field |
+| Environment | ssh_config `SetEnv`, `SendEnv` | `SetEnv` maps to `environment.set` (alpha.15); `SendEnv` has no field and is reported with an import warning |
 | Remote command / no TTY | ssh_config `RemoteCommand`, `RequestTTY` | No field |
-| Crypto lists | ssh_config `Ciphers`, `MACs`, `KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` | `ssh_algorithms` exists for the first four; importer does not map it; no `PubkeyAcceptedAlgorithms` field |
+| Crypto lists | ssh_config `Ciphers`, `MACs`, `KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` | The first four map to `ssh_algorithms` (alpha.15), resolved to explicit lists; no `PubkeyAcceptedAlgorithms` field |
 | Compression | ssh_config `Compression` | No field |
 | Host key policy | ssh_config `StrictHostKeyChecking`, `UserKnownHostsFile`, `HostKeyAlias` | No per-session field |
 | Address family / bind | ssh_config `AddressFamily`, `BindAddress` | No field |
@@ -380,7 +381,7 @@ Common input rules: single-line inputs are limited to 4096 bytes and reject line
 5. **Presets.** "Network device (SSH)" and "Network device (Telnet)" set the protocol, VT100 and `anti_idle` on. "Legacy device" sets SSH2 and `allow_legacy_ssh_algorithms` on, with a warning. Telnet also shows a warning. **Where:** the top of the New Session dialog, and **Apply preset...** on a session or folder in the Session Manager (a folder's defaults are changed).
 6. **Bulk create from a host list.** One `target` or `name,target` per line; `#` comments and blank lines are skipped; at most 500. Only `host` and any given `username` and `port` are stored, so everything else inherits from the folder. Duplicate names are refused. **Where:** **New sessions from list...** on a Session Manager folder.
 7. **Logon action one-liner.** `expect => send` with `\r \n \t \e \0 \xHH \\` escapes. `secret:` creates a hidden step with an empty send; the secret is then typed into that step's masked Send field and stored in the credential store. Text typed after `secret:` is discarded. A plain send after a password-like prompt shows a warning. **Where:** above the step list in the Logon Actions editor.
-8. **Environment shorthand.** Space-separated `NAME=VALUE` pairs (quote values with spaces), stored in `environment.set` and sent as SSH `env` requests before the shell starts. Names that look like secrets (`PASSWORD`, `TOKEN`, `API_KEY`, …) are refused. **Where:** the new **Environment** section under SSH security in Session Properties.
+8. **Environment shorthand.** Space-separated `NAME=VALUE` pairs (quote values with spaces), stored in `environment.set` and sent as SSH `env` requests before the shell starts. Names that look like secrets (`PASSWORD`, `TOKEN`, `API_KEY`, …) are accepted with a non-blocking warning (changed in alpha.15; previously refused). The same warning appears for `-o SetEnv=` in a pasted ssh command and in import reports. **Where:** the new **Environment** section under SSH security in Session Properties.
 9. **Algorithm preset selector.** Inherit, Modern (default), Legacy allowed, or Custom list, replacing the bare legacy-algorithms control. Custom lists are stored in `ssh_algorithms` and validated against the algorithms VaultCRT offers through russh. Legacy names need `allow_legacy_ssh_algorithms`, which stays off by default. **Where:** SSH security in Session Properties.
 10. **Log file template builder.** Buttons for `%Y %M %D %h %m %s %H %S %%` with a live path preview and a warning for unknown tokens. **Where:** next to the Log file field in Session Properties.
 11. **Effective-value viewer.** A read-only table of each setting's resolved value and its source (Default, a folder, or the session), with **Reset to inherited** for session overrides. Logon actions show only a count. Protocol and a required host cannot be reset because the dialog always writes them. **Where:** the **Effective values** tab of Session Properties.
@@ -394,7 +395,7 @@ Common input rules: single-line inputs are limited to 4096 bytes and reject line
 
 ## 8. Open questions
 
-1. Should the importers and exporter map `environment` and `ssh_algorithms`?
+1. ~~Should the importers and exporter map `environment` and `ssh_algorithms`?~~ Answered: yes, done in alpha.15.
 2. Should `identity_file` stay as the primary key alongside a new `identity_files` list, or be migrated?
 3. Should preserved unmapped options be exported back to `ssh_config`?
 4. Should `proxy_command` be supported at all, given the execution risk?

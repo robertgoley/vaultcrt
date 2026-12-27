@@ -313,6 +313,11 @@ pub struct ResolvedHost {
     pub forward_agent: Option<bool>,
     pub preferred_authentications: Option<String>,
     pub password_authentication: Option<bool>,
+    /// Algorithm lists as written (Ciphers, MACs, KexAlgorithms, HostKeyAlgorithms).
+    pub algorithms: [Option<String>; 4],
+    /// Arguments of the first SetEnv line.
+    pub set_env: Option<Vec<String>>,
+    pub send_env: bool,
     pub warnings: Vec<String>,
 }
 
@@ -423,11 +428,27 @@ fn resolve(blocks: &[Block]) -> Vec<ResolvedHost> {
             };
             let (mut jump_seen, mut identity_seen) = (false, false);
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let mut set_env_seen = false;
             for block in blocks.iter().filter(|b| block_matches(b, &alias)) {
                 for (key, args) in &block.options {
                     let value = &args[0];
                     let first = seen.insert(key.as_str());
                     match key.as_str() {
+                        "ciphers" | "macs" | "kexalgorithms" | "hostkeyalgorithms" if first => {
+                            let idx = match key.as_str() {
+                                "ciphers" => 0,
+                                "macs" => 1,
+                                "kexalgorithms" => 2,
+                                _ => 3,
+                            };
+                            // Spaces after commas split arguments; rejoin them.
+                            h.algorithms[idx] = Some(args.join(""));
+                        }
+                        "setenv" if !set_env_seen => {
+                            set_env_seen = true;
+                            h.set_env = Some(args.clone());
+                        }
+                        "sendenv" => h.send_env = true,
                         "certificatefile" if first => {
                             if !value.is_empty() && !value.eq_ignore_ascii_case("none") {
                                 h.certificate_file = Some(value.clone());
@@ -639,6 +660,51 @@ fn session_from_host(h: &ResolvedHost) -> ImportedSession {
         }
         o.forwards = Some(h.forwards.clone());
     }
+    if h.send_env {
+        warnings.push(
+            "SendEnv not imported: VaultCRT has no setting for forwarding local environment variables"
+                .into(),
+        );
+    }
+    if let Some(pairs) = &h.set_env {
+        let mut env = crate::shorthand::EnvironmentConfig::default();
+        super::algorithms::import_environment(
+            "SetEnv",
+            pairs.iter().map(String::as_str),
+            &mut env,
+            &mut warnings,
+        );
+        if !env.is_empty() {
+            o.environment = Some(env);
+        }
+    }
+    {
+        use super::algorithms::{ListSyntax, import_algorithm_list};
+        use crate::shorthand::AlgKind;
+        let mut algs = crate::shorthand::SshAlgorithms::default();
+        for (idx, kind, label) in [
+            (0, AlgKind::Ciphers, "Ciphers"),
+            (1, AlgKind::Macs, "MACs"),
+            (2, AlgKind::Kex, "KexAlgorithms"),
+            (3, AlgKind::HostKey, "HostKeyAlgorithms"),
+        ] {
+            if let Some(spec) = &h.algorithms[idx]
+                && let Some(v) = import_algorithm_list(
+                    kind,
+                    label,
+                    spec,
+                    ListSyntax::OpenSsh,
+                    false,
+                    &mut warnings,
+                )
+            {
+                *algs.get_mut(kind) = v;
+            }
+        }
+        if !algs.is_empty() {
+            o.ssh_algorithms = Some(algs);
+        }
+    }
     let mut jump_refs = Vec::new();
     for tok in &h.proxy_jump {
         match parse_jump_hop(tok) {
@@ -674,7 +740,7 @@ pub fn alias_index(bundle: &ImportBundle) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{JumpHostEntry, SessionTree};
+    use crate::config::{JumpHostEntry, SessionNode, SessionTree};
     use crate::import::{DuplicatePolicy, merge_bundle};
 
     const CONFIG: &str = r#"
@@ -811,12 +877,64 @@ Host *
         (tree.resolve_session(app).unwrap().1.jump_hosts, bastion)
     }
 
+    fn jump_folder_sessions(tree: &SessionTree) -> Vec<(String, SessionOverride)> {
+        tree.roots
+            .iter()
+            .find_map(|n| match n {
+                SessionNode::Folder { name, children, .. }
+                    if name == crate::import::IMPORTED_JUMP_HOSTS_FOLDER =>
+                {
+                    Some(children)
+                }
+                _ => None,
+            })
+            .map(|c| {
+                c.iter()
+                    .filter_map(|n| match n {
+                        SessionNode::Session {
+                            name, overrides, ..
+                        } => Some((name.clone(), overrides.clone())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     #[test]
-    fn proxy_jump_keeps_overriding_port_and_user() {
-        let inline = |s: &str| vec![JumpHostEntry::Spec { spec: s.into() }];
-        assert_eq!(merged_jumps("bastion:2222").0, inline("bastion:2222"));
-        assert_eq!(merged_jumps("root@bastion").0, inline("root@bastion"));
-        assert_eq!(merged_jumps("ops@other:2200").0, inline("ops@other:2200"));
+    fn proxy_jump_creates_sessions_for_overriding_port_and_user() {
+        for (hop, host, port, user) in [
+            ("bastion:2222", "bastion", 2222, None),
+            ("root@bastion", "bastion", 22, Some("root")),
+            ("ops@other:2200", "other", 2200, Some("ops")),
+        ] {
+            let bundle = import_text(&format!(
+                "Host bastion\n HostName bastion.example.com\n User ops\n Port 22\nHost app\n ProxyJump {hop}\n"
+            ));
+            let mut tree = SessionTree::default();
+            tree.roots.clear();
+            merge_bundle(&mut tree, &bundle, None, "", DuplicatePolicy::Skip);
+            let app = tree.find_session_by_name("app").unwrap();
+            let created = jump_folder_sessions(&tree);
+            assert_eq!(created.len(), 1, "{hop}: {created:?}");
+            assert_eq!(created[0].0, hop);
+            assert_eq!(created[0].1.host.as_deref(), Some(host));
+            assert_eq!(created[0].1.port, Some(port));
+            assert_eq!(created[0].1.username.as_deref(), user);
+            let id = tree
+                .roots
+                .iter()
+                .find_map(|n| match n {
+                    SessionNode::Folder { children, .. } => children.first().map(|c| c.id()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                tree.resolve_session(app).unwrap().1.jump_hosts,
+                vec![JumpHostEntry::Session { session_id: id }],
+                "{hop}"
+            );
+        }
         for hop in ["bastion", "ops@bastion", "bastion:22", "ops@bastion:22"] {
             let (jumps, bastion) = merged_jumps(hop);
             assert_eq!(
@@ -827,6 +945,114 @@ Host *
                 "{hop}"
             );
         }
+    }
+
+    #[test]
+    fn inline_hops_share_created_jump_sessions_and_reuse_them_on_reimport() {
+        let text = "Host web1\n ProxyJump ops@jump:2200,shortname\nHost web2\n ProxyJump ops@jump:2200\nHost web3\n ProxyJump jump:2200\n";
+        let bundle = import_text(text);
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        merge_bundle(&mut tree, &bundle, None, "", DuplicatePolicy::Skip);
+        let created = jump_folder_sessions(&tree);
+        let names: Vec<&str> = created.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names.contains(&"ops@jump:2200"));
+        assert!(names.contains(&"shortname"));
+        assert!(names.contains(&"jump:2200"));
+        let jumps = |tree: &SessionTree, n: &str| {
+            let id = tree.find_session_by_name(n).unwrap();
+            tree.resolve_session(id).unwrap().1.jump_hosts
+        };
+        let w1 = jumps(&tree, "web1");
+        let w2 = jumps(&tree, "web2");
+        assert_eq!(w1.len(), 2);
+        assert_eq!(w1[0], w2[0]);
+        assert_ne!(w1[0], jumps(&tree, "web3")[0]);
+        let short = created.iter().find(|c| c.0 == "shortname").unwrap();
+        assert_eq!(short.1.host.as_deref(), Some("shortname"));
+        assert_eq!(short.1.port, Some(22));
+
+        // Re-import: existing jump sessions are reused, none duplicated.
+        merge_bundle(&mut tree, &bundle, None, "", DuplicatePolicy::Overwrite);
+        assert_eq!(jump_folder_sessions(&tree).len(), 3);
+        assert_eq!(jumps(&tree, "web1"), w1);
+    }
+
+    #[test]
+    fn inline_hop_lookup_fallback_keeps_specs_when_enabled() {
+        let bundle = import_text("Host app\n ProxyJump bastion:2222\n");
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        assert!(!tree.preferences.resolve_inline_jumps_via_ssh_config);
+        tree.preferences.resolve_inline_jumps_via_ssh_config = true;
+        merge_bundle(&mut tree, &bundle, None, "", DuplicatePolicy::Skip);
+        let app = tree.find_session_by_name("app").unwrap();
+        assert_eq!(
+            tree.resolve_session(app).unwrap().1.jump_hosts,
+            vec![JumpHostEntry::Spec {
+                spec: "bastion:2222".into()
+            }]
+        );
+        assert!(jump_folder_sessions(&tree).is_empty());
+    }
+
+    #[test]
+    fn imports_algorithm_lists_with_modifiers_and_warnings() {
+        let b = import_text(
+            "Host a\n Ciphers aes128-ctr,twofish-cbc,aes256-ctr\n MACs -hmac-sha2-512\n KexAlgorithms ^ecdh-sha2-nistp521\n HostKeyAlgorithms ssh-ed25519,ssh-rsa\nHost b\n Ciphers +aes128-gcm@openssh.com\nHost c\nHost *\n MACs hmac-sha2-256\n",
+        );
+        let a = find(&b, "a");
+        let algs = a.overrides.ssh_algorithms.clone().unwrap();
+        assert_eq!(algs.ciphers, "aes128-ctr,aes256-ctr");
+        assert_eq!(
+            algs.macs,
+            "hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-256"
+        );
+        assert!(
+            algs.kex
+                .starts_with("ecdh-sha2-nistp521,mlkem768x25519-sha256")
+        );
+        assert_eq!(algs.host_key, "ssh-ed25519");
+        assert!(
+            a.warnings.iter().any(|w| w.contains("twofish-cbc")),
+            "{:?}",
+            a.warnings
+        );
+        assert!(
+            a.warnings
+                .iter()
+                .any(|w| w.contains("legacy") && w.contains("ssh-rsa"))
+        );
+        assert_eq!(a.overrides.allow_legacy_ssh_algorithms, None);
+        // "+" that adds nothing supported leaves the list inherited.
+        let b_algs = find(&b, "b").overrides.ssh_algorithms.unwrap();
+        assert!(b_algs.ciphers.is_empty());
+        // Host * defaults apply; first match wins.
+        assert_eq!(
+            find(&b, "c").overrides.ssh_algorithms.unwrap().macs,
+            "hmac-sha2-256"
+        );
+    }
+
+    #[test]
+    fn imports_setenv_and_reports_sendenv() {
+        let b = import_text(
+            "Host a\n SetEnv LANG=C.UTF-8 \"GREETING=hello there\" DB_PASSWORD=hunter2\n SetEnv IGNORED=1\n SendEnv LC_*\n",
+        );
+        let a = find(&b, "a");
+        let env = a.overrides.environment.clone().unwrap();
+        assert_eq!(env.set.len(), 3, "{:?}", env.set);
+        assert_eq!(env.set["LANG"], "C.UTF-8");
+        assert_eq!(env.set["GREETING"], "hello there");
+        assert_eq!(env.set["DB_PASSWORD"], "hunter2");
+        assert!(
+            a.warnings
+                .iter()
+                .any(|w| w.contains("DB_PASSWORD") && w.contains("secret"))
+        );
+        assert!(a.warnings.iter().any(|w| w.contains("SendEnv")));
+        assert!(!a.warnings.iter().any(|w| w.contains("hunter2")));
     }
 
     #[test]

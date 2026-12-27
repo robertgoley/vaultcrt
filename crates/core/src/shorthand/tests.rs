@@ -321,7 +321,6 @@ fn ssh_command_rejects_bad_input() {
         "ssh -i 'a\"b' host",
         "ssh \"host",
         "ssh -o ForwardAgent=maybe host",
-        "ssh -o SetEnv=DB_PASSWORD=x host",
         "ssh -o 'Ho;st=x' host",
     ] {
         assert!(parse_ssh_command(bad, &tree).is_err(), "{bad:?}");
@@ -443,15 +442,7 @@ fn environment_pairs() {
     assert_eq!(e.set["EMPTY"], "");
     assert_eq!(parse_environment(&format_environment(&e)).unwrap(), e);
     assert!(parse_environment("").unwrap().is_empty());
-    for bad in [
-        "LANG",
-        "1A=b",
-        "A-B=c",
-        "A=1 A=2",
-        "API_TOKEN=x",
-        "my_password=x",
-        "A='\"'",
-    ] {
+    for bad in ["LANG", "1A=b", "A-B=c", "A=1 A=2", "A='\"'"] {
         assert!(parse_environment(bad).is_err(), "{bad:?}");
     }
     for h in HOSTILE {
@@ -460,6 +451,32 @@ fn environment_pairs() {
         raw.set.insert("A".into(), h.into());
         assert!(raw.validate().is_err());
     }
+}
+
+#[test]
+fn secret_looking_environment_names_warn_but_are_accepted() {
+    let e = parse_environment("API_TOKEN=x my_password=y LANG=C").unwrap();
+    assert_eq!(e.set.len(), 3);
+    assert!(e.validate().is_ok());
+    let w = secretish_env_warnings(&e);
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w[0].contains(
+        "looks like a secret; environment variables are stored in plain text and sent to the server"
+    ));
+    assert!(secretish_env_warning("LANG").is_none());
+
+    let tree = crate::config::SessionTree::default();
+    let cmd = parse_ssh_command("ssh -o SetEnv=DB_PASSWORD=x host", &tree).unwrap();
+    assert_eq!(
+        cmd.overrides.environment.as_ref().unwrap().set["DB_PASSWORD"],
+        "x"
+    );
+    assert!(
+        cmd.warnings.iter().any(|w| w.contains("DB_PASSWORD")),
+        "{:?}",
+        cmd.warnings
+    );
+    assert!(cmd.ignored.is_empty());
 }
 
 #[test]

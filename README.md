@@ -101,7 +101,7 @@ Not stored: `eframe` is built without its `persistence` feature and `persist_win
 ### What `sessions.toml` contains
 
 - `[default_session]` and the session tree (`roots`): folders and sessions, with `Default → folder → session` inheritance, including per-session port forwards, logon actions (hidden steps store only a `send_secret_ref` key), logging options, and credential references (`credential_ref`).
-- `[preferences]`: app-wide preferences such as middle-click tab close, close confirmation, the credential storage backend, `osc52_clipboard_policy`, `vault_auto_lock_minutes`, `confirm_multiline_paste`, `middle_click_paste`, `copy_selection_to_clipboard`, `clipboard_max_mib`, and `paste_control_chars`.
+- `[preferences]`: app-wide preferences such as middle-click tab close, close confirmation, the credential storage backend, `osc52_clipboard_policy`, `vault_auto_lock_minutes`, `confirm_multiline_paste`, `middle_click_paste`, `copy_selection_to_clipboard`, `clipboard_max_mib`, `paste_control_chars`, and `resolve_inline_jumps_via_ssh_config`.
 - `[[color_schemes]]`: custom terminal color schemes.
 - `[[highlight_sets]]`: named keyword highlight sets.
 - `[button_bar]`: Button Bar groups and buttons.
@@ -174,9 +174,13 @@ Anti-idle for Telnet and Raw TCP (Session Properties -> Anti-idle (Telnet / Raw 
 - `anti_idle_string` (default empty): the string to send. Button Bar send-string escapes are decoded (`\r`, `\n`, `\t`, `\e`, `\0`, `\\`, `\xHH`). On Telnet, literal `0xFF` (IAC) bytes are doubled per RFC 854. An empty string sends nothing.
 - `anti_idle_string` is stored in plain text in `sessions.toml`. Do not put a password or other secret in it.
 
+Inline jump hosts (Options -> Global Options -> General; stored as `preferences.resolve_inline_jumps_via_ssh_config`):
+
+- `resolve_inline_jumps_via_ssh_config` (default `false`): when `false`, an inline jump host (`[user@]host[:port]` that is not a saved session) connects to the host name exactly as written, and a session without jump hosts does not pick up `ProxyJump` from `~/.ssh/config`. When `true`, inline hops are looked up as aliases in `~/.ssh/config` as before, and the destination's `ProxyJump` there applies. While it is `false`, imports turn unmatched inline hops into sessions in the top-level `Imported jump hosts` folder of `sessions.toml`.
+
 Optional SSH environment and custom algorithm settings (inheritable, omitted when empty):
 
-- `[...environment.set]` (default empty): `NAME = "value"` pairs sent as SSH `env` requests before the remote shell starts. The server only accepts names allowed by its `AcceptEnv`. Values are stored in plain text in `sessions.toml`; names that look like secrets are refused.
+- `[...environment.set]` (default empty): `NAME = "value"` pairs sent as SSH `env` requests before the remote shell starts. The server only accepts names allowed by its `AcceptEnv`. Values are stored in plain text in `sessions.toml`; names that look like secrets are accepted with a warning.
 - `[...ssh_algorithms]` (default empty): custom `ciphers`, `macs`, `kex` and `host_key` lists in OpenSSH syntax (`a,b`, `+a`, `-a`, `^a`). Legacy algorithms are accepted only when `allow_legacy_ssh_algorithms` is on. An invalid list makes the connection fail.
 
 Changing the vault passphrase in the app (Options -> Global Options -> General -> Local Vault Locking -> **Change Vault Passphrase...**):

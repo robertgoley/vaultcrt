@@ -1025,14 +1025,18 @@ How `crates/core/src/import/ssh_config.rs`, `crates/core/src/import/mod.rs` and 
 9. `Include`: depth limit 8 rather than 16; no token expansion; an `Include` inside a block that does not match is still read, and aliases declared there become sessions (§8.3, E45).
 10. Values are stored flat on each session (mode A); no folder defaults (mode C, §11.3).
 11. **Partly fixed (alpha.15).** `ServerAliveInterval`, `CertificateFile`, `ForwardAgent`, `ConnectTimeout`, `PreferredAuthentications` and `PasswordAuthentication` are imported. Still not imported: `ProxyCommand`, `ClearAllForwardings`, `GatewayPorts` and the other authentication keywords.
+12. **Fixed (alpha.15) — algorithms.** `Ciphers`, `MACs`, `KexAlgorithms` and `HostKeyAlgorithms` map to `ssh_algorithms`. First occurrence wins, including `Host *` defaults. A plain list replaces the defaults. `+`, `-` and `^` are applied to VaultCRT's modern default list (plus legacy names only if the session allows legacy algorithms, which imports never enable) and the result is stored as an explicit list. `*` and `?` wildcards expand to the matching supported algorithms in VaultCRT's order. Unsupported names are dropped with a warning; legacy names are dropped with a warning; if nothing usable remains, or a modifier changes nothing, the list stays inherited. `PubkeyAcceptedAlgorithms` and the other algorithm keywords are not mapped.
+13. **Fixed (alpha.15) — `SetEnv`.** The first `SetEnv` line maps to `environment.set`; later lines are ignored, as in OpenSSH. Invalid names or values are skipped with a warning. Secret-looking names are imported with a warning. `SendEnv` has no field and produces a per-session warning.
+14. **Changed (alpha.15) — unmatched inline hops.** A hop that links to no imported session now becomes a jump-host session in the top-level `Imported jump hosts` folder, with the host as written and the hop's port (22 if omitted) and user if given, and the importing session links to it. One session per unique user, host and port, shared by every session that uses it and reused on re-import. This includes hops that name an imported alias but override its user or port. If the preference `resolve_inline_jumps_via_ssh_config` is on (off by default), the hop stays an inline spec and is resolved through `~/.ssh/config` at connect time, as before.
 
 ### 19.2 Export and round trip
 
 12. **Fixed (alpha.15) — keepalive on round trip.** The importer reads `ServerAliveInterval`, and the exporter writes it even when it is 0.
 13. **Fixed (alpha.15).** Export → import no longer forces `auth_method = PublicKey`. Other explicit methods are not exported, so they come back as the default.
-14. The exporter does not write `CertificateFile`, `ForwardAgent`, `ConnectTimeout`, emulation, logging or logon actions; these have no `ssh_config` equivalent or are not mapped.
-15. Dynamic forwards with SOCKS5 username/password are exported without credentials, with a warning.
-16. Sessions whose values contain control characters or a double quote are skipped, together with sessions that jump through them, and listed in `skipped`.
+17. The exporter does not write `CertificateFile`, `ForwardAgent`, `ConnectTimeout`, emulation, logging or logon actions; these have no `ssh_config` equivalent or are not mapped.
+18. Dynamic forwards with SOCKS5 username/password are exported without credentials, with a warning.
+19. Sessions whose values contain control characters or a double quote are skipped, together with sessions that jump through them, and listed in `skipped`.
+20. **Added (alpha.15).** The exporter writes non-empty `ssh_algorithms` lists as `Ciphers`, `MACs`, `KexAlgorithms` and `HostKeyAlgorithms`, and `environment.set` as one `SetEnv` line (values with spaces are quoted). Export, import and compare round-trips in a unit test. `allow_legacy_ssh_algorithms` itself is not exported, so a list that names legacy algorithms imports back without them unless legacy algorithms are allowed.
 
 ## Appendix A. Sources
 

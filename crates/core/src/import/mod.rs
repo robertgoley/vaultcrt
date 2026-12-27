@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::config::{JumpHostEntry, SessionNode, SessionOverride, SessionTree};
 
+pub mod algorithms;
 pub mod securecrt;
 pub mod ssh_config;
 
@@ -274,6 +275,69 @@ fn unique_name(existing: &[String], base: &str) -> String {
     }
 }
 
+/// Folder that receives jump-host sessions created for inline hops.
+pub const IMPORTED_JUMP_HOSTS_FOLDER: &str = "Imported jump hosts";
+
+/// Finds or creates the jump-host session for an inline hop in the top-level
+/// "Imported jump hosts" folder. One session per unique user, host and port; an existing
+/// session with the same host, port and user (including from an earlier import) is reused.
+fn imported_jump_session(
+    tree: &mut SessionTree,
+    hop: &ssh_config::JumpHopSpec,
+    report: &mut ImportReport,
+) -> Uuid {
+    let folder = ensure_folder(tree, None, IMPORTED_JUMP_HOSTS_FOLDER);
+    let port = hop.port.unwrap_or(22);
+    let user = hop.user.clone().unwrap_or_default();
+    let children = match children_of_mut(&mut tree.roots, folder) {
+        Some(list) => list,
+        None => &mut tree.roots,
+    };
+    for node in children.iter() {
+        if let SessionNode::Session { id, overrides, .. } = node
+            && overrides.host.as_deref() == Some(hop.host.as_str())
+            && overrides.port.unwrap_or(22) == port
+            && overrides.username.clone().unwrap_or_default() == user
+            && overrides
+                .protocol
+                .unwrap_or(crate::traits::ProtocolKind::Ssh2)
+                == crate::traits::ProtocolKind::Ssh2
+        {
+            return *id;
+        }
+    }
+    let base = hop.to_spec();
+    let names: Vec<String> = children
+        .iter()
+        .map(|n| match n {
+            SessionNode::Session { name, .. } | SessionNode::Folder { name, .. } => name.clone(),
+        })
+        .collect();
+    let name = if names.iter().any(|n| n.eq_ignore_ascii_case(&base)) {
+        unique_name(&names, &base)
+    } else {
+        base
+    };
+    let id = Uuid::new_v4();
+    children.push(SessionNode::Session {
+        id,
+        name: name.clone(),
+        overrides: SessionOverride {
+            protocol: Some(crate::traits::ProtocolKind::Ssh2),
+            host: Some(hop.host.clone()),
+            port: Some(port),
+            username: hop.user.clone(),
+            ..Default::default()
+        },
+    });
+    report.imported += 1;
+    report.warnings.push(format!(
+        "created jump host session \"{IMPORTED_JUMP_HOSTS_FOLDER}/{name}\" for inline hop {}",
+        hop.to_spec()
+    ));
+    id
+}
+
 struct Pending {
     id: Uuid,
     path: String,
@@ -351,7 +415,19 @@ pub fn merge_bundle(
                             entries.push(JumpHostEntry::Session { session_id: id });
                             report.resolved_jumps += 1;
                         }
-                        None => entries.push(JumpHostEntry::Spec { spec: spec.clone() }),
+                        // Opt-in fallback: keep the inline hop so connect time resolves it
+                        // through ~/.ssh/config.
+                        None if tree.preferences.resolve_inline_jumps_via_ssh_config => {
+                            entries.push(JumpHostEntry::Spec { spec: spec.clone() });
+                        }
+                        None => match ssh_config::parse_jump_hop(spec) {
+                            Some(hop) if hop.host != p.path => {
+                                let id = imported_jump_session(tree, &hop, &mut report);
+                                entries.push(JumpHostEntry::Session { session_id: id });
+                                report.resolved_jumps += 1;
+                            }
+                            _ => entries.push(JumpHostEntry::Spec { spec: spec.clone() }),
+                        },
                     }
                     continue;
                 }

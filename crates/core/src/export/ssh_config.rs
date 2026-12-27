@@ -101,6 +101,10 @@ fn unsafe_field(cfg: &crate::config::SessionConfig) -> Option<(&'static str, &'s
             fields.push(("ProxyJump", spec.trim()));
         }
     }
+    for (name, value) in &cfg.environment.set {
+        fields.push(("SetEnv", name.as_str()));
+        fields.push(("SetEnv", value.as_str()));
+    }
     for f in &cfg.forwards {
         let label = match f.kind {
             ForwardKind::Local => "LocalForward",
@@ -350,6 +354,35 @@ pub fn export_ssh_config(tree: &SessionTree, scope: &ExportScope) -> ExportOutpu
                     sanitize_comment(&f.describe())
                 ));
             }
+        }
+        for (kind, keyword) in [
+            (crate::shorthand::AlgKind::Ciphers, "Ciphers"),
+            (crate::shorthand::AlgKind::Macs, "MACs"),
+            (crate::shorthand::AlgKind::Kex, "KexAlgorithms"),
+            (crate::shorthand::AlgKind::HostKey, "HostKeyAlgorithms"),
+        ] {
+            let list = cfg.ssh_algorithms.get(kind).trim();
+            if list.is_empty() {
+                continue;
+            }
+            if let Some(reason) = unsafe_reason(list) {
+                out.warnings.push(format!(
+                    "{}: {keyword} {reason}; not exported",
+                    sanitize_comment(&path)
+                ));
+            } else {
+                text.push_str(&format!("    {keyword} {}\n", quote(list)));
+            }
+        }
+        if !cfg.environment.set.is_empty() {
+            // unsafe_field already rejected control characters and double quotes.
+            let pairs: Vec<String> = cfg
+                .environment
+                .set
+                .iter()
+                .map(|(k, v)| quote(&format!("{k}={v}")))
+                .collect();
+            text.push_str(&format!("    SetEnv {}\n", pairs.join(" ")));
         }
         // 0 is written too, so a disabled keepalive survives a round trip.
         text.push_str(&format!("    ServerAliveInterval {}\n", cfg.keepalive_secs));
@@ -864,6 +897,56 @@ mod tests {
             out.text,
             "# Exported by VaultCRT\n\nHost v6\n    HostName 2001:db8::1\n    User \"ops user\"\n    IdentityFile \"~/.ssh/my key\"\n    ProxyJump ops@jump.example:2222\n    LocalForward [::1]:1000 db.internal:2000\n    DynamicForward 127.0.0.1:1000\n    ServerAliveInterval 30\n"
         );
+    }
+
+    #[test]
+    fn algorithms_and_environment_round_trip_through_ssh_config() {
+        use crate::shorthand::{EnvironmentConfig, SshAlgorithms};
+        let mut env = EnvironmentConfig::default();
+        env.set.insert("LANG".into(), "C.UTF-8".into());
+        env.set.insert("GREETING".into(), "hello there".into());
+        let algs = SshAlgorithms {
+            ciphers: "aes128-ctr,aes256-ctr".into(),
+            macs: "hmac-sha2-256".into(),
+            kex: "curve25519-sha256,ecdh-sha2-nistp256".into(),
+            host_key: "ssh-ed25519".into(),
+        };
+        let mut tree = SessionTree::default();
+        tree.roots.clear();
+        tree.roots.push(session(
+            "alg",
+            SessionOverride {
+                host: Some("alg.example.com".into()),
+                ssh_algorithms: Some(algs.clone()),
+                environment: Some(env.clone()),
+                ..Default::default()
+            },
+        ));
+        let out = export_ssh_config(&tree, &ExportScope::All);
+        for line in [
+            "    Ciphers aes128-ctr,aes256-ctr\n",
+            "    MACs hmac-sha2-256\n",
+            "    KexAlgorithms curve25519-sha256,ecdh-sha2-nistp256\n",
+            "    HostKeyAlgorithms ssh-ed25519\n",
+            "    SetEnv \"GREETING=hello there\" LANG=C.UTF-8\n",
+        ] {
+            assert!(
+                out.text.contains(line),
+                "{line:?} missing in:\n{}",
+                out.text
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::fs::write(&path, &out.text).unwrap();
+        let bundle = SshConfigImporter.import(&path).unwrap();
+        let mut imported = SessionTree::default();
+        imported.roots.clear();
+        merge_bundle(&mut imported, &bundle, None, "", DuplicatePolicy::Skip);
+        let id = imported.find_session_by_name("alg").unwrap();
+        let cfg = imported.resolve_session(id).unwrap().1;
+        assert_eq!(cfg.ssh_algorithms, algs);
+        assert_eq!(cfg.environment, env);
     }
 }
 

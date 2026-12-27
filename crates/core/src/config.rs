@@ -1247,6 +1247,11 @@ pub struct AppPreferences {
     /// How control characters in pasted text are handled. Default `warn`.
     #[serde(default)]
     pub paste_control_chars: PasteControlChars,
+    /// Resolve inline jump-host specs (`[user@]host[:port]` entries that are not saved
+    /// sessions) through `~/.ssh/config` at connect time, as `ssh` does for ProxyJump aliases.
+    /// Off by default: an inline hop then connects to the host name exactly as written.
+    #[serde(default)]
+    pub resolve_inline_jumps_via_ssh_config: bool,
 }
 
 /// Handling of control characters (other than CR, LF and Tab) in pasted text
@@ -1338,6 +1343,7 @@ impl Default for AppPreferences {
             copy_selection_to_clipboard: true,
             clipboard_max_mib: DEFAULT_CLIPBOARD_MAX_MIB,
             paste_control_chars: PasteControlChars::Warn,
+            resolve_inline_jumps_via_ssh_config: false,
         }
     }
 }

@@ -66,6 +66,9 @@ Every contributor and coding agent must adhere to these locked-in constraints:
 ## In Progress
 
 - **alpha.15 profile importer fixes**: implemented, not tagged.
+  - **Environment and algorithms**: the ssh_config importer maps `SetEnv` to `environment.set` and `Ciphers`, `MACs`, `KexAlgorithms`, `HostKeyAlgorithms` to `ssh_algorithms`, resolving `+`/`-`/`^` modifiers and `*`/`?` wildcards against VaultCRT's default lists into explicit lists. `SendEnv` is reported as not imported. The SecureCRT importer (ini and XML) maps `Cipher List`, `MAC List`, `Key Exchange Algorithms` and, when `Use Global Host Key Algorithms` is 0, `Host Key Algorithms`, keeping order. Unsupported algorithms are dropped with a warning; legacy algorithms are dropped with a warning because imports never turn on `allow_legacy_ssh_algorithms`; a list with nothing usable stays inherited. The ssh_config exporter writes the lists and `SetEnv` back.
+  - **Secret-looking environment names**: no longer refused anywhere. The Environment section, the environment shorthand, `-o SetEnv=` in a pasted ssh command and both importers accept them and show a non-blocking warning.
+  - **Inline jump hops**: when an inline `ProxyJump` hop matches no imported session, the import creates a jump-host session in the top-level `Imported jump hosts` folder (host as written, plus port and user if given) and links to it. One session per unique user/host/port, reused on re-import. The `~/.ssh/config` lookup of inline hops is now the opt-in preference `resolve_inline_jumps_via_ssh_config` (off by default).
   - **SecureCRT parsing**: XML `<dword>` values are decimal (only `.ini` `D:` lines are hex). `Z:` lists and XML `<array>` elements are read as lists.
   - **SecureCRT forwards**: `Port Forward Table` and `Reverse Forward Table` V2/V3 are parsed with their documented layouts. Malformed entries are skipped with a warning, and non-loopback `-L`/`-D` binds still need the opt-in.
   - **SecureCRT templates**: top-level `Default_*.ini` files and XML `Default_*` keys are skipped and listed as skipped.
@@ -80,7 +83,7 @@ Every contributor and coding agent must adhere to these locked-in constraints:
   - **Items**: one-line target, forward shorthand, jump chain, paste an ssh command, presets, bulk create from a host list, logon-action one-liner, environment shorthand, algorithm preset selector, log template builder, effective-value viewer.
   - **New fields**: `environment.set` (sent with SSH `env` requests by `SshClient::open_shell_with_env`) and `ssh_algorithms` (applied by `custom_algorithms` in `crates/net/src/ssh/session.rs`). The algorithm catalog in core is checked against russh by a unit test.
   - **Security**: shorthands reject control characters and directive injection, never accept secrets, never set `allow_non_loopback`, keep `-A` behind an explicit opt-in, and keep legacy algorithms off by default.
-  - **Follow-ups**: map `environment` and `ssh_algorithms` in the importers and exporter; `SendEnv` and `PubkeyAcceptedAlgorithms` are not modeled.
+  - **Follow-ups**: `SendEnv` and `PubkeyAcceptedAlgorithms` are not modeled.
 
 - **alpha.14 mouse copy & paste**: implemented, not tagged.
   - **Behavior**: finishing a mouse selection fills PRIMARY (X11/Wayland cut buffer; an in-memory buffer on Windows) and, by default, CLIPBOARD. Copy fills PRIMARY and CLIPBOARD. Middle-click pastes per `preferences.middle_click_paste` (default `primary`). `preferences.copy_selection_to_clipboard` (default `true`) can be turned off so selections only fill PRIMARY. Shift-click extends a selection; Shift bypasses remote mouse tracking. Edit and right-click menus have Copy, Paste and Paste Selection.

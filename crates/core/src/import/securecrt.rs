@@ -713,6 +713,64 @@ pub fn session_from_ini(
             .into_override(),
         );
     }
+    // SSH algorithm lists (ordered lists of the enabled algorithms). Only SSH2 sessions
+    // negotiate them. Legacy names are kept only if the session already allows legacy
+    // algorithms, which an import never turns on.
+    if protocol == ProtocolKind::Ssh2 {
+        use super::algorithms::{ListSyntax, import_algorithm_list};
+        use crate::shorthand::AlgKind;
+        let allow_legacy = false;
+        let mut algs = crate::shorthand::SshAlgorithms::default();
+        for (kind, key) in [
+            (AlgKind::Ciphers, "Cipher List"),
+            (AlgKind::Macs, "MAC List"),
+            (AlgKind::Kex, "Key Exchange Algorithms"),
+            (AlgKind::HostKey, "Host Key Algorithms"),
+        ] {
+            let Some(list) = get(key).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if kind == AlgKind::HostKey
+                && get_dword("Use Global Host Key Algorithms").is_none_or(|v| v != 0)
+            {
+                // SecureCRT uses the global host key algorithm list unless the session
+                // overrides it; the session's stored list is not in effect.
+                continue;
+            }
+            if let Some(v) = import_algorithm_list(
+                kind,
+                key,
+                &list,
+                ListSyntax::SecureCrt,
+                allow_legacy,
+                &mut warnings,
+            ) {
+                *algs.get_mut(kind) = v;
+            }
+        }
+        if !algs.is_empty() {
+            o.ssh_algorithms = Some(algs);
+        }
+
+        // SecureCRT keeps SSH environment variables in its global options (Global.ini),
+        // which is not part of a Sessions import. A per-session list is read if present.
+        for key in ["Environment Variables", "SSH2 Environment Variables"] {
+            if let Some(items) = ini
+                .list(key)
+                .or_else(|| defaults.and_then(|d| d.list(key)))
+                .filter(|items| items.iter().any(|i| !i.trim().is_empty()))
+            {
+                let mut env = crate::shorthand::EnvironmentConfig::default();
+                let pairs: Vec<&str> = items.iter().map(String::as_str).collect();
+                super::algorithms::import_environment(key, pairs, &mut env, &mut warnings);
+                if !env.is_empty() {
+                    o.environment = Some(env);
+                }
+                break;
+            }
+        }
+    }
+
     if ini
         .keys()
         .any(|k| k.to_ascii_lowercase().contains("login script"))
@@ -1403,6 +1461,73 @@ Z:\"Reverse Forward Table V3\"=00000001\n \
                 .any(|w| w.contains("already visited")),
             "{:?}",
             bundle.warnings
+        );
+    }
+
+    #[test]
+    fn imports_algorithm_lists_in_order_and_drops_unsupported() {
+        let s = session(
+            "S:\"Protocol Name\"=SSH2\nS:\"Cipher List\"=aes128-ctr,twofish-cbc,aes256-gcm@openssh.com,aes256-cbc\nS:\"MAC List\"=hmac-sha2-256,hmac-md5\nS:\"Key Exchange Algorithms\"=curve25519-sha256,diffie-hellman-group1-sha1,gss-group1-sha1-toWM5Slw5Ew8Mqkay+al2g==\nD:\"Use Global Host Key Algorithms\"=00000000\nS:\"Host Key Algorithms\"=ssh-ed25519,x509v3-ssh-rsa,rsa-sha2-512\n",
+        );
+        let a = s.overrides.ssh_algorithms.clone().unwrap();
+        assert_eq!(a.ciphers, "aes128-ctr,aes256-gcm@openssh.com");
+        assert_eq!(a.macs, "hmac-sha2-256");
+        assert_eq!(a.kex, "curve25519-sha256");
+        assert_eq!(a.host_key, "ssh-ed25519,rsa-sha2-512");
+        assert!(s.warnings.iter().any(|w| w.contains("twofish-cbc")));
+        assert!(
+            s.warnings
+                .iter()
+                .any(|w| w.contains("legacy") && w.contains("aes256-cbc"))
+        );
+        assert_eq!(s.overrides.allow_legacy_ssh_algorithms, None);
+    }
+
+    #[test]
+    fn global_host_key_algorithms_are_not_imported_from_the_session() {
+        let s = session(
+            "S:\"Protocol Name\"=SSH2\nD:\"Use Global Host Key Algorithms\"=00000001\nS:\"Host Key Algorithms\"=ssh-ed25519\n",
+        );
+        assert!(s.overrides.ssh_algorithms.is_none());
+        let s = session("S:\"Protocol Name\"=SSH2\nS:\"Host Key Algorithms\"=ssh-ed25519\n");
+        assert!(s.overrides.ssh_algorithms.is_none());
+    }
+
+    #[test]
+    fn imports_xml_algorithm_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.xml");
+        std::fs::write(
+            &path,
+            "<?xml version=\"1.0\"?>\n<VanDyke version=\"3.0\">\n<key name=\"Sessions\">\n<key name=\"web\">\n<string name=\"Protocol Name\">SSH2</string>\n<string name=\"Hostname\">web</string>\n<string name=\"Cipher List\">aes256-ctr,arcfour</string>\n<string name=\"MAC List\">hmac-sha2-512</string>\n<dword name=\"Use Global Host Key Algorithms\">0</dword>\n<string name=\"Host Key Algorithms\">rsa-sha2-256</string>\n</key>\n</key>\n</VanDyke>\n",
+        )
+        .unwrap();
+        let bundle = SecureCrtImporter.import(&path).unwrap();
+        let s = bundle.sessions()[0];
+        let a = s.overrides.ssh_algorithms.clone().unwrap();
+        assert_eq!(a.ciphers, "aes256-ctr");
+        assert_eq!(a.macs, "hmac-sha2-512");
+        assert_eq!(a.host_key, "rsa-sha2-256");
+        assert!(
+            s.warnings.iter().any(|w| w.contains("arcfour")),
+            "{:?}",
+            s.warnings
+        );
+    }
+
+    #[test]
+    fn imports_session_environment_and_warns_about_secret_names() {
+        let s = session(
+            "S:\"Protocol Name\"=SSH2\nZ:\"Environment Variables\"=00000003\n LANG=C.UTF-8\n DB_PASSWORD=hunter2\n APP_MODE=test\n",
+        );
+        let env = s.overrides.environment.clone().unwrap();
+        assert_eq!(env.set.len(), 3, "{:?}", env.set);
+        assert_eq!(env.set["LANG"], "C.UTF-8");
+        assert_eq!(env.set["DB_PASSWORD"], "hunter2");
+        assert!(
+            s.warnings
+                .iter()
+                .any(|w| w.contains("DB_PASSWORD") && w.contains("secret"))
         );
     }
 }

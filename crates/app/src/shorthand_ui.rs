@@ -199,6 +199,9 @@ pub fn environment_line(ui: &mut egui::Ui, input: &mut String) -> Option<Environ
             for (k, v) in &e.set {
                 ok_label(ui, format!("{k} = {v}"));
             }
+            for w in sh::secretish_env_warnings(e) {
+                warn_label(ui, w);
+            }
         },
     )
 }
@@ -235,6 +238,9 @@ pub fn ssh_command_preview(
                 "Warning: the remote host can use your local SSH agent while the session is open.",
             );
         }
+    }
+    for w in &cmd.warnings {
+        warn_label(ui, w);
     }
     if !cmd.ignored.is_empty() {
         warn_label(ui, format!("Not applied: {}", cmd.ignored.join(", ")));

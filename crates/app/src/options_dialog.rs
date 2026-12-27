@@ -357,6 +357,16 @@ fn general_ui(ui: &mut egui::Ui, state: &mut OptionsDialogState, tree: &mut Sess
     mouse_clipboard_ui(ui, &mut tree.preferences);
     ui.separator();
     ui.heading("Terminal bell");
+    ui.checkbox(
+        &mut tree.preferences.resolve_inline_jumps_via_ssh_config,
+        "Resolve inline jump hosts through ~/.ssh/config",
+    )
+    .on_hover_text(
+        "Off by default. When off, an inline jump host ([user@]host[:port]) connects to the host \
+         name exactly as written. When on, inline hops are looked up as aliases in ~/.ssh/config, \
+         and a destination without jump hosts uses that file's ProxyJump. Imports create sessions \
+         in \"Imported jump hosts\" for unmatched inline hops only while this is off.",
+    );
     ui.checkbox(&mut tree.preferences.bell_alerts, "Show bell alerts")
         .on_hover_text(
             "When on (default), a bell in the active terminal flashes it briefly, and a bell in a              background tab marks that tab until you focus it.",
