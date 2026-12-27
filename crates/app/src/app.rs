@@ -346,6 +346,26 @@ enum PendingVaultAction {
 }
 
 #[derive(Default)]
+struct VaultChangeState {
+    open: bool,
+    current: String,
+    new_passphrase: String,
+    confirm: String,
+    error: Option<String>,
+    busy: bool,
+    done: Option<String>,
+    rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+}
+
+impl VaultChangeState {
+    fn clear_secrets(&mut self) {
+        self.current.zeroize();
+        self.new_passphrase.zeroize();
+        self.confirm.zeroize();
+    }
+}
+
+#[derive(Default)]
 struct VaultUnlockState {
     open: bool,
     is_new_vault: bool,
@@ -377,6 +397,7 @@ pub struct VaultCRTApp {
     /// Known `LogonAction.send_secret_ref` keys so removed refs are cleaned up on save/delete.
     known_logon_refs: BTreeSet<String>,
     vault_unlock: VaultUnlockState,
+    vault_change: VaultChangeState,
     /// Handle to the unlocked local encrypted vault, so it can be locked explicitly.
     local_vault: Option<Arc<EncryptedFileCredentialStore>>,
     /// Last keyboard/mouse activity (or vault unlock), used for idle auto-lock.
@@ -567,6 +588,7 @@ impl VaultCRTApp {
             active_credential_pref,
             known_logon_refs,
             vault_unlock: VaultUnlockState::default(),
+            vault_change: VaultChangeState::default(),
             local_vault: None,
             vault_last_activity: std::time::Instant::now(),
             session_manager: SessionManagerState::default(),
@@ -2259,6 +2281,13 @@ impl VaultCRTApp {
                 OptionsOutcome::Reverted | OptionsOutcome::None => {}
             }
         }
+        if self.options_dialog.change_vault_passphrase_requested {
+            self.options_dialog.change_vault_passphrase_requested = false;
+            self.vault_change.clear_secrets();
+            self.vault_change.error = None;
+            self.vault_change.done = None;
+            self.vault_change.open = true;
+        }
         if self.options_dialog.lock_vault_requested {
             self.options_dialog.lock_vault_requested = false;
             self.lock_local_vault("Locked the local encrypted vault");
@@ -2282,6 +2311,7 @@ impl VaultCRTApp {
             self.show_global_settings_dialog(ctx);
         }
         self.show_vault_unlock_modal(ctx);
+        self.show_vault_change_modal(ctx);
         self.show_app_close_confirm(ctx);
         self.show_paste_confirm_modal(ctx);
     }
@@ -2341,6 +2371,143 @@ impl VaultCRTApp {
             self.pending_paste = None;
         } else if cancel {
             self.pending_paste = None;
+        }
+    }
+
+    /// Change Vault Passphrase dialog (same checks as `vaultcrt vault passwd`).
+    fn show_vault_change_modal(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = self.vault_change.rx.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.vault_change.rx = None;
+                    self.vault_change.busy = false;
+                    self.vault_change.clear_secrets();
+                    match result {
+                        Ok(()) => {
+                            self.vault_change.done = Some(
+                                "Vault passphrase changed. The vault was re-encrypted with a fresh salt and nonce."
+                                    .into(),
+                            );
+                            self.vault_change.error = None;
+                        }
+                        Err(e) => self.vault_change.error = Some(e),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.vault_change.rx = None;
+                    self.vault_change.busy = false;
+                    self.vault_change.error =
+                        Some("Changing the vault passphrase failed unexpectedly.".into());
+                }
+            }
+        }
+        if !self.vault_change.open {
+            return;
+        }
+        let mut submit = false;
+        let mut close = false;
+        egui::Modal::new(egui::Id::NULL.with("vault_change_modal")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Change Vault Passphrase");
+            ui.label(
+                "Verifies the current master passphrase, then re-encrypts vault.enc with the new one.",
+            );
+            ui.add_space(6.0);
+            let enabled = !self.vault_change.busy && self.vault_change.done.is_none();
+            egui::Grid::new("vault_change_grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Current passphrase:");
+                    ui.add_enabled(
+                        enabled,
+                        egui::TextEdit::singleline(&mut self.vault_change.current).password(true),
+                    );
+                    ui.end_row();
+                    ui.label("New passphrase:");
+                    ui.add_enabled(
+                        enabled,
+                        egui::TextEdit::singleline(&mut self.vault_change.new_passphrase)
+                            .password(true),
+                    );
+                    ui.end_row();
+                    ui.label("Confirm new passphrase:");
+                    let r = ui.add_enabled(
+                        enabled,
+                        egui::TextEdit::singleline(&mut self.vault_change.confirm).password(true),
+                    );
+                    if enabled
+                        && r.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        submit = true;
+                    }
+                    ui.end_row();
+                });
+            if let Some(err) = &self.vault_change.error {
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+            }
+            if let Some(done) = &self.vault_change.done {
+                ui.colored_label(egui::Color32::from_rgb(110, 200, 130), done);
+            }
+            if self.vault_change.busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Changing passphrase…");
+                });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Change Passphrase"))
+                    .clicked()
+                {
+                    submit = true;
+                }
+                if ui
+                    .button(if self.vault_change.done.is_some() {
+                        "Close"
+                    } else {
+                        "Cancel"
+                    })
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+        if submit && !self.vault_change.busy {
+            let current = Zeroizing::new(self.vault_change.current.clone());
+            let new = Zeroizing::new(self.vault_change.new_passphrase.clone());
+            let confirm = Zeroizing::new(self.vault_change.confirm.clone());
+            let path = default_vault_path(&self.config_dir);
+            let unlocked = self.local_vault.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.vault_change.rx = Some(rx);
+            self.vault_change.busy = true;
+            self.vault_change.error = None;
+            let ctx2 = ctx.clone();
+            // Argon2id derivation runs off the UI thread.
+            std::thread::spawn(move || {
+                let result = crate::vault_change::change_vault_passphrase(
+                    &path,
+                    unlocked.as_ref(),
+                    &current,
+                    &new,
+                    &confirm,
+                );
+                let _ = tx.send(result);
+                ctx2.request_repaint();
+            });
+        }
+        if close {
+            self.vault_change.clear_secrets();
+            self.vault_change.open = false;
+            self.vault_change.error = None;
+            self.vault_change.done = None;
         }
     }
 

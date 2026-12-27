@@ -155,6 +155,10 @@ Anti-idle for Telnet and Raw TCP (Session Properties -> Anti-idle (Telnet / Raw 
 - `anti_idle_string` (default empty): the string to send. Button Bar send-string escapes are decoded (`\r`, `\n`, `\t`, `\e`, `\0`, `\\`, `\xHH`). On Telnet, literal `0xFF` (IAC) bytes are doubled per RFC 854. An empty string sends nothing.
 - `anti_idle_string` is stored in plain text in `sessions.toml`. Do not put a password or other secret in it.
 
+Changing the vault passphrase in the app (Options -> Global Options -> General -> Local Vault Locking -> **Change Vault Passphrase...**):
+
+- The dialog asks for the current master passphrase and the new passphrase twice. It performs the same checks as `vaultcrt vault passwd`: the current passphrase must open `vault.enc`, the new passphrase must not be empty, both new entries must match, and the new passphrase must differ from the current one. Errors are shown in the dialog. On success `vault.enc` is re-encrypted with a fresh Argon2id salt and XChaCha20-Poly1305 nonce through the same atomic `0600` temporary file (`.vault.enc.<pid>.<seq>.tmp`). The Argon2id work runs on a background thread so the window stays responsive, and the entered passphrases are zeroized when the dialog finishes or closes. If the vault is unlocked in the app, it stays unlocked under the new passphrase.
+
 ### SSH host key verification
 
 VaultCRT verifies SSH host keys against its own `known_hosts` file in the config directory and against your `~/.ssh/known_hosts` (read-only). Both raw host keys and OpenSSH host certificates are supported.

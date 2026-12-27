@@ -85,6 +85,8 @@ pub struct OptionsDialogState {
     pub vault_unlocked: bool,
     /// Set when the user clicks "Lock Vault"; consumed by the app.
     pub lock_vault_requested: bool,
+    /// Set when the user clicks "Change Vault Passphrase..."; consumed by the app.
+    pub change_vault_passphrase_requested: bool,
 }
 
 impl Default for OptionsDialogState {
@@ -106,6 +108,7 @@ impl Default for OptionsDialogState {
             font_size_buf: String::new(),
             vault_unlocked: false,
             lock_vault_requested: false,
+            change_vault_passphrase_requested: false,
         }
     }
 }
@@ -332,6 +335,17 @@ fn general_ui(ui: &mut egui::Ui, state: &mut OptionsDialogState, tree: &mut Sess
         {
             state.lock_vault_requested = true;
         }
+        ui.horizontal(|ui| {
+            if ui
+                .button("Change Vault Passphrase...")
+                .on_hover_text(
+                    "Change the master passphrase of the local encrypted vault (vault.enc). Asks for the current passphrase and the new one twice.",
+                )
+                .clicked()
+            {
+                state.change_vault_passphrase_requested = true;
+            }
+        });
         ui.label(
             RichText::new(if state.vault_unlocked {
                 "Local vault is unlocked."
