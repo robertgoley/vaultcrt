@@ -1,6 +1,6 @@
 # VaultCRT Conditional Rules and Native Checks (Design Proposal)
 
-**Status: proposal, not implemented.** Nothing in this document exists in VaultCRT code as of `main` at `1875aa4` (`v0.1.0-alpha.15`). Field names, defaults and limits below are proposals for the planned alpha.17 `ssh_config` work and may change before implementation. Existing field names are used where they already exist (`jump_hosts`, `username`, `host`, `port`, `ssh_connect_timeout_secs`, `auto_reconnect`, and so on).
+**Status: proposal, not implemented.** Nothing in this document exists in VaultCRT code as of `main` at `1875aa4` (`v0.1.0-alpha.15`). Field names, defaults and limits below are proposals for the planned alpha.18 `ssh_config` work and may change before implementation. Existing field names are used where they already exist (`jump_hosts`, `username`, `host`, `port`, `ssh_connect_timeout_secs`, `auto_reconnect`, and so on).
 
 **Purpose.** Describe runtime *conditional rules* for sessions: settings that depend on the local machine or on the moment of connection, such as whether a jump host is needed or whether the laptop is on a VPN. It covers where rules live, the built-in *native checks* that decide them, when they run, an optional warning dialog when a remote host check fails, how imported `Match` blocks and `Match exec` map onto them, security limits, and open questions.
 
@@ -29,7 +29,7 @@
 
 ## 1. Background and decisions so far
 
-OpenSSH `ssh_config` can make settings conditional with `Match` blocks. Some criteria can be decided when a file is imported; others depend on the machine or the moment of connection. The decisions recorded for the planned alpha.17 `ssh_config` import work are:
+OpenSSH `ssh_config` can make settings conditional with `Match` blocks. Some criteria can be decided when a file is imported; others depend on the machine or the moment of connection. The decisions recorded for the planned alpha.18 `ssh_config` import work are:
 
 - **Decidable at import:** `Match` blocks whose criteria are `host`, `originalhost`, `user` and `all` are evaluated during import and merged into the resulting profiles.
 - **Runtime rules:** blocks that depend on the local machine or connect time (`localuser`, `localnetwork`, `sessiontype`, `exec`) are stored as rules and applied when a session connects.
@@ -334,7 +334,7 @@ There is no "remember my choice" option in this proposal, so the dialog cannot s
 
 ## 9. Open questions
 
-1. ~~**Precedence across levels.** This proposal recommends "more specific level wins, and a stored session value beats inherited rules". The alternative is strict OpenSSH order (global rules first, first value wins overall). Which should alpha.17 use?~~ Resolved for now (2026-12-27): leave the precedence in §2.3 as written. Flattened imported sessions that store values will not pick up folder-level rules for those fields, so this may be revisited if imported profiles dominate.
+1. ~~**Precedence across levels.** This proposal recommends "more specific level wins, and a stored session value beats inherited rules". The alternative is strict OpenSSH order (global rules first, first value wins overall). Which should alpha.18 use?~~ Resolved for now (2026-12-27): leave the precedence in §2.3 as written. Flattened imported sessions that store values will not pick up folder-level rules for those fields, so this may be revisited if imported profiles dominate.
 2. ~~**Rule list inheritance.** Should `rules` accumulate across levels with a `rules_inherit = false` opt-out (proposed), or replace like other lists?~~ Resolved for now (2026-12-27): leave the rule list inheritance in §2.2 as written.
 3. **`Match exec` execution.** Confirm the proposal that running imported `exec` commands is opt-in and off by default, and decide whether user-written `exec` rules, if allowed at all, follow the same switch.
 4. **Refused connections.** Should a refused TCP connection count as "not reachable" (proposed) or as "host is up"?
