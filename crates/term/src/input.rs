@@ -132,18 +132,41 @@ fn letter(key: Key) -> Option<u8> {
         .map(|i| b'a' + i as u8)
 }
 
-/// Encodes pasted text for the remote: normalizes newlines to CR and adds bracketed-paste
-/// markers when the application asked for them. In both modes C0/C1 control characters (other
-/// than CR and TAB) are removed, so pasted text cannot escape bracketed mode, inject escape
-/// sequences, or send terminal control signals (^C, ^Z, ^\, CSI, etc.).
-///
-/// The output is built in one pass into a single buffer sized up front, so no intermediate
-/// copies of the pasted text are left behind.
+/// Whether `c` is a control character other than CR, LF and Tab.
+pub fn is_paste_control(c: char) -> bool {
+    c.is_control() && !matches!(c, '\r' | '\n' | '\t')
+}
+
+/// Whether pasted text contains a control character other than CR, LF and Tab.
+pub fn has_paste_controls(text: &str) -> bool {
+    text.chars().any(is_paste_control)
+}
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Encodes pasted text for the remote, keeping its content unchanged except that newlines
+/// are normalized to CR. See [`encode_paste_with`].
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    encode_paste_with(text, bracketed, false)
+}
+
+/// Encodes pasted text for the remote: normalizes newlines to CR and adds bracketed-paste
+/// markers when the application asked for them.
+///
+/// In bracketed mode, embedded bracketed-paste start and end markers (`ESC [200~` and
+/// `ESC [201~`) are always removed from the payload, including markers that would form
+/// after a removal, so pasted text cannot end bracketed mode early. Other characters are
+/// kept unless `strip_controls` is set, which removes every control character other than
+/// CR and Tab.
+///
+/// The output is built in one pass into a single buffer sized up front.
+pub fn encode_paste_with(text: &str, bracketed: bool, strip_controls: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
     if bracketed {
-        out.extend_from_slice(b"\x1b[200~");
+        out.extend_from_slice(PASTE_START);
     }
+    let body = out.len();
     let mut chars = text.chars().peekable();
     let mut buf = [0u8; 4];
     while let Some(c) = chars.next() {
@@ -155,13 +178,18 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
                 out.push(b'\r');
             }
             '\n' => out.push(b'\r'),
-            '\t' => out.push(b'\t'),
-            c if c.is_control() => {}
+            c if strip_controls && is_paste_control(c) => {}
             c => out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
+        }
+        if bracketed && c == '~' && out.len() - body >= PASTE_END.len() {
+            let tail = &out[out.len() - PASTE_END.len()..];
+            if tail == PASTE_END || tail == PASTE_START {
+                out.truncate(out.len() - PASTE_END.len());
+            }
         }
     }
     if bracketed {
-        out.extend_from_slice(b"\x1b[201~");
+        out.extend_from_slice(PASTE_END);
     }
     out
 }
@@ -310,7 +338,7 @@ mod tests {
         assert_eq!(encode_paste("a\nb", false), b"a\rb");
         assert_eq!(
             encode_paste("x\x1b[201~y\x03", true),
-            b"\x1b[200~x[201~y\x1b[201~"
+            b"\x1b[200~xy\x03\x1b[201~"
         );
         assert_eq!(
             encode_mouse(MouseButton::Left, MouseAction::Press, NONE, 0, 0, true).unwrap(),
@@ -336,15 +364,50 @@ mod tests {
     }
 
     #[test]
-    fn paste_strips_control_characters_in_both_modes() {
-        let evil = "a\r\nb\nc\rd\te\x1b[201~\u{9b}201~\x03\x04\x00\x7f\u{85}é";
-        let body = "a\rb\rc\rd\te[201~201~é".as_bytes();
-        assert_eq!(encode_paste(evil, false), body);
+    fn paste_keeps_control_characters_by_default() {
+        let raw = "a\r\nb\nc\rd\te\x1b:wq\x1b[A\x03\x04\x00\x7f\u{85}é";
+        let body = "a\rb\rc\rd\te\x1b:wq\x1b[A\x03\x04\x00\x7f\u{85}é".as_bytes();
+        assert_eq!(encode_paste(raw, false), body);
         let mut wrapped = b"\x1b[200~".to_vec();
         wrapped.extend_from_slice(body);
         wrapped.extend_from_slice(b"\x1b[201~");
-        assert_eq!(encode_paste(evil, true), wrapped);
+        assert_eq!(encode_paste(raw, true), wrapped);
         assert_eq!(encode_paste("\n\r", false), b"\r\r");
+        // Outside bracketed mode even the markers are sent unchanged.
+        assert_eq!(encode_paste("\x1b[201~", false), b"\x1b[201~");
+    }
+
+    #[test]
+    fn bracketed_paste_removes_only_embedded_markers() {
+        assert_eq!(
+            encode_paste("a\x1b[200~b\x1b[201~c\x1b[202~", true),
+            b"\x1b[200~abc\x1b[202~\x1b[201~"
+        );
+        // A marker split around another marker must not reassemble.
+        assert_eq!(
+            encode_paste("\x1b[20\x1b[201~1~x\x1b\x1b[200~[200~", true),
+            b"\x1b[200~x\x1b[201~"
+        );
+        assert_eq!(encode_paste("~~~~~~", true), b"\x1b[200~~~~~~~\x1b[201~");
+    }
+
+    #[test]
+    fn strip_mode_removes_control_characters_in_both_modes() {
+        let evil = "a\r\nb\nc\rd\te\x1b[201~\u{9b}201~\x03\x04\x00\x7f\u{85}é";
+        let body = "a\rb\rc\rd\te[201~201~é".as_bytes();
+        assert_eq!(encode_paste_with(evil, false, true), body);
+        let mut wrapped = b"\x1b[200~".to_vec();
+        wrapped.extend_from_slice(body);
+        wrapped.extend_from_slice(b"\x1b[201~");
+        assert_eq!(encode_paste_with(evil, true, true), wrapped);
+    }
+
+    #[test]
+    fn paste_control_detection() {
+        assert!(!has_paste_controls("plain\r\n\ttext é"));
+        for c in ['\x00', '\x03', '\x1b', '\x7f', '\u{9b}'] {
+            assert!(has_paste_controls(&format!("a{c}b")));
+        }
     }
 
     #[test]
@@ -358,19 +421,19 @@ mod tests {
         assert!(!plain.contains(&b'\n'));
         assert_eq!(plain.iter().filter(|&&b| b == b'\r').count(), 200_000);
 
-        // Bracketed: markers wrap the whole paste exactly once, ESC inside is stripped.
+        // Bracketed: markers wrap the whole paste exactly once, an embedded end marker is removed.
         let mut evil = text.clone();
         evil.push_str("\x1b[201~rm -rf\x1b");
         let bracketed = encode_paste(&evil, true);
         assert!(bracketed.starts_with(b"\x1b[200~"));
         assert!(bracketed.ends_with(b"\x1b[201~"));
         let inner = &bracketed[6..bracketed.len() - 6];
-        assert!(!inner.contains(&0x1b), "no ESC inside bracketed paste");
+        assert!(inner.ends_with(b"rm -rf\x1b"));
         assert_eq!(
             bracketed.windows(6).filter(|w| *w == b"\x1b[201~").count(),
             1,
             "end marker appears once"
         );
-        assert_eq!(inner.len(), text.len() + "rm -rf[201~".len());
+        assert_eq!(inner.len(), text.len() + "rm -rf\x1b".len());
     }
 }

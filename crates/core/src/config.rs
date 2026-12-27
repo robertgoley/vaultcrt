@@ -1216,6 +1216,39 @@ pub struct AppPreferences {
     /// Larger copies and pastes are refused whole rather than truncated.
     #[serde(default = "default_clipboard_max_mib")]
     pub clipboard_max_mib: u32,
+    /// How control characters in pasted text are handled. Default `warn`.
+    #[serde(default)]
+    pub paste_control_chars: PasteControlChars,
+}
+
+/// Handling of control characters (other than CR, LF and Tab) in pasted text
+/// (`preferences.paste_control_chars`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PasteControlChars {
+    /// Send them unchanged, without asking.
+    Exact,
+    /// Ask for confirmation, then send them unchanged (default).
+    #[default]
+    Warn,
+    /// Remove them from the paste.
+    Strip,
+}
+
+impl PasteControlChars {
+    pub const ALL: [PasteControlChars; 3] = [
+        PasteControlChars::Exact,
+        PasteControlChars::Warn,
+        PasteControlChars::Strip,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            PasteControlChars::Exact => "Exact (send unchanged)",
+            PasteControlChars::Warn => "Warn (ask, then send unchanged)",
+            PasteControlChars::Strip => "Strip (remove them)",
+        }
+    }
 }
 
 /// Target of middle-click paste inside a terminal (`preferences.middle_click_paste`).
@@ -1276,6 +1309,7 @@ impl Default for AppPreferences {
             middle_click_paste: MiddleClickPaste::Primary,
             copy_selection_to_clipboard: false,
             clipboard_max_mib: DEFAULT_CLIPBOARD_MAX_MIB,
+            paste_control_chars: PasteControlChars::Warn,
         }
     }
 }
@@ -2511,6 +2545,7 @@ mod tests {
         assert_eq!(d.middle_click_paste, MiddleClickPaste::Primary);
         assert!(!d.copy_selection_to_clipboard);
         assert_eq!(d.clipboard_max_mib, 64);
+        assert_eq!(d.paste_control_chars, PasteControlChars::Warn);
         assert_eq!(clipboard_limit_bytes(0), 1024 * 1024);
         assert_eq!(clipboard_limit_bytes(u32::MAX), 1024 * 1024 * 1024);
         // Legacy configs without these keys get the defaults.
@@ -2521,6 +2556,21 @@ mod tests {
             MiddleClickPaste::Primary
         );
         assert!(!legacy.preferences.copy_selection_to_clipboard);
+        assert_eq!(
+            legacy.preferences.paste_control_chars,
+            PasteControlChars::Warn
+        );
+        for (name, mode) in [
+            ("exact", PasteControlChars::Exact),
+            ("warn", PasteControlChars::Warn),
+            ("strip", PasteControlChars::Strip),
+        ] {
+            let t = SessionTree::from_toml_str(&format!(
+                "[preferences]\npaste_control_chars = \"{name}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(t.preferences.paste_control_chars, mode);
+        }
         assert_eq!(
             legacy.preferences.clipboard_max_mib,
             DEFAULT_CLIPBOARD_MAX_MIB
@@ -2535,11 +2585,16 @@ mod tests {
             tree.preferences.middle_click_paste = value;
             tree.preferences.copy_selection_to_clipboard = true;
             tree.preferences.clipboard_max_mib = 128;
+            tree.preferences.paste_control_chars = PasteControlChars::Strip;
             let text = tree.to_toml_string().unwrap();
             let back = SessionTree::from_toml_str(&text).unwrap();
             assert_eq!(back.preferences.middle_click_paste, value);
             assert!(back.preferences.copy_selection_to_clipboard);
             assert_eq!(back.preferences.clipboard_max_mib, 128);
+            assert_eq!(
+                back.preferences.paste_control_chars,
+                PasteControlChars::Strip
+            );
         }
         let clip =
             SessionTree::from_toml_str("[preferences]\nmiddle_click_paste = \"clipboard\"\n")

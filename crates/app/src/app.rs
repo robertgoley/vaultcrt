@@ -27,20 +27,28 @@ struct PendingOsc52 {
     text: String,
 }
 
-/// A multi-line paste held for confirmation. The summary is computed once, so a large paste
-/// is not rescanned or copied on every frame.
+/// A paste held for confirmation. The summary is computed once, so a large paste is not
+/// rescanned or copied on every frame.
 struct PendingPaste {
     tab: Uuid,
     text: crate::clipboard::ClipText,
     lines: usize,
+    multiline: bool,
+    /// Number of control characters and their visible names, when warning about them.
+    controls: Option<(usize, String)>,
     preview: zeroize::Zeroizing<String>,
 }
 
 impl PendingPaste {
-    fn new(tab: Uuid, text: crate::clipboard::ClipText) -> Self {
+    fn new(tab: Uuid, text: crate::clipboard::ClipText, warn_controls: bool) -> Self {
+        let controls = warn_controls
+            .then(|| terminal_widget::paste_control_summary(&text))
+            .filter(|(n, _)| *n > 0);
         Self {
             tab,
             lines: terminal_widget::paste_line_count(&text),
+            multiline: terminal_widget::is_multiline_paste(&text),
+            controls,
             preview: zeroize::Zeroizing::new(terminal_widget::paste_preview(&text, 12, 2000)),
             text,
         }
@@ -56,10 +64,18 @@ enum PasteDecision {
 }
 
 /// The single gate every terminal paste goes through.
-fn paste_decision(text: &str, confirm_multiline: bool, limit: usize) -> PasteDecision {
+fn paste_decision(
+    text: &str,
+    confirm_multiline: bool,
+    controls: vaultcrt_core::config::PasteControlChars,
+    limit: usize,
+) -> PasteDecision {
     if text.len() > limit {
         PasteDecision::TooLarge
-    } else if confirm_multiline && terminal_widget::is_multiline_paste(text) {
+    } else if (confirm_multiline && terminal_widget::is_multiline_paste(text))
+        || (controls == vaultcrt_core::config::PasteControlChars::Warn
+            && vaultcrt_term::input::has_paste_controls(text))
+    {
         PasteDecision::Confirm
     } else {
         PasteDecision::Send
@@ -2467,13 +2483,18 @@ impl VaultCRTApp {
             if !self.tabs.get(&id).is_some_and(tab_alive) {
                 continue;
             }
+            let controls = self.tree.preferences.paste_control_chars;
             match paste_decision(
                 &text,
                 self.tree.preferences.confirm_multiline_paste,
+                controls,
                 crate::clipboard::limit(),
             ) {
                 PasteDecision::TooLarge => self.status_notice = Some(paste_too_large_notice()),
-                PasteDecision::Confirm => self.pending_paste = Some(PendingPaste::new(id, text)),
+                PasteDecision::Confirm => {
+                    let warn = controls == vaultcrt_core::config::PasteControlChars::Warn;
+                    self.pending_paste = Some(PendingPaste::new(id, text, warn));
+                }
                 PasteDecision::Send => self.send_paste(id, &text),
             }
         }
@@ -2481,13 +2502,16 @@ impl VaultCRTApp {
 
     /// Encodes pasted text for the tab's current bracketed-paste mode and queues it.
     fn send_paste(&mut self, id: Uuid, text: &str) {
+        let strip = self.tree.preferences.paste_control_chars
+            == vaultcrt_core::config::PasteControlChars::Strip;
         let Some(tab) = self.tabs.get_mut(&id) else {
             return;
         };
         if !tab_alive(tab) {
             return;
         }
-        let bytes = zeroize::Zeroizing::new(terminal_widget::encode_paste_for(&tab.shared, text));
+        let bytes =
+            zeroize::Zeroizing::new(terminal_widget::encode_paste_for(&tab.shared, text, strip));
         if !tab.writer.send_owned(bytes) {
             self.status_notice = Some(paste_too_large_notice());
             return;
@@ -2498,7 +2522,7 @@ impl VaultCRTApp {
         term.selection = None;
     }
 
-    /// Confirmation before a multi-line paste is sent to the session.
+    /// Confirmation before a multi-line paste, or one containing control characters, is sent.
     fn show_paste_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_paste.as_ref() else {
             return;
@@ -2511,12 +2535,26 @@ impl VaultCRTApp {
         let mut cancel = false;
         let resp = egui::Modal::new(egui::Id::NULL.with("multiline_paste_modal")).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.heading("Paste multiple lines?");
-            ui.label(format!(
-                "The pasted text has {} lines ({} bytes). Pasting it may run commands immediately.",
-                pending.lines,
-                pending.text.len()
-            ));
+            if let Some((count, names)) = &pending.controls {
+                ui.heading("Paste control characters?");
+                ui.label(format!(
+                    "The pasted text contains {count} control character(s): {names}. They will be sent unchanged."
+                ));
+                if pending.multiline {
+                    ui.label(format!(
+                        "It also has {} lines ({} bytes) and may run commands immediately.",
+                        pending.lines,
+                        pending.text.len()
+                    ));
+                }
+            } else {
+                ui.heading("Paste multiple lines?");
+                ui.label(format!(
+                    "The pasted text has {} lines ({} bytes). Pasting it may run commands immediately.",
+                    pending.lines,
+                    pending.text.len()
+                ));
+            }
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .max_height(220.0)
@@ -2525,7 +2563,12 @@ impl VaultCRTApp {
                 });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Paste").clicked() {
+                let send_label = if pending.controls.is_some() {
+                    "Send"
+                } else {
+                    "Paste"
+                };
+                if ui.button(send_label).clicked() {
                     send = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -5105,6 +5148,7 @@ impl eframe::App for VaultCRTApp {
 mod paste_gate_tests {
     use super::*;
     use crate::clipboard::{PasteInbox, PasteSource, ReadResult, TEST_LOCK, test_set};
+    use vaultcrt_core::config::PasteControlChars;
 
     #[test]
     fn every_paste_source_goes_through_the_gate() {
@@ -5133,22 +5177,78 @@ mod paste_gate_tests {
                 panic!("expected text");
             };
             assert_eq!(
-                paste_decision(text, true, crate::clipboard::limit()),
+                paste_decision(
+                    text,
+                    true,
+                    PasteControlChars::Warn,
+                    crate::clipboard::limit()
+                ),
                 PasteDecision::Confirm
             );
             assert_eq!(
-                paste_decision(text, false, crate::clipboard::limit()),
+                paste_decision(
+                    text,
+                    false,
+                    PasteControlChars::Warn,
+                    crate::clipboard::limit()
+                ),
                 PasteDecision::Send
             );
-            assert_eq!(paste_decision(text, true, 4), PasteDecision::TooLarge);
+            assert_eq!(
+                paste_decision(text, true, PasteControlChars::Warn, 4),
+                PasteDecision::TooLarge
+            );
         }
-        assert_eq!(paste_decision("ls\n", true, 100), PasteDecision::Send);
+        assert_eq!(
+            paste_decision("ls\n", true, PasteControlChars::Warn, 100),
+            PasteDecision::Send
+        );
+    }
+
+    #[test]
+    fn control_characters_follow_the_preference() {
+        use PasteControlChars::*;
+        let macro_text = "ihello\x1b:wq";
+        assert_eq!(
+            paste_decision(macro_text, true, Warn, 100),
+            PasteDecision::Confirm
+        );
+        assert_eq!(
+            paste_decision(macro_text, false, Warn, 100),
+            PasteDecision::Confirm
+        );
+        assert_eq!(
+            paste_decision(macro_text, true, Exact, 100),
+            PasteDecision::Send
+        );
+        assert_eq!(
+            paste_decision(macro_text, true, Strip, 100),
+            PasteDecision::Send
+        );
+        assert_eq!(
+            paste_decision("a\tb\r\n", true, Warn, 100),
+            PasteDecision::Send
+        );
+        assert_eq!(
+            paste_decision("a\x1b\nb", true, Exact, 100),
+            PasteDecision::Confirm
+        );
+
+        let p = PendingPaste::new(
+            Uuid::new_v4(),
+            zeroize::Zeroizing::new(macro_text.to_string()),
+            true,
+        );
+        assert!(!p.multiline);
+        assert_eq!(p.controls, Some((1, "^[".to_string())));
+        assert_eq!(p.preview.as_str(), "ihello^[:wq");
     }
 
     #[test]
     fn pending_paste_summary_is_computed_once() {
         let text = zeroize::Zeroizing::new("line\n".repeat(100_000));
-        let p = PendingPaste::new(Uuid::new_v4(), text);
+        let p = PendingPaste::new(Uuid::new_v4(), text, true);
+        assert!(p.controls.is_none());
         assert_eq!(p.lines, 100_000);
         assert!(p.preview.len() < 3000);
     }

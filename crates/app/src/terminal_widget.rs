@@ -70,7 +70,7 @@ pub fn paste_preview(text: &str, max_lines: usize, max_chars: usize) -> String {
                 return out;
             }
             if c.is_control() && c != '\t' {
-                let esc = format!("<{:02X}>", c as u32);
+                let esc = control_notation(c);
                 count += esc.len();
                 out.push_str(&esc);
             } else {
@@ -84,6 +84,34 @@ pub fn paste_preview(text: &str, max_lines: usize, max_chars: usize) -> String {
         out.push_str(&format!("\n… ({more} more lines)"));
     }
     out
+}
+
+/// Visible notation for a control character: `^[` for ESC, `^C` for Ctrl+C, `^?` for DEL,
+/// and `<9B>` for C1 controls.
+pub fn control_notation(c: char) -> String {
+    match c as u32 {
+        n @ 0..=0x1f => format!("^{}", char::from(b'@' + n as u8)),
+        0x7f => "^?".to_string(),
+        n => format!("<{n:02X}>"),
+    }
+}
+
+/// The distinct control characters (other than CR, LF and Tab) in pasted text, in visible
+/// notation, and how many there are in total.
+pub fn paste_control_summary(text: &str) -> (usize, String) {
+    let mut seen = [false; 0xa0];
+    let mut total = 0;
+    for c in text.chars().filter(|&c| input::is_paste_control(c)) {
+        total += 1;
+        seen[c as usize] = true;
+    }
+    let names: Vec<String> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| **s)
+        .filter_map(|(n, _)| char::from_u32(n as u32).map(control_notation))
+        .collect();
+    (total, names.join(" "))
 }
 
 /// Direction for splitting a terminal pane from its context menu.
@@ -1734,14 +1762,14 @@ fn copy_from(
 }
 
 /// Encodes pasted text for a terminal: bracketed when the application asked for it, newlines
-/// normalized to CR, control characters removed.
-pub fn encode_paste_for(shared: &TermShared, text: &str) -> Vec<u8> {
+/// normalized to CR, and control characters removed only when `strip_controls` is set.
+pub fn encode_paste_for(shared: &TermShared, text: &str, strip_controls: bool) -> Vec<u8> {
     let bracketed = shared
         .term
         .lock()
         .mode()
         .contains(TermMode::BRACKETED_PASTE);
-    input::encode_paste(text, bracketed)
+    input::encode_paste_with(text, bracketed, strip_controls)
 }
 
 /// A selection that names a remote path: one line starting with `/` or `~`, without control
@@ -2084,7 +2112,16 @@ mod paste_confirm_tests {
 
     #[test]
     fn preview_escapes_controls_and_truncates() {
-        assert_eq!(paste_preview("a\x03b\nc", 12, 2000), "a<03>b\nc");
+        assert_eq!(paste_preview("a\x03b\nc", 12, 2000), "a^Cb\nc");
+        assert_eq!(
+            paste_preview("\x00\x1b[A\x7f\u{9b}", 12, 2000),
+            "^@^[[A^?<9B>"
+        );
+        assert_eq!(
+            paste_control_summary("x\x1by\x03z\x1b\n\t"),
+            (3, "^C ^[".to_string())
+        );
+        assert_eq!(paste_control_summary("plain\r\n"), (0, String::new()));
         let p = paste_preview("1\n2\n3\n4", 2, 2000);
         assert!(p.starts_with("1\n2"));
         assert!(p.contains("2 more lines"));
@@ -2202,7 +2239,7 @@ mod mouse_clipboard_tests {
                 if !ready.is_empty() {
                     for (_, _, text) in ready {
                         if let crate::clipboard::ReadResult::Text(t) = text {
-                            let bytes = encode_paste_for(&self.shared, &t);
+                            let bytes = encode_paste_for(&self.shared, &t, false);
                             self.queue.send(&bytes);
                         }
                     }

@@ -238,11 +238,14 @@ pub fn mouse_clipboard_ui(
     ui: &mut egui::Ui,
     prefs: &mut vaultcrt_core::config::AppPreferences,
 ) -> bool {
-    use vaultcrt_core::config::{MAX_CLIPBOARD_MAX_MIB, MIN_CLIPBOARD_MAX_MIB, MiddleClickPaste};
+    use vaultcrt_core::config::{
+        MAX_CLIPBOARD_MAX_MIB, MIN_CLIPBOARD_MAX_MIB, MiddleClickPaste, PasteControlChars,
+    };
     let before = (
         prefs.middle_click_paste,
         prefs.copy_selection_to_clipboard,
         prefs.clipboard_max_mib,
+        prefs.paste_control_chars,
     );
     ui.heading("Mouse & Clipboard");
     ui.horizontal(|ui| {
@@ -279,6 +282,25 @@ pub fn mouse_clipboard_ui(
             "Largest copy or paste. Larger ones are refused whole instead of being cut off.",
         );
     });
+    ui.horizontal(|ui| {
+        ui.label("Control characters in pastes:");
+        egui::ComboBox::from_id_salt("paste_control_chars")
+            .selected_text(prefs.paste_control_chars.label())
+            .show_ui(ui, |ui| {
+                for option in PasteControlChars::ALL {
+                    ui.selectable_value(&mut prefs.paste_control_chars, option, option.label());
+                }
+            });
+    });
+    ui.label(
+        RichText::new(
+            "Warn (default) asks before sending text that contains control characters such as \
+             ESC or Ctrl+C. Exact sends them without asking. Strip removes them. Embedded \
+             bracketed-paste markers are always removed in bracketed paste mode.",
+        )
+        .small()
+        .weak(),
+    );
     ui.label(
         RichText::new(
             "On Linux, other applications can read the primary selection. Hold Shift to \
@@ -292,6 +314,7 @@ pub fn mouse_clipboard_ui(
             prefs.middle_click_paste,
             prefs.copy_selection_to_clipboard,
             prefs.clipboard_max_mib,
+            prefs.paste_control_chars,
         )
 }
 
